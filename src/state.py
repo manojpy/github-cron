@@ -861,6 +861,52 @@ class RedisStateStore:
             )
         return snapshot
 
+    async def get_valkey_commandstats(self) -> Dict[str, int]:
+        """Server-wide per-command call counts (INFO commandstats, one command).
+        Diff two snapshots to see WHICH commands make up a run's total."""
+        if self.degraded or not self._redis:
+            return {}
+        info = await self._safe_redis_op(
+            lambda: _rc(self._redis).info("commandstats"),
+            2.0,
+            "info_commandstats",
+        )
+        out: Dict[str, int] = {}
+        if isinstance(info, dict):
+            for name, row in info.items():
+                calls = row.get("calls") if isinstance(row, dict) else None
+                if calls is None:
+                    continue
+                try:
+                    out[str(name).replace("cmdstat_", "")] = int(calls)
+                except (TypeError, ValueError):
+                    pass
+        return out
+
+    async def get_valkey_client_breakdown(self) -> Dict[str, Any]:
+        """Who else is talking to Valkey right now. CLIENT LIST carries a per-connection
+        command count (tot-cmds); connections from this runner's IP are 'own', the rest
+        'foreign'. Returns {} when the server refuses CLIENT LIST. Never raises."""
+        if self.degraded or not self._redis:
+            return {}
+        try:
+            me = await asyncio.wait_for(_rc(self._redis).client_info(), timeout=2.0)
+            rows = await asyncio.wait_for(_rc(self._redis).client_list(), timeout=2.0)
+            my_ip = str((me or {}).get("addr", "")).rsplit(":", 1)[0]
+            own = 0
+            foreign: List[str] = []
+            for r in rows or []:
+                ip = str(r.get("addr", "")).rsplit(":", 1)[0]
+                tot = int(r.get("tot-cmds", 0) or 0)
+                if ip == my_ip:
+                    own += tot
+                else:
+                    foreign.append(f"{ip} name={r.get('name') or '-'} age={r.get('age')}s tot-cmds={tot} last={r.get('cmd')}")
+            return {"own": own, "foreign": foreign, "total_conns": len(rows or [])}
+        except Exception as e:
+            logger.debug(f"client breakdown unavailable: {e!r}")
+            return {}
+
     async def get(self, key: str, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
         return await self._safe_redis_op(
             lambda: _rc(self._redis).get(f"{self.state_prefix}{key}"),

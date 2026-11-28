@@ -1779,12 +1779,13 @@ async def run_once() -> Optional[bool]:
 
         # Three independent startup reads, issued together (one wait instead of three).
         valkey_usage_start: Dict[str, Optional[float]] = {}
+        valkey_cmds_start: Dict[str, int] = {}
         _reset_prefetch_ok = False
         _reset_prefetch_val: Optional[str] = None
         if sdb and not sdb.degraded:
             async def _no_read() -> None:
                 return None
-            _snap_r, _cb_r, _ovr_r, _reset_r = await asyncio.gather(
+            _snap_r, _cb_r, _ovr_r, _reset_r, _cmds_r = await asyncio.gather(
                 sdb.get_valkey_usage_snapshot(),
                 sdb.get_metadata("circuit_breaker_state"),
                 sdb.load_config_override(),
@@ -1792,8 +1793,10 @@ async def run_once() -> Optional[bool]:
                 # same round trip instead of a separate serial one.
                 sdb.get_metadata("global:last_reset_date")
                 if (cfg.ENABLE_PIVOT or cfg.ENABLE_VWAP) else _no_read(),
+                sdb.get_valkey_commandstats(),
                 return_exceptions=True,
             )
+            valkey_cmds_start = {} if isinstance(_cmds_r, BaseException) else _cmds_r
             if not isinstance(_reset_r, BaseException):
                 _reset_prefetch_ok = True
                 _reset_prefetch_val = _reset_r
@@ -2204,6 +2207,21 @@ async def run_once() -> Optional[bool]:
         end_commands = valkey_usage_end.get("total_commands_processed")
         if start_commands is not None and end_commands is not None and end_commands >= start_commands:
             logger_run.info(f"🗄️ Valkey commands this run: {int(end_commands - start_commands)}")
+            try:
+                _cmds_end = await sdb.get_valkey_commandstats() if sdb else {}
+                _delta = {c: n - valkey_cmds_start.get(c, 0) for c, n in _cmds_end.items()
+                          if n - valkey_cmds_start.get(c, 0) > 0}
+                if _delta:
+                    _top = sorted(_delta.items(), key=lambda kv: -kv[1])[:8]
+                    logger_run.info("🗄️ Valkey by command (server-wide): " + ", ".join(f"{c}={n}" for c, n in _top))
+                _cb = await sdb.get_valkey_client_breakdown() if sdb else {}
+                if _cb:
+                    logger_run.info(
+                        f"🗄️ Valkey clients: own tot-cmds={_cb['own']} | {_cb['total_conns']} conn(s) | "
+                        f"foreign: {'; '.join(_cb['foreign'][:6]) or 'none'}"
+                    )
+            except Exception as e:
+                logger_run.debug(f"Valkey breakdown skipped: {e}")
 
         if redis_mem_pct is not None:
             if redis_mem_pct >= 90:
