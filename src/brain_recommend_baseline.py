@@ -1699,7 +1699,10 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
             **ai_metrics,
             "brier_score": round(brier, 4) if has_calibration_data else None,
             "brier_status": brier_status,
-            "net_ev": round(net_ev, 4) if net_ev is not None else None,
+            # Headline EV: ALL real rows in the window (same population as real_sample_size).
+            # The EV of the rows at or above the recommended floor is kept separately.
+            "net_ev": round(engine.ev_and_kelly_for(real_rows)[0], 4) if real_rows else None,
+            "net_ev_at_threshold": round(net_ev, 4) if net_ev is not None else None,
             "half_kelly": round(half_kelly, 4) if half_kelly is not None else None,
             "cusum_drifts": len(drift_alerts),
             "threshold_history": await self.sdb.load_threshold_history(),

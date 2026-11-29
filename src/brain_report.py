@@ -2163,7 +2163,8 @@ def _brief_pieces(F: Dict[str, Any], cfg, stamp: str, elliott_rows: Optional[Seq
     out: List[_Piece] = [_p(f"🧠 CONVERGEX BRIEF · {stamp}\n\nSTATUS: {label}\n{why}")]
 
     # 1) the numbers that matter
-    rows: List[Tuple[str, str]] = [("Trades finished", f"{n:,} in {_fmt_days(days)}")]
+    _win = float(getattr(cfg, "BRAIN_ANALYSIS_WINDOW_DAYS", 30))
+    rows: List[Tuple[str, str]] = [("Trades finished", f"{n:,} in the last {_fmt_days(min(days, _win) if days is not None else _win)}")]
     if F["net_ev_known"]:
         rows.append(("Avg result / trade", f"{ev:+.2f}%"))
         rows.append(("  costs per trade", f"-{cost:.2f}%"))
