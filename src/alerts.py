@@ -4699,7 +4699,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 }
             }, payload
 
-        # ═════════════════════════════════════════════��════════════════
+        # ═════════════════════════════════════════════════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
         # ═════════════════════════════════════════════════════════════
         async def _refund_alert_budget(n: int) -> None:
