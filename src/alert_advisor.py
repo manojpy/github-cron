@@ -167,10 +167,6 @@ def _plan_line(plan: Optional[Dict[str, float]], default_sl: float, rr: float, d
     if plan:
         r1, r2 = plan["tp1"] / plan["sl"], plan["tp2"] / plan["sl"]
         tag = " · validated zone" if plan.get("validated") else ""
-        # The recorded trade is graded on the fixed config bracket (SL / TP =
-        # SL x RR from the next candle's open), not on this learned plan. Say so,
-        # otherwise the SL shown here is read as the level that closes the trade.
-        tag += f" · scored SL {default_sl:.2f}% / TP {default_sl * rr:.2f}%"
         if use_px:
             return (f"🛡 SL {_px(_level(px, direction, plan['sl'], False))}"
                     f" | TP1 {_px(_level(px, direction, plan['tp1'], True))} ({r1:.1f}R)"
@@ -364,7 +360,7 @@ def _advise_pair_core(*, direction: str, score: Optional[float], total: Optional
             reason = "it runs against the market bias"
         else:
             reason = "conviction is below the take threshold"
-        why = f"{tech}, but {reason}.{support_txt}"
+        why = (f"{tech}. Historical evidence limited.{support_txt}" if limited else f"{tech}, but {reason}.{support_txt}")
     else:
         why = f"{tech}, but {why_neg}.{support_txt}"
 

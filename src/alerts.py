@@ -643,10 +643,10 @@ def _bias_alignment(direction: str, bias_context: Optional[BiasContext], min_edg
 def format_cloud_votes(cirrus: Optional[bool], flow: Optional[bool], gauss: Optional[bool], rma: Optional[bool]) -> str:
     """One line with each cloud's vote for the alert's direction: ✓ agrees, ✗ disagrees, – off/not ready.
     Shared by the MACD alerts and the Elliott alerts."""
-    def _v(x: Optional[bool]) -> str:
+
+def _v(x: Optional[bool]) -> str:
         return "✓" if x is True else "✗" if x is False else "–"
-    agree = sum(1 for x in (cirrus, flow, gauss, rma) if x is True)
-    return f"☁️ Clouds {agree}/4 — Cirrus {_v(cirrus)} · Flow {_v(flow)} · Gaussian {_v(gauss)} · RMA {_v(rma)}"
+    return f"☁️ — Cirrus {_v(cirrus)} · Flow {_v(flow)} · Gaussian {_v(gauss)} · RMA {_v(rma)}"
 
 def _cloud_vote_line(gr: "GateResult", is_buy: bool) -> str:
     """The cloud-vote line for one pair's GateResult."""
@@ -674,7 +674,7 @@ def _record_status_line(status: str, active: Optional[Dict[str, Any]]) -> str:
         except (TypeError, ValueError):
             resume = "next"
         return f"⏸ Cooldown — same-direction trade recently closed, not recorded until the {resume} candle"
-    return "📝 Recorded as trade"
+    return "📝 Trade Recorded"
 
 def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], items: List[Tuple[str, str]], keys: List[str], tq_by_key: Dict[str, Optional[Dict[str, Any]]], votes: Optional[Dict[str, bool]], required: Optional[float], bias_context: Optional[BiasContext], logger_pair: logging.Logger, pb_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, adx_val: Optional[float] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, decision_sink: Optional[Dict[str, Any]] = None, exhaustion: Optional[Dict[str, Any]] = None, short: bool = False, evidence_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, cloud_line: Optional[str] = None) -> Tuple[str, Optional[str]]:
     """Build the rich body for one pair/direction and return (body, verdict).
@@ -4469,8 +4469,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             except Exception:
                 _osh = None
             if _osh and int(_osh.get("entry_ts", 0)) < int(ts_curr):
-                _ov = "👁 Shadow counterfactual already open on this pair — recorded normally, overlap flagged for reports."
-                record_line = f"{record_line}\n{_ov}" if record_line else _ov
+                _base = record_line or _record_status_line("RECORDED", None)
+                record_line = f"{_base} (👁 Shadow was open)"
 
         if alerts_to_send and cfg.ENABLE_CLOUD_VOTE_LINE and record_status != "IGNORED":
             _cloud_line = _cloud_vote_line(gr, bool(is_buy_batch))
@@ -4700,7 +4700,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 }
             }, payload
 
-        # ══════════════════════════════════════════════════════════════
+        # ═════════════════════════════════════════════��════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
         # ═════════════════════════════════════════════════════════════
         async def _refund_alert_budget(n: int) -> None:

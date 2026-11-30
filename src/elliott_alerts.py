@@ -274,22 +274,26 @@ def _setup_block(s: WaveSetup, verdict: Optional[str] = None,
     e = escape_markdown_v2
     side = "BUY" if s.direction == "buy" else "SELL"
     icon = "🟢" if s.direction == "buy" else "🔴"
-    f = s.features
     htf = {1: "aligned", -1: "against", 0: "flat", None: "n/a"}.get(s.htf_bias, "n/a")
-    comp = " · ".join(
-        f"{k.replace('_', ' ')} {v.score:.0f}/{v.max_score:.0f}"
-        + ("" if v.available else "*")
+    header = e(f"🌊{icon} {s.pair} — {side} | {_format_price(float(s.entry_price))}{_fmt_score(float(s.score), 100.0)}")
+    # Ignored / cooldown setups keep only header + wave line + status line (like the MACD short form).
+    if record_line and record_line.startswith(("⏭", "⏸")):
+        return "\n".join([header, e(_wave_status_line(s)), e(record_line)])
+    comp = [
+        f"{k.replace('_', ' ')} {v.score:.0f}/{v.max_score:.0f}" + ("" if v.available else "*")
         for k, v in s.detail.items()
-    )
+    ]
+    half = (len(comp) + 1) // 2
     lines = [
-        e(f"🌊{icon} {s.pair} — {side} | {_format_price(float(s.entry_price))}{_fmt_score(float(s.score), 100.0)}"),
-        e(f"Score {s.score:.0f}/100 · R/R {s.rr:.1f} · HTF {htf} · age {s.age_bars} bars"),
+        header,
+        e(f"R/R {s.rr:.1f} · HTF {htf} · age {s.age_bars} bars"),
         e(_wave_status_line(s)),
-        *([e(record_line), ""] if record_line else []),
+        *([e(record_line)] if record_line else []),
         e(_plan_line(s)),
-        e(f"Trigger {_px(s.trigger_level)} ({s.entry_distance_atr:.2f} ATR beyond) · "
-          f"Invalidation {_px(s.invalidation)}"),
-        e(f"Scores: {comp}"),
+        e(f"Trigger {_px(s.trigger_level)} ({s.entry_distance_atr:.2f} ATR beyond)"),
+        e(f"Invalidation {_px(s.invalidation)}"),
+        e("Scores: " + " · ".join(comp[:half])),
+        *([e(" · ".join(comp[half:]))] if comp[half:] else []),
     ]
     gl = _gate_line(s)
     if gl:
@@ -300,8 +304,7 @@ def _setup_block(s: WaveSetup, verdict: Optional[str] = None,
         lines.extend(e(x) for x in evidence_lines)
     if cloud_line:
         lines.append(e(cloud_line))
-    return "\
-".join(lines)
+    return "\n".join(lines)
 
 def _evidence_lines_for(s: WaveSetup, cards: Optional[Dict[str, Optional[Dict[str, Any]]]]) -> List[str]:
     """Informational evidence block for one setup. cards=None means 'not requested'. Never raises:
