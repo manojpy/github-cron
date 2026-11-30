@@ -63,7 +63,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import elliott_tracker as tracker
 from alert_registry import ELLIOTT_REGISTRY, is_elliott_key
-from alerts import _record_status_line, escape_markdown_v2, queue_failed_alert
+from alerts import (
+    DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
+    escape_markdown_v2, format_cloud_votes, queue_failed_alert,
+)
 from bot_config import Constants, cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
 from elliott_wave import (
@@ -230,9 +233,44 @@ def _gate_line(s: WaveSetup) -> Optional[str]:
     parts.append("wick/reversal ✓")
     return "Legacy gate: " + " · ".join(parts)
 
+def _wave_status_line(s: WaveSetup) -> str:
+    """'Elliott Wave 3 starting' (wave 3 / wave 5); other families keep their count text."""
+    title = _FAMILY_TITLE[s.family]
+    count = str(s.features.get("elliott_wave_count", "") or "")
+    if count.endswith("starting"):
+        return f"Elliott {title} starting"
+    return f"Elliott {title} · {count}" if count else f"Elliott {title}"
+
+
+def _plan_line(s: WaveSetup) -> str:
+    """'🛡 SL $0.2422 | TP1 $0.2476 (5.8R) | TP2 $0.2508 (9.8R)'. R is measured from the
+    setup's own entry and stop, so it is this setup's R, not the fixed 1%/2% scoring plan."""
+    entry, stop = float(s.entry_price), float(s.stop)
+    risk = abs(entry - stop)
+    parts = [f"🛡 SL {_format_price(stop)}"]
+    for i, t in enumerate(s.targets):
+        r = f" ({abs(float(t) - entry) / risk:.1f}R)" if risk > 0 else ""
+        parts.append(f"TP{i + 1} {_format_price(float(t))}{r}")
+    return " | ".join(parts)
+
+
+def _cloud_line_for(s: WaveSetup) -> Optional[str]:
+    """The four cloud votes for this setup's direction, read from the legacy gate snapshot of the
+    same candle. None when the switch is off or that snapshot is missing or from another candle."""
+    if not getattr(cfg, "ENABLE_CLOUD_VOTE_LINE", True):
+        return None
+    snap = LEGACY_COMMON_SNAPSHOT.get(s.pair)
+    if not snap or snap.get("ts") != int(s.signal_ts):
+        return None
+    votes = snap.get(f"clouds_{s.direction}")
+    if not votes or len(votes) != 4:
+        return None
+    return format_cloud_votes(*votes)
+
 def _setup_block(s: WaveSetup, verdict: Optional[str] = None,
                  evidence_lines: Optional[List[str]] = None,
-                 record_line: Optional[str] = None) -> str:
+                 record_line: Optional[str] = None,
+                 cloud_line: Optional[str] = None) -> str:
     e = escape_markdown_v2
     side = "BUY" if s.direction == "buy" else "SELL"
     icon = "🟢" if s.direction == "buy" else "🔴"
@@ -243,13 +281,12 @@ def _setup_block(s: WaveSetup, verdict: Optional[str] = None,
         + ("" if v.available else "*")
         for k, v in s.detail.items()
     )
-    tgt = " · ".join(f"T{i + 1} {_px(t)}" for i, t in enumerate(s.targets))
     lines = [
-        f"{icon} *{e(s.pair)}* — Elliott {e(_FAMILY_TITLE[s.family])} {e(side)}",
-        *([e(record_line)] if record_line else []),
+        e(f"🌊{icon} {s.pair} — {side} | {_format_price(float(s.entry_price))}{_fmt_score(float(s.score), 100.0)}"),
         e(f"Score {s.score:.0f}/100 · R/R {s.rr:.1f} · HTF {htf} · age {s.age_bars} bars"),
-        e(f"Count: {f.get('elliott_wave_count', '')}"),
-        e(f"Entry {_px(s.entry_price)} · Stop {_px(s.stop)} · {tgt}"),
+        e(_wave_status_line(s)),
+        *([e(record_line), ""] if record_line else []),
+        e(_plan_line(s)),
         e(f"Trigger {_px(s.trigger_level)} ({s.entry_distance_atr:.2f} ATR beyond) · "
           f"Invalidation {_px(s.invalidation)}"),
         e(f"Scores: {comp}"),
@@ -261,8 +298,10 @@ def _setup_block(s: WaveSetup, verdict: Optional[str] = None,
         lines.append(e(verdict))
     if evidence_lines:
         lines.extend(e(x) for x in evidence_lines)
-    return "\n".join(lines)
-
+    if cloud_line:
+        lines.append(e(cloud_line))
+    return "\
+".join(lines)
 
 def _evidence_lines_for(s: WaveSetup, cards: Optional[Dict[str, Optional[Dict[str, Any]]]]) -> List[str]:
     """Informational evidence block for one setup. cards=None means 'not requested'. Never raises:
@@ -278,22 +317,29 @@ def _evidence_lines_for(s: WaveSetup, cards: Optional[Dict[str, Optional[Dict[st
 def format_elliott_message(setups: List[WaveSetup],
                            verdicts: Optional[Dict[str, str]] = None,
                            evidence_cards: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
-                           record_lines: Optional[Dict[str, str]] = None) -> str:
+                           record_lines: Optional[Dict[str, str]] = None,
+                           cloud_lines: Optional[Dict[str, str]] = None,
+                           bias_context: Optional[Any] = None) -> str:
     e = escape_markdown_v2
     verdicts = verdicts or {}
     record_lines = record_lines or {}
-    head = e(f"🌊 {cfg.BOT_NAME} — Elliott Wave ({len(setups)})")
+    cloud_lines = cloud_lines or {}
     body = "\n\n".join(
         _setup_block(s, verdicts.get(s.family), _evidence_lines_for(s, evidence_cards),
-                     record_lines.get(s.event_id)) for s in setups)
+                     record_lines.get(s.event_id), cloud_lines.get(s.event_id)) for s in setups)
     # The OPEN time of the last closed 15m candle (the candle the setup fired on), like the
     # trade-update lines. It used to print the close time (open + 15 min).
     ts = max(s.signal_ts for s in setups)
-    foot = (f"📆 {e(format_ist_time(ts, '%d-%m-%Y'))} "
+    foot = (f"📆  {e(format_ist_time(ts, '%d-%m-%Y'))}{' ' * 24}"
             f"⏰ {e(format_ist_time(ts, '%H:%M IST'))}")
-    note = e("* = input unavailable, scored 0")
-    return f"{head}\n\n{body}\n\n{note}\n{foot}"
-
+    tail = []
+    if any(not v.available for s in setups for v in s.detail.values()):
+        tail.append(e("* = input unavailable, scored 0"))
+    tail.append(DIVIDER)
+    if cfg.ENABLE_BIAS_HEADER and bias_context is not None:
+        tail.append(_format_bias_header(bias_context))
+    tail.append(foot)
+    return f"{body}\n" + "\n".join(tail)
 
 # ── persistence helpers ──────────────────────────────────────────────────
 def _context(s: WaveSetup, disposition: str) -> Dict[str, Any]:
@@ -685,6 +731,7 @@ async def run_elliott_scan(
     telegram_queue: Any,
     log: logging.Logger,
     suppress_delivery: bool = False,
+    bias_context: Optional[Any] = None,
 ) -> Dict[str, int]:
     """Scan every pair on its last closed 15m candle, deliver the best eligible
     setups (caps + dedup) and record the rest as Shadowed. Then advance the
@@ -696,7 +743,7 @@ async def run_elliott_scan(
         return stats
     try:
         return await _run(parsed_cache, pairs, reference_time, state_db,
-                          telegram_queue, log, suppress_delivery, stats)
+                          telegram_queue, log, suppress_delivery, stats, bias_context)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -735,9 +782,8 @@ async def _prefetch_evidence(sdb: RedisStateStore) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
 
-
-async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stats
-               ) -> Dict[str, int]:
+async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stats,
+               bias_context=None) -> Dict[str, int]:
     if cfg.DRY_RUN_MODE:
         log.info("🌊 Elliott: DRY_RUN_MODE — scan skipped (nothing is claimed or recorded)")
         return stats
@@ -882,7 +928,9 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
         rec_state = await _one_trade_gate(sdb, selected, log)
         delivered_ids = await _deliver(selected, reference_time, sdb, tg, log,
                                        stats, why_not, verdicts, releases,
-                                       evidence_cards=evidence_cards, rec_state=rec_state)
+                                       evidence_cards=evidence_cards, rec_state=rec_state,
+                                       bias_context=bias_context)
+
         for _, s in selected:
             if s.event_id not in delivered_ids and s.event_id in slots:
                 p, k = slots[s.event_id]
@@ -1002,7 +1050,8 @@ async def _deliver(selected: List[Tuple[str, WaveSetup]], reference_time: int,
                    verdicts: Optional[Dict[str, str]] = None,
                    releases: Optional[List[str]] = None,
                    evidence_cards: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
-                   rec_state: Optional[Dict[str, Tuple[str, Optional[Dict[str, Any]]]]] = None) -> set:
+                   rec_state: Optional[Dict[str, Tuple[str, Optional[Dict[str, Any]]]]] = None,
+                   bias_context: Optional[Any] = None) -> set:
     """Send ONE Telegram message with the selected setups, then record them as
     Recorded outcomes. A failed send is parked in the dead-letter queue together
     with the outcome rows it owes; if even that fails the claims are released so
@@ -1016,7 +1065,13 @@ async def _deliver(selected: List[Tuple[str, WaveSetup]], reference_time: int,
     blocked = [(p, s) for p, s in selected
                if rec_state.get(s.event_id, ("RECORDED", None))[0] != "RECORDED"]
     record_lines = {s.event_id: _record_status_line(*rec_state[s.event_id]) for _, s in blocked}
-    message = format_elliott_message([s for _, s in selected], verdicts, evidence_cards, record_lines)
+    if cfg.ENABLE_WIN_RATE_FILTER:
+        # Same label as the MACD alerts: this setup is written to the Recorded outcomes.
+        for _, s in recordable:
+            record_lines[s.event_id] = _record_status_line("RECORDED", None)
+    cloud_lines = {s.event_id: cl for _, s in selected if (cl := _cloud_line_for(s))}
+    message = format_elliott_message([s for _, s in selected], verdicts, evidence_cards, record_lines,
+                                     cloud_lines, bias_context)
     outcomes = [_outcome_kwargs(p, s, "delivered") for p, s in recordable]
     sent = False
     try:

@@ -1296,8 +1296,12 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             "trend_gate_ok_buy": bool(trend_gate_ok_buy), "trend_gate_ok_sell": bool(trend_gate_ok_sell),
             "ichimoku_ok_buy": bool(ichimoku_filter_ok_buy), "ichimoku_ok_sell": bool(ichimoku_filter_ok_sell),
             "cpr_ok": bool(effective_cpr_ok),
+            # (Cirrus, Dynamic Flow, Gaussian, RMA) votes per side, for the Elliott alert's cloud line
+            "clouds_buy": (cirrus_ok_buy, dynamic_flow_ok_buy, gaussian_gate_ok_buy, rma_cloud_ok_buy),
+            "clouds_sell": (cirrus_ok_sell, dynamic_flow_ok_sell, gaussian_gate_ok_sell, rma_cloud_ok_sell),
         }
         early_trend_buy = early_trend_sell = False
+
         if cfg.EARLY_REVERSAL_MODE != "off":
             _mem = int(cfg.EARLY_REVERSAL_TREND_MEMORY_BARS)
             # Cheap pre-checks first. The trigger candle of a confirmed pullback closes green (buy) / red

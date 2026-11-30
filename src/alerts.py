@@ -589,7 +589,7 @@ async def _record_counterfactual_block(sdb: "RedisStateStore", pair_name: str, a
         except Exception as e:
             logger_pair.debug(f"Why-rejected log failed ({block_reason}): {e}")
 
-def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], setup_line: str, advice: PairAdvice, primary_emoji: Optional[str] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, short: bool = False, evidence_lines: Optional[List[str]] = None) -> str:
+def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], setup_line: str, advice: PairAdvice, primary_emoji: Optional[str] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, short: bool = False, evidence_lines: Optional[List[str]] = None, cloud_line: Optional[str] = None) -> str:
     """Structured Telegram body (MarkdownV2-escaped) WITHOUT bias/datetime footer.
     short=True (alert ignored because a trade is already open) keeps only the header,
     the setup line and the status line."""
@@ -609,6 +609,7 @@ def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score
         f"🎯 Conviction {conv} | {advice.label}",
         setup_line,
         *([pullback_line] if pullback_line else []),
+        *([record_line, ""] if record_line else []),
         advice.brain_line,
         advice.edge_line,
         advice.why_line,
@@ -619,9 +620,9 @@ def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score
         lines.append(advice.size_line)
     if evidence_lines:
         lines.extend(evidence_lines)
-    if record_line:
-        lines.append(record_line)
-    return "\n".join(escape_markdown_v2(x) for x in lines)
+    if cloud_line:
+        lines.append(cloud_line)
+    return "\n".join(escape_markdown_v2(x) for x in lines) 
 
 def _bias_alignment(direction: str, bias_context: Optional[BiasContext], min_edge: float = 0.10) -> str:
     """'with' / 'against' / 'neutral' relative to the pair-universe bias.
@@ -639,16 +640,21 @@ def _bias_alignment(direction: str, bias_context: Optional[BiasContext], min_edg
     market_up = up > down
     return "with" if (direction == "buy") == market_up else "against"
 
-def _cloud_vote_line(gr: "GateResult", is_buy: bool) -> str:
-    """One line with each cloud's vote for this direction: ✓ agrees, ✗ disagrees, – off/not ready."""
+def format_cloud_votes(cirrus: Optional[bool], flow: Optional[bool], gauss: Optional[bool], rma: Optional[bool]) -> str:
+    """One line with each cloud's vote for the alert's direction: ✓ agrees, ✗ disagrees, – off/not ready.
+    Shared by the MACD alerts and the Elliott alerts."""
     def _v(x: Optional[bool]) -> str:
         return "✓" if x is True else "✗" if x is False else "–"
+    agree = sum(1 for x in (cirrus, flow, gauss, rma) if x is True)
+    return f"☁️ Clouds {agree}/4 — Cirrus {_v(cirrus)} · Flow {_v(flow)} · Gaussian {_v(gauss)} · RMA {_v(rma)}"
+
+def _cloud_vote_line(gr: "GateResult", is_buy: bool) -> str:
+    """The cloud-vote line for one pair's GateResult."""
     cirrus = gr.cirrus_ok_buy if is_buy else gr.cirrus_ok_sell
     flow = gr.dynamic_flow_ok_buy if is_buy else gr.dynamic_flow_ok_sell
     gauss = gr.gaussian_gate_ok_buy if is_buy else gr.gaussian_gate_ok_sell
     rma = gr.rma_cloud_ok_buy if is_buy else gr.rma_cloud_ok_sell
-    agree = sum(1 for x in (cirrus, flow, gauss, rma) if x is True)
-    return f"☁️ Clouds {agree}/4 — Cirrus {_v(cirrus)} · Flow {_v(flow)} · Gaussian {_v(gauss)} · RMA {_v(rma)}"
+    return format_cloud_votes(cirrus, flow, gauss, rma)
 
 def _record_status_line(status: str, active: Optional[Dict[str, Any]]) -> str:
     """One-line Telegram label for the one-active-trade rule."""
@@ -670,7 +676,7 @@ def _record_status_line(status: str, active: Optional[Dict[str, Any]]) -> str:
         return f"⏸ Cooldown — same-direction trade recently closed, not recorded until the {resume} candle"
     return "📝 Recorded as trade"
 
-def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], items: List[Tuple[str, str]], keys: List[str], tq_by_key: Dict[str, Optional[Dict[str, Any]]], votes: Optional[Dict[str, bool]], required: Optional[float], bias_context: Optional[BiasContext], logger_pair: logging.Logger, pb_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, adx_val: Optional[float] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, decision_sink: Optional[Dict[str, Any]] = None, exhaustion: Optional[Dict[str, Any]] = None, short: bool = False, evidence_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None) -> Tuple[str, Optional[str]]:
+def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], items: List[Tuple[str, str]], keys: List[str], tq_by_key: Dict[str, Optional[Dict[str, Any]]], votes: Optional[Dict[str, bool]], required: Optional[float], bias_context: Optional[BiasContext], logger_pair: logging.Logger, pb_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, adx_val: Optional[float] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, decision_sink: Optional[Dict[str, Any]] = None, exhaustion: Optional[Dict[str, Any]] = None, short: bool = False, evidence_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, cloud_line: Optional[str] = None) -> Tuple[str, Optional[str]]:
     """Build the rich body for one pair/direction and return (body, verdict).
     Never raises: any failure degrades to a plain header + setup line (verdict
     None) so an alert is never lost to a formatting bug."""
@@ -746,6 +752,7 @@ def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int
             pullback_line=pullback_line,
             short=short,
             evidence_lines=evidence_lines,
+            cloud_line=cloud_line,
         )
         return body, advice.verdict
     except Exception as e:
@@ -4430,6 +4437,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
         record_status = "RECORDED"
         record_active: Optional[Dict[str, Any]] = None
         record_line: Optional[str] = None
+        cloud_line: Optional[str] = None
         # Verdict + conviction exactly as shown on Telegram; stored with the trade
         # (context["advisor_seen"]) before the outcome exists, so the Trust Meter can
         # later grade them. Filled by build_pair_msg_and_verdict(decision_sink=...).
@@ -4467,7 +4475,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
         if alerts_to_send and cfg.ENABLE_CLOUD_VOTE_LINE and record_status != "IGNORED":
             _cloud_line = _cloud_vote_line(gr, bool(is_buy_batch))
             logger_pair.info(f"[{pair_name}] {_cloud_line}")
-            record_line = f"{record_line}\n{_cloud_line}" if record_line else _cloud_line
+            cloud_line = _cloud_line
 
         if batch_mode and alerts_to_send:
             direction = "buy" if is_buy_batch else "sell"
@@ -4500,6 +4508,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 bias_context=bias_context,
                 logger_pair=logger_pair,
                 record_line=record_line,
+                cloud_line=cloud_line,
                 pullback_line=_join_lines(
                     pullback_message_line(context, direction, keys),
                     exhaustion_message_line(context, direction, keys),

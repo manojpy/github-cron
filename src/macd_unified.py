@@ -1608,6 +1608,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             parsed_cache, [t[0] for t in prepared_tasks], reference_time,
             state_db, telegram_queue, logger_main,
             suppress_delivery=bool(kill_switch_active_run or kill_switch_tripped_this_run),
+            bias_context=bias_context,
         )
         ELLIOTT_RUN_STATS.clear()
         ELLIOTT_RUN_STATS.update(_ew_stats or {})
