@@ -643,8 +643,7 @@ def _bias_alignment(direction: str, bias_context: Optional[BiasContext], min_edg
 def format_cloud_votes(cirrus: Optional[bool], flow: Optional[bool], gauss: Optional[bool], rma: Optional[bool]) -> str:
     """One line with each cloud's vote for the alert's direction: ✓ agrees, ✗ disagrees, – off/not ready.
     Shared by the MACD alerts and the Elliott alerts."""
-
-def _v(x: Optional[bool]) -> str:
+    def _v(x: Optional[bool]) -> str:
         return "✓" if x is True else "✗" if x is False else "–"
     return f"☁️ — Cirrus {_v(cirrus)} · Flow {_v(flow)} · Gaussian {_v(gauss)} · RMA {_v(rma)}"
 
