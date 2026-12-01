@@ -2084,7 +2084,7 @@ class RedisStateStore:
             )
             return "failed"
 
-    # ── Vote-count history (OOD gate) ────────────────────────────────────
+    # ─����� Vote-count history (OOD gate) ────────────────────────────────────
 
     async def record_vote_count(self, alert_key: str, votes: Dict[str, bool]) -> None:
         if self.degraded or not self._redis:
@@ -3363,7 +3363,7 @@ class RedisStateStore:
         missing_score_count = 0
         bad_payload_count = 0
 
-        stats_ttl = max(cfg.STATE_EXPIRY_DAYS * 86400, 7 * 86400)
+        stats_ttl = cfg.stats_ttl_seconds()
         resolved_for_file: List[Dict[str, Any]] = []
         early_for_file: List[Dict[str, Any]] = []
         close_events: List[Dict[str, Any]] = []
@@ -3698,8 +3698,7 @@ class RedisStateStore:
             return
         resolved_count = 0
         hiconf_pct = getattr(cfg, "BRAIN_REWARDABLE_MIN_CONFLUENCE_PCT", 80.0)
-
-        stats_ttl = max(cfg.STATE_EXPIRY_DAYS * 86400, 7 * 86400)
+        stats_ttl = cfg.stats_ttl_seconds()
         resolved_for_file: List[Dict[str, Any]] = []
         early_for_file: List[Dict[str, Any]] = []
         close_events: List[Dict[str, Any]] = []
@@ -3986,7 +3985,10 @@ class RedisStateStore:
                 wins = int((data or {}).get("wins", 0)) + int((co or {}).get("wins", 0))
                 losses = int((data or {}).get("losses", 0)) + int((co or {}).get("losses", 0))
                 total = wins + losses
-                if total < cfg.MIN_WIN_RATE_SAMPLE:
+                _min_n = cfg.MIN_WIN_RATE_SAMPLE
+                if cfg.WIN_RATE_FILTER_MODE == "posterior":
+                    _min_n = min(_min_n, cfg.WIN_RATE_FILTER_MIN_SAMPLE)
+                if total < _min_n:
                     out[ak] = (None, total)
                 else:
                     out[ak] = (wins / total, total)

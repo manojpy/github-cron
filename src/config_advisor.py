@@ -74,8 +74,9 @@ NEVER_TOUCH = frozenset({
     # The Brain's shadow-rejection evidence comes from this filter. Switching it off
     # removes the main quality gate AND starves every gate test in this module.
     "ENABLE_WIN_RATE_FILTER",
+    # These define what a "win" is and what break-even means, so they move the yardstick.
+    "OUTCOME_PRIMARY_METRIC", "OUTCOME_BREAKEVEN_WR",
 })
-
 
 def default_params() -> Dict[str, Any]:
     return {

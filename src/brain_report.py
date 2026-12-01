@@ -1855,10 +1855,13 @@ def _health_rows(F: Dict[str, Any], cfg) -> List[Tuple[str, str, str]]:
         if ece is None:
             add("⚪", "Calibration", f"no curve measured yet; gate {gate}")
             return
-        icon = "🟢" if ece <= 0.10 else "🟡" if ece <= 0.20 else "🔴"
+        # The confluence % is a vote tally, not a probability, so its gap to the observed win
+        # rate is large by construction (about 0.4 on the Oct-Nov archive). It is shown for
+        # information and does not turn the health line red; only a failed save does.
+        icon = "🟡"
         if saved == "FAILED":
             icon = "🔴"
-        add(icon, "Calibration", f"error (ECE) {ece:.2f}, lower is better; curve saved: {saved or 'n/a'}; gate {gate}")
+        add(icon, "Calibration", f"score-vs-result gap (ECE) {ece:.2f}, informational (the score is a vote tally, not a probability); curve saved: {saved or 'n/a'}; gate {gate}")
 
     def online() -> None:
         om = ai.get("online_model")

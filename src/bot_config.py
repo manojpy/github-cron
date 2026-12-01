@@ -9,7 +9,7 @@ import re
 import logging
 import asyncio
 from pathlib import Path
-from typing import Dict, Any, List, Literal
+from typing import Dict, Any, List, Literal, Optional
 from datetime import datetime, timezone
 from pydantic import BaseModel, Field, field_validator, model_validator, ConfigDict, PrivateAttr
 from config_base import (
@@ -73,6 +73,7 @@ class BotConfig(BaseModel):
     TELEGRAM_RETRIES: int = 3
     MEMORY_LIMIT_BYTES: int = 400_000_000
     STATE_EXPIRY_DAYS: int = 11
+    STATS_TTL_DAYS: int = Field(default=0, ge=0, le=365, description="Expiry of the win/loss counter hashes (alert_stats, shadow_stats and their session and high-confidence variants). 0 = use STATE_EXPIRY_DAYS. A counter only gets its expiry refreshed when that pair+key resolves a trade, so a key that trades less often than the expiry loses its whole history; set this at or above BRAIN_ANALYSIS_WINDOW_DAYS")
     LOG_LEVEL: str = "INFO"
     ENABLE_BATCHED_ALERTS: bool = Field(default=True, description="Combine all pair alerts into one run-level message instead of sending per-pair")
     ENABLE_ADX_FILTER: bool = Field(default=True)
@@ -160,7 +161,8 @@ class BotConfig(BaseModel):
     OUTCOME_LOOKAHEAD_CANDLES: int = Field(default=12, ge=1, le=96) 
     OUTCOME_FAVORABLE_MOVE_PCT: float = Field(default=0.5, ge=0.01, le=10.0) 
     OUTCOME_FILL_DELAY_CANDLES: int = Field(default=1, ge=0, le=4, description="15m candles of latency assumed between signal and simulated fill, used to compute fill_price/entry_slip_pct for realistic net P&L. 0 = no live-order bot exists, so this can never be a real broker fill.")
-    MIN_WIN_RATE_SAMPLE: int = Field(default=20, ge=1)   
+    MIN_WIN_RATE_SAMPLE: int = Field(default=20, ge=1)
+    WIN_RATE_FILTER_MIN_SAMPLE: int = Field(default=20, ge=1, description="posterior mode only: smallest pair+key sample the live win-rate filter will judge. Default 20 keeps today's behaviour (the filter is silent until a pair+key has MIN_WIN_RATE_SAMPLE results, which none has reached). Lower it (for example 8) to let the class and alert-key priors judge thin samples; expect many more blocks at the current win rate") 
     MIN_WIN_RATE: float = Field(default=0.55, ge=0.0, le=1.0)    
     GATE_TARGET_MODE: str = Field(default="fixed", pattern="^(fixed|breakeven)$", description="Win-rate target the LIVE gates (pair+key win-rate filter, calibration gate, trade-quality calibration layer) compare against. fixed = MIN_WIN_RATE. breakeven = the cost-aware break-even win rate of the fixed bracket (stop OUTCOME_MAE_LOSS_PCT, reward OUTCOME_RR_TARGET, round-trip fees and slippage) plus GATE_BREAKEVEN_MARGIN, never above MIN_WIN_RATE. Reports keep using MIN_WIN_RATE")
     GATE_BREAKEVEN_MARGIN: float = Field(default=0.05, ge=0.0, le=0.30, description="Safety margin added to the break-even win rate when GATE_TARGET_MODE = breakeven")
@@ -189,6 +191,7 @@ class BotConfig(BaseModel):
     CANDIDATE_RESOLVE_OUTCOMES: bool = Field(default=True, description="Grade candidate-only rows that carry an entry price (ignored_open_trade, ignored_cooldown, skipped_active) with the same stop/target/horizon rules as Recorded trades, once their horizon has passed. Results go to the separate Redis hash candidate_resolved:<pair> (30-day TTL), never to the outcome streams, archive, totals or win-rate stats, and feed only the Brain report's 'skipped signals' block. Needs CANDIDATE_LOG_MAX_PER_PAIR above 0")
     OUTCOME_MAE_LOSS_PCT: float = Field(default=0.5, ge=0.01, le=10.0)   
     OUTCOME_PRIMARY_METRIC: str = Field(default="mfe", pattern="^(mfe|net_pnl_pct|close)$")
+    OUTCOME_BREAKEVEN_WR: Optional[float] = Field(default=None, ge=0.05, le=0.95, description="Break-even win rate to use instead of the one computed from the bracket. The computed figure (39.3% for stop 1%, target 2R, 0.18% costs) assumes every trade ends at the target or the stop. With OUTCOME_PRIMARY_METRIC = net_pnl_pct, timeouts that close in profit count as wins, and the break-even is higher (about 44% on the Oct-Nov archive). None = use the computed figure")
     OUTCOME_RR_TARGET: float = Field(default=2.0, ge=1.0, le=5.0) 
     OUTCOME_TIE_USE_5M: bool = Field(default=True, description="When ONE 15m candle touched both the target and the stop, walk its three 5m candles in time order and grade the trade by whichever level was touched first. If the 5m data is missing or incomplete, or a single 5m candle touched both, the trade is still graded as a stop (the old pessimistic rule). Affects only trades graded after the change; earlier rows keep their label")
     OUTCOME_BONUS_RR: float = Field(default=3.0, ge=2.0, le=10.0) 
@@ -207,6 +210,7 @@ class BotConfig(BaseModel):
     BRAIN_OVERRIDE_COOLDOWN_SECONDS: int = Field(default=14400, ge=600, le=86400, description="Min seconds between rewardable overrides for the same alert_key")
     BRAIN_STAR_ALERT_WR: float = Field(default=0.70, ge=0.5, le=1.0, description="Win rate above which an alert is flagged as a star performer")
     BRAIN_ANALYSIS_WINDOW_DAYS: int = Field(default=30, ge=7, le=365, description="Only analyze outcomes from the last N days")
+    BRAIN_BOOTSTRAP_BLOCK_HOURS: float = Field(default=6.0, ge=0.25, le=72.0, description="Length of the clock-time blocks the EV bootstrap resamples. Trades that open close together in time move together, so whole blocks are resampled, not single trades")
     BRAIN_MEDIUM_WINDOW_DAYS: int = Field(default=90, ge=7, le=365, description="Medium-history window for layered_window_analysis — compared against BRAIN_ANALYSIS_WINDOW_DAYS (recent) and BRAIN_LONG_WINDOW_DAYS (long) to tell 'historically good but currently weak' apart from 'always weak'")
     BRAIN_LONG_WINDOW_DAYS: int = Field(default=180, ge=7, le=730, description="Long-history window for layered_window_analysis — see BRAIN_MEDIUM_WINDOW_DAYS")
     ENABLE_LAYERED_WINDOW_ANALYSIS: bool = Field(default=True, description="Adds a recent/medium/long-history (30d/90d/180d by default) per-alert net-EV comparison to the brain report. Purely diagnostic — never changes live gating on its own")
@@ -869,6 +873,8 @@ class BotConfig(BaseModel):
         2 x (fee + slippage) as a share of the stop distance:
             breakeven = (1 + cost_R) / (1 + RR)
         With a 1% stop, RR 2.0 and 0.06% fee + 0.03% slippage per side this is 39.3%."""
+        if self.OUTCOME_BREAKEVEN_WR is not None:
+            return float(self.OUTCOME_BREAKEVEN_WR)
         stop_pct = max(float(self.OUTCOME_MAE_LOSS_PCT), 1e-6)
         cost_r = 2.0 * (float(self.BRAIN_FEE_PCT) + float(self.BRAIN_SLIPPAGE_PCT)) * 100.0 / stop_pct
         return min(0.95, max(0.05, (1.0 + cost_r) / (1.0 + float(self.OUTCOME_RR_TARGET))))
@@ -879,6 +885,11 @@ class BotConfig(BaseModel):
             if pair in members:
                 return str(name)
         return "other"
+
+    def stats_ttl_seconds(self) -> int:
+        """Expiry for the win/loss counter hashes: STATS_TTL_DAYS, else STATE_EXPIRY_DAYS, never under 7 days."""
+        days = int(self.STATS_TTL_DAYS) if int(self.STATS_TTL_DAYS) > 0 else int(self.STATE_EXPIRY_DAYS)
+        return max(days * 86400, 7 * 86400)
 
     def gate_target_wr(self) -> float:
         """Win-rate target for the live gates (see GATE_TARGET_MODE)."""
@@ -929,6 +940,12 @@ class BotConfig(BaseModel):
             warnings.append(
                 "ENABLE_ICHIMOKU_COMMON_FILTER is True but ICHIMOKU_CLOUD_ENABLED is False — "
                 "the Ichimoku common filter will have no effect"
+            )
+        if not self.ENABLE_WIN_RATE_FILTER and (self.ENABLE_BRAIN or self.ENABLE_SINGLE_ACTIVE_TRADE or self.ENABLE_CALIBRATION_GATE):
+            warnings.append(
+                "ENABLE_WIN_RATE_FILTER is False: this also stops Recorded outcomes, outcome resolution, "
+                "the calibration gate, Brain vetoes and trade quality, and the one-open-trade-per-pair rule "
+                "(they are all tied to this one switch)"
             )
         if self.MAX_ALERTS_PER_PAIR > 15:
             warnings.append(

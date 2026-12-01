@@ -1308,6 +1308,9 @@ class BrainCore:
                 continue
         if str(getattr(cfg, "OUTCOME_COST_MODEL", "flat")) == "flat":
             recost_rows(parsed, (float(cfg.BRAIN_FEE_PCT) + float(cfg.BRAIN_SLIPPAGE_PCT)) * 2 * 100.0)
+        if str(getattr(cfg, "OUTCOME_PRIMARY_METRIC", "mfe")) == "net_pnl_pct":
+            from threshold_stats import relabel_rows_by_net_pnl
+            relabel_rows_by_net_pnl(parsed, (float(cfg.BRAIN_FEE_PCT) + float(cfg.BRAIN_SLIPPAGE_PCT)) * 2 * 100.0)
         return parsed
 
     async def _get_rows(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:

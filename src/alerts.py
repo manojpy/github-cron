@@ -1550,6 +1550,7 @@ _SHADOW_REASON_TEXT = {
     "win_rate_filter": "win-rate filter",
     "verdict_firewall": "verdict firewall",
     "run_cap": "run cap",
+    "global_budget": "alert budget",
     "playbook_veto": "playbook veto",
     "hypothesis_veto": "hypothesis veto",
     "brain_disabled": "alert disabled by Brain",
@@ -1720,6 +1721,7 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
     # ── Global budget enforcement ──
     total_budget = sum(p.budget_count for p in ordered)
     dropped_pairs: List[str] = []
+    dropped_payloads: List[AlertPayload] = []
     async with alerts_sent_lock:
         if alerts_sent_ref[0] + total_budget > max_alerts_per_run:
             allowed = max_alerts_per_run - alerts_sent_ref[0]
@@ -1731,6 +1733,7 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
                     running += p.budget_count
                 else:
                     dropped_pairs.append(p.pair_name)
+                    dropped_payloads.append(p)
                     # Release dedup claims for dropped payloads
                     for dk in p.dedup_keys:
                         await sdb.release_recent_alert(p.pair_name, dk)
@@ -1740,6 +1743,14 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
                 f"Combined dispatch truncated to fit global limit "
                 f"({sum(p.budget_count for p in ordered)}/{max_alerts_per_run})"
             )
+
+    # Same as the firewall and the run cap: leave a shadow record for every payload the budget cut.
+    for p in dropped_payloads:
+        if p.record_shadow is not None:
+            try:
+                await p.record_shadow("global_budget")
+            except Exception as e:
+                logger_run.debug(f"global_budget shadow record failed for {p.pair_name}: {e}")
 
     if dropped_pairs:
         try:
@@ -3492,6 +3503,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 f"RS={macro_shadow['relative_strength']}, multiplier={macro_multiplier:.2f}"
                 f"{' [LIVE]' if getattr(cfg, 'MACRO_CONTEXT_LIVE', False) else ' (SHADOW ONLY)'}"
             )
+        _required_confluence_fn: Optional[Callable[[float], float]] = None   # set below only when the gate runs
 
         # ── Existing confluence gate, but with macro multiplier ─────────────
         if alerts_to_send and cfg.ENABLE_CONFLUENCE_GATE and confluence_score is not None and confluence_total is not None:
@@ -3510,6 +3522,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 if getattr(cfg, "MACRO_CONTEXT_LIVE", False):
                     req = req * macro_multiplier
                 return req
+
+            _required_confluence_fn = _required_confluence
 
             def _macro_adjusted_required(req: float) -> float:
                 # Requirement as the macro modifier would set it. `req` already carries
@@ -3647,6 +3661,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             )
             cohort_prior_map = await _fetch_cohort_priors(sdb, pair_name, alert_keys_to_check)
             current_session = _get_session_from_ts(ts_curr) if getattr(cfg, "ENABLE_SESSION_FILTER", False) else None
+            # The ML models are trained with the real session, so score them with it whether or not the session filter is on.
+            _session_now = _get_session_from_ts(ts_curr)
             surviving_alerts = []
           
             for alert_title, alert_extra, alert_key in alerts_to_send:
@@ -3722,6 +3738,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     # ── Trade-quality label (advisory; hard-blocks only when ENABLE_QUALITY_HARD_BLOCK) ─
                     if brain_engine and alert_total and alert_total > 0 and alert_score is not None:
                         hyp_ctx: Optional[Dict[str, Any]] = None
+                        live_context: Optional[Dict[str, Any]] = None   # reset per alert so a failure below cannot reuse the previous alert's context
                         try:
                             live_context = {
                                 "rsi_curr": context.get("rsi_curr"),
@@ -3770,7 +3787,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                                 alert_score / alert_total * 100.0, adx_val,
                                 live_context=live_context,
                                 votes=alert_votes,
-                                session=current_session or "unknown",
+                                session=_session_now or "unknown",
                             )
 
                         except Exception as e:
@@ -3888,6 +3905,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             (getattr(cfg, "ENABLE_ML_EV_SHADOW", False)
                              or getattr(cfg, "ENABLE_ML_EV_GATE", False))
                             and ml_market_state_model is not None
+                            and live_context is not None
                         ):
                             try:
                                 # Model + curve are pre-loaded once per run in
@@ -3897,7 +3915,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                                     ml_market_state_model,
                                     votes=alert_votes,
                                     context=live_context,
-                                    session=current_session or "unknown",
+                                    session=_session_now or "unknown",
                                     direction=direction,
                                 )
                                 if p_raw is not None:
@@ -4343,8 +4361,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             if not should_send:
                 logger_pair.info(
                     f"[{pair_name}] Coalesced {direction} dedup — "
-                    f"Telegram send suppressed; removing pending real-outcome "
-                    f"records because no alert was delivered."
+                    f"Telegram send suppressed; no real-outcome record was written "
+                    f"for this candle (records are written only after delivery)."
                 )
 
                 # Nothing to cancel: pending outcomes are only written AFTER Telegram
@@ -4480,15 +4498,10 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             direction = "buy" if is_buy_batch else "sell"
             items = [(t, e) for t, e, _ in alerts_to_send[:25]]
             keys = [k for _, _, k in alerts_to_send[:25]]
-
-            try:
-                # _required_confluence only exists when the confluence gate ran
-                _req_msg = (
-                    _required_confluence(confluence_total)
-                    if cfg.ENABLE_CONFLUENCE_GATE and confluence_total else None
-                )
-            except NameError:
-                _req_msg = None
+            _req_msg = (
+                _required_confluence_fn(confluence_total)
+                if _required_confluence_fn is not None and cfg.ENABLE_CONFLUENCE_GATE and confluence_total else None
+            )
             _evidence_cards = await _evidence_cards_for(brain_engine, keys, direction)
             msg, pair_verdict = build_pair_msg_and_verdict(
                 pair=pair_name,
@@ -4746,15 +4759,10 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             direction = "buy" if is_buy_batch else "sell"
             items = [(t, e) for t, e, _ in alerts_to_send[:25]]
             keys = [k for _, _, k in alerts_to_send[:25]]
-
-            try:
-                # _required_confluence only exists when the confluence gate ran
-                _req_msg = (
-                    _required_confluence(confluence_total)
-                    if cfg.ENABLE_CONFLUENCE_GATE and confluence_total else None
-                )
-            except NameError:
-                _req_msg = None
+            _req_msg = (
+                _required_confluence_fn(confluence_total)
+                if _required_confluence_fn is not None and cfg.ENABLE_CONFLUENCE_GATE and confluence_total else None
+            )
             _evidence_cards = await _evidence_cards_for(brain_engine, keys, direction)
             msg, _ = build_pair_msg_and_verdict(
                 pair=pair_name,

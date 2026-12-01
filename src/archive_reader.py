@@ -407,4 +407,7 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
         )
     if str(getattr(cfg, "OUTCOME_COST_MODEL", "flat")) == "flat":
         recost_rows(rows, (float(cfg.BRAIN_FEE_PCT) + float(cfg.BRAIN_SLIPPAGE_PCT)) * 2 * 100.0)
+    if str(getattr(cfg, "OUTCOME_PRIMARY_METRIC", "mfe")) == "net_pnl_pct":
+        from threshold_stats import relabel_rows_by_net_pnl
+        relabel_rows_by_net_pnl(rows, (float(cfg.BRAIN_FEE_PCT) + float(cfg.BRAIN_SLIPPAGE_PCT)) * 2 * 100.0)
     return (rows, stats) if return_stats else rows

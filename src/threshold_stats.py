@@ -361,6 +361,23 @@ def row_net_pnl_pct(row: Row, total_cost_pct: float) -> float:
     mag = abs(float(row.get("pct_move", 0.0)))
     return (mag - total_cost_pct) if row["win"] else -(mag + total_cost_pct)
 
+def relabel_rows_by_net_pnl(rows: List[Row], total_cost_pct: float) -> int:
+    """Make each row's `win` mean "closed with a profit after costs", in place.
+
+    Used when OUTCOME_PRIMARY_METRIC = net_pnl_pct, so rows stored before the switch
+    (labelled by the old "close above the fill" rule) agree with rows labelled after it.
+    A trade that timed out slightly in profit, but not by enough to cover the round-trip
+    cost, becomes a loss (win_weight 0). Idempotent. Returns how many rows changed."""
+    changed = 0
+    for r in rows:
+        new_win = row_net_pnl_pct(r, total_cost_pct) > 0
+        if bool(r.get("win")) != new_win:
+            r["win"] = new_win
+            if not new_win:
+                r["win_weight"] = 0.0
+            changed += 1
+    return changed
+
 def favourable_move(row: Row) -> float:
     """Gross move magnitude in percent: the bracket distance when the stop or
     target decided the trade, else the horizon-close move."""
@@ -516,16 +533,19 @@ def find_knee_point(caps_data: List[CapRow], min_sample: int = 30, smooth_window
     return best_knee
 
 def compute_ev_by_cap(rows: List[Row], caps: List[float], min_sample: int = 10):
-    """EV (and win/loss magnitudes for R:R) per trade for each cap level.
-    Returns list of (cap, n, wr, ev, avg_win_magnitude, avg_loss_magnitude)."""
+    """NET EV (after costs, bracket exits) per trade for each cap level, plus win/loss
+    magnitudes for R:R. Returns list of (cap, n, wr, ev, avg_win_magnitude, avg_loss_magnitude).
+    ev comes from ev_and_kelly_for, the same figure the EV gate uses; the label split in
+    ev_and_rr_for is gross of costs and is used here only for the R:R magnitudes."""
     ev_data = []
     for cap in caps:
         subset = [r for r in rows if r["score"] >= cap]
         if len(subset) < min_sample:
             continue
-        ev, _rr, avg_w, avg_l = ev_and_rr_for(subset)
+        _gross_ev, _rr, avg_w, avg_l = ev_and_rr_for(subset)
+        net_ev = ev_and_kelly_for(subset)[0]
         wr = sum(r["win"] for r in subset) / len(subset)
-        ev_data.append((cap, len(subset), wr, ev, avg_w, avg_l))
+        ev_data.append((cap, len(subset), wr, net_ev, avg_w, avg_l))
     return ev_data
 
 def pain_adjusted_win_rate(rows: List[Row], min_sample: int = 10) -> Dict[str, Dict[str, Any]]:
@@ -734,18 +754,23 @@ def _percentile(data: List[float], p: float) -> float:
         return s[f]
     return s[f] * (c - k) + s[c] * (k - f)
 
-def bootstrap_ev_ci(rows: List[Row], n_sims: int = 1000, block_size: int = 20, seed: Optional[int] = None) -> Dict[str, Any]:
-    """Block-bootstrap EV distribution. Returns mean / p5 / p95 EV."""
+def bootstrap_ev_ci(rows: List[Row], n_sims: int = 1000, block_size: int = 20, seed: Optional[int] = None, block_hours: Optional[float] = None) -> Dict[str, Any]:
+    """Block-bootstrap EV distribution. Returns mean / p5 / p95 EV.
+
+    Blocks are CLOCK-TIME buckets (BRAIN_BOOTSTRAP_BLOCK_HOURS, default 6 h), not runs of
+    `block_size` rows. Up to ~30 pairs fire on the same candle and move together, so a run
+    of 20 rows can be one 15-minute burst and the interval came out too narrow.
+    `block_size` now only sets the minimum row count (block_size * 3)."""
     if len(rows) < block_size * 3:
         return {"valid": False, "error": "insufficient_data"}
 
     rng = random.Random(seed)
-    ordered = sorted(rows, key=lambda r: r.get("entry_ts", 0))
-    blocks = [
-        ordered[i:i + block_size]
-        for i in range(0, len(ordered), block_size)
-    ]
-    blocks = [b for b in blocks if b]
+    _hours = float(block_hours if block_hours is not None else getattr(cfg, "BRAIN_BOOTSTRAP_BLOCK_HOURS", 6.0))
+    _bucket_sec = max(900, int(_hours * 3600))
+    _buckets: Dict[int, List[Row]] = {}
+    for r in rows:
+        _buckets.setdefault(int(r.get("entry_ts", 0) or 0) // _bucket_sec, []).append(r)
+    blocks = [_buckets[k] for k in sorted(_buckets)]
     if len(blocks) < 5:
         return {"valid": False, "error": "insufficient_blocks"}
 

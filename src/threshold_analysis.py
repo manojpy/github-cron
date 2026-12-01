@@ -1088,13 +1088,14 @@ def recommend_threshold(rows: List[Row], target_winrate: float = 0.55, min_sampl
     rec_subset = [r for r in rows if r["score"] >= recommended]
     rec_n = len(rec_subset)
     rec_wr = sum(r["win"] for r in rec_subset) / rec_n if rec_n else 0.0
-    ev, rr, avg_w, avg_l = ev_and_rr_for(rec_subset)
+    _gross_ev, rr, avg_w, avg_l = ev_and_rr_for(rec_subset)
+    ev = ev_and_kelly_for(rec_subset)[0]   # net of costs, same as the EV gate
     rec_wilson_lo, rec_wilson_hi = (0.0, 0.0)
     if rec_n:
         rec_wilson_lo, rec_wilson_hi, _ = wilson_ci(int(round(rec_wr * rec_n)), rec_n)
     result.update({
         "recommended": recommended,
-        "rec_n": rec_n, "rec_wr": rec_wr, "rec_ev": ev, "rec_rr": rr,
+        "rec_n": rec_n, "rec_wr": rec_wr, "rec_ev": ev, "rec_gross_ev": _gross_ev, "rec_rr": rr,
         "rec_avg_win": avg_w, "rec_avg_loss": avg_l,
         "rec_wilson_lo": rec_wilson_lo, "rec_wilson_hi": rec_wilson_hi,
         "confidence": confidence_label(rec_n, rec_wilson_lo, rec_wilson_hi) if rec_n else "LOW",
