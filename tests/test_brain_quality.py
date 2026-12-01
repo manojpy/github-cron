@@ -811,7 +811,8 @@ def test_prob_wr_at_least_matches_beta_tail_and_edges():
 
 def test_breakeven_and_gate_target(monkeypatch):
     for k, v in dict(OUTCOME_MAE_LOSS_PCT=1.0, OUTCOME_RR_TARGET=2.0, BRAIN_FEE_PCT=0.0006,
-                     BRAIN_SLIPPAGE_PCT=0.0003, MIN_WIN_RATE=0.55, GATE_BREAKEVEN_MARGIN=0.05).items():
+                     BRAIN_SLIPPAGE_PCT=0.0003, MIN_WIN_RATE=0.55, GATE_BREAKEVEN_MARGIN=0.05,
+                     OUTCOME_BREAKEVEN_WR=None).items():
         monkeypatch.setattr(brain_mod.cfg, k, v, raising=False)
     assert abs(brain_mod.cfg.breakeven_wr() - 0.3933) < 1e-3          # (1 + 0.18R) / (1 + 2R)
     monkeypatch.setattr(brain_mod.cfg, "GATE_TARGET_MODE", "fixed", raising=False)
@@ -839,7 +840,7 @@ def _override(monkeypatch, wins, losses, proven=True):
     for k, v in dict(BRAIN_REWARDABLE_MIN_CONFLUENCE_PCT=80.0, BRAIN_REWARDABLE_MIN_SHADOW_SAMPLE=10,
                      BRAIN_REWARDABLE_MIN_SHADOW_WR=0.60, BRAIN_REWARDABLE_REQUIRE_PROVEN_EDGE=proven,
                      OUTCOME_MAE_LOSS_PCT=1.0, OUTCOME_RR_TARGET=2.0, BRAIN_FEE_PCT=0.0006,
-                     BRAIN_SLIPPAGE_PCT=0.0003).items():
+                     BRAIN_SLIPPAGE_PCT=0.0003, OUTCOME_BREAKEVEN_WR=None).items():
         monkeypatch.setattr(brain_mod.cfg, k, v, raising=False)
     b = object.__new__(brain_mod.BrainCore)
     b.sdb = _OverrideSdb(wins, losses)
