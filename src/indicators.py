@@ -1277,101 +1277,83 @@ class OrderBlock:
     is_demand: bool
     is_internal: bool = False 
 
-def find_pine_ob(parsed_h, parsed_l, break_idx, pivot_idx, is_bullish_break):
-    """LuxAlgo SMC storeOrdeBlock(): scan parsedLows (bullish) / parsedHighs (bearish)
-    over array.slice(pivotBar, breakBar) = bars [pivot_idx .. break_idx-1] (pivot bar
-    INCLUDED, break bar excluded). array.indexof() returns the FIRST (oldest) match.
-    The box is parsedHighs[idx] / parsedLows[idx] of that bar."""
-    if break_idx <= pivot_idx:
-        return None
-    if is_bullish_break:
-        seg = parsed_l[pivot_idx:break_idx]
-        if np.all(np.isnan(seg)):
-            return None
-        idx = pivot_idx + int(np.nanargmin(seg))
-    else:
-        seg = parsed_h[pivot_idx:break_idx]
-        if np.all(np.isnan(seg)):
-            return None
-        idx = pivot_idx + int(np.nanargmax(seg))
-    return OrderBlock(
-        index=idx,
-        top=parsed_h[idx],
-        bottom=parsed_l[idx],
-        is_demand=is_bullish_break,
-        is_internal=False,            # caller overrides
-    )
+def find_pine_ob(h, l, c, threshold_arr, break_idx, pivot_idx, is_bullish_break):
+    best_val = -np.inf if not is_bullish_break else np.inf
+    best_idx = -1
 
-def _pine_swings(h, l, length):
-    """LuxAlgo SMC leg()/getCurrentStructure(): returns (tops, btms) as lists of
-    (detection_bar, pivot_price, pivot_bar). A pivot is registered on the bar where the
-    leg flips (high[size] > highest(size) -> bearish leg = pivot high; low[size] <
-    lowest(size) -> bullish leg = pivot low). No left-side check, as in Pine."""
-    n = len(h)
-    tops = []
-    btms = []
-    swing_state = 0
-    _, upper_arr = rolling_min_max_numba(h, length)
-    lower_arr, _ = rolling_min_max_numba(l, length)
-    for i in range(length, n):
-        upper = upper_arr[i]
-        lower = lower_arr[i]
-        h_len = h[i - length]
-        l_len = l[i - length]
-        prev_swing_state = swing_state
-        if h_len > upper:
-            swing_state = 0
-        elif l_len < lower:
-            swing_state = 1
-        if swing_state == 0 and prev_swing_state != 0:
-            tops.append((i, h_len, i - length))
-        elif swing_state == 1 and prev_swing_state != 1:
-            btms.append((i, l_len, i - length))
-    return tops, btms
+    # range(1, break_idx - pivot_idx)  →  1 .. (break_idx-pivot_idx-1) inclusive
+    for i in range(1, break_idx - pivot_idx):
+        bar_idx = break_idx - i
+        candle_range = h[bar_idx] - l[bar_idx]
 
-def _pine_delete_order_blocks(blocks, bear_src, bull_src):
-    """LuxAlgo SMC deleteOrderBlocks(): `for [index, ob] in orderBlocks` + orderBlocks.remove(index).
-    The Pine loop header re-reads the array size every iteration, so after a removal the
-    next element slides into `index` and is SKIPPED until the following bar. `blocks`
-    is newest-first (Pine unshift order). Mitigated: bearish OB -> bear_src > top,
-    bullish OB -> bull_src < bottom."""
-    k = 0
-    while k < len(blocks):
-        ob = blocks[k]
-        if (not ob.is_demand and bear_src > ob.top) or (ob.is_demand and bull_src < ob.bottom):
-            del blocks[k]
-        k += 1
+        threshold = threshold_arr[bar_idx] * 2.0
+        if np.isnan(threshold) or candle_range >= threshold:
+            continue
+        # Pine ob_coord: `max == high[i]` / `min == low[i]` is also true on a tie,
+        # and the scan runs newest → oldest, so on equal prices the OLDER candle wins.
+        if not is_bullish_break:          # Bearish OB  →  find highest high
+            if h[bar_idx] >= best_val:
+                best_val = h[bar_idx]
+                best_idx = bar_idx
+        else:                             # Bullish OB  →  find lowest low
+            if l[bar_idx] <= best_val:
+                best_val = l[bar_idx]
+                best_idx = bar_idx
 
-def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swing_len: int = 50, internal_len: int = 5, filter_confluence: bool = False, show_iob: bool = True, iob_showlast: int = 5, show_ob: bool = True, ob_showlast: int = 5, ob_mitigation: str = 'High/Low'):
+    if best_idx != -1:
+        return OrderBlock(
+            index=best_idx,
+            top=h[best_idx],
+            bottom=l[best_idx],
+            is_demand=is_bullish_break,
+            is_internal=False,            # caller overrides
+        )
+    return None
+
+def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swing_len: int = 50, internal_len: int = 5, filter_confluence: bool = False, show_iob: bool = True, iob_showlast: int = 5, show_ob: bool = True, ob_showlast: int = 5):
     """
-    Exact Python port of the order-block part of Smart Money Concepts [LuxAlgo]
-    (internal + swing structure, parsed high/low arrays, mitigation, 100-block cap).
-    ob_mitigation: 'High/Low' (Pine default) or 'Close'.
+    Faithful Python port of the Pine Order Block v5 logic.
     """
     n = len(h)
     if n < max(swing_len, internal_len) + 2:
         return [], []
     bar_idx = np.arange(n, dtype=np.float64)
+    ranges = h - l
+    with np.errstate(divide='ignore', invalid='ignore'):
+        cmr_arr = np.cumsum(ranges) / np.maximum(1.0, bar_idx)
+    if n > 0:
+        cmr_arr[0] = ranges[0]
 
-    # Pine: volatilityMeasure = ATR(200)  or  ta.cum(ta.tr) / bar_index
-    if ob_filter == 'Atr':
-        volatility_measure = atr200
-    else:
-        prev_close = np.concatenate(([np.nan], c[:-1]))
-        tr = np.maximum.reduce([h - l, np.abs(h - prev_close), np.abs(l - prev_close)])
-        with np.errstate(divide='ignore', invalid='ignore'):
-            volatility_measure = np.cumsum(np.nan_to_num(tr, nan=0.0)) / bar_idx
-        volatility_measure[0] = np.nan
+    threshold_arr = atr200 if ob_filter == 'Atr' else cmr_arr
 
-    # Pine: highVolatilityBar = (high - low) >= 2 * volatilityMeasure   (na -> false)
-    # parsedHigh = highVolatilityBar ? low : high ; parsedLow = highVolatilityBar ? high : low
-    with np.errstate(invalid='ignore'):
-        high_vol = (h - l) >= (2.0 * volatility_measure)
-    parsed_h = np.where(high_vol, l, h)
-    parsed_l = np.where(high_vol, h, l)
+    def get_swings(length):
+        tops = []
+        btms = []
+        swing_state = 0
+        _, upper_arr = rolling_min_max_numba(h, length)
+        lower_arr, _ = rolling_min_max_numba(l, length)
 
-    swing_tops, swing_btms = _pine_swings(h, l, swing_len)
-    int_tops, int_btms = _pine_swings(h, l, internal_len)
+        for i in range(length, n):
+            upper = upper_arr[i]
+            lower = lower_arr[i]
+
+            h_len = h[i - length]
+            l_len = l[i - length]
+
+            prev_swing_state = swing_state
+            if h_len > upper:
+                swing_state = 0
+            elif l_len < lower:
+                swing_state = 1
+
+            if swing_state == 0 and prev_swing_state != 0:
+                tops.append((i, h_len, i - length))
+            elif swing_state == 1 and prev_swing_state != 1:
+                btms.append((i, l_len, i - length))
+        return tops, btms
+
+    swing_tops, swing_btms = get_swings(swing_len)
+    int_tops, int_btms = get_swings(internal_len)
 
     swing_top_map = {idx: (price, piv_idx) for idx, price, piv_idx in swing_tops}
     swing_btm_map = {idx: (price, piv_idx) for idx, price, piv_idx in swing_btms}
@@ -1387,19 +1369,21 @@ def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swin
     ibtm_y = np.nan; ibtm_x = -1;  ibtm_cross = True
 
     # --- Concordant filters (Pine: bull_concordant / bear_concordant) --------
-    # The Pine source reads `math.min(close, open - low)` (NOT `math.min(close, open) - low`);
-    # it is reproduced verbatim so the filter matches the indicator exactly.
     def _bull_concordant(idx: int) -> bool:
         if not filter_confluence:
             return True
-        # Pine: high - math.max(close, open) > math.min(close, open - low)
-        return (h[idx] - max(c[idx], o[idx])) > min(c[idx], o[idx] - l[idx])
+        # Pine: high - math.max(close, open) > math.min(close, open) - low
+        upper_wick = h[idx] - max(c[idx], o[idx])
+        lower_wick = min(c[idx], o[idx]) - l[idx]
+        return upper_wick > lower_wick
 
     def _bear_concordant(idx: int) -> bool:
         if not filter_confluence:
             return True
-        # Pine: high - math.max(close, open) < math.min(close, open - low)
-        return (h[idx] - max(c[idx], o[idx])) < min(c[idx], o[idx] - l[idx])
+        # Pine: high - math.max(close, open) < math.min(close, open) - low
+        upper_wick = h[idx] - max(c[idx], o[idx])
+        lower_wick = min(c[idx], o[idx]) - l[idx]
+        return upper_wick < lower_wick
 
     # --- Main bar loop -------------------------------------------------------
     for i in range(1, n):
@@ -1427,13 +1411,11 @@ def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swin
                 pass                                   # Pine: top_y != itop_y
             elif _bull_concordant(i):
                 itop_cross = False
-                ob = find_pine_ob(parsed_h, parsed_l, i, itop_x,
+                ob = find_pine_ob(h, l, c, threshold_arr, i, itop_x,
                                   is_bullish_break=True)
                 if ob:
                     ob.is_internal = True
-                    if len(active_iobs) >= 100:
-                        active_iobs.pop()
-                    active_iobs.insert(0, ob)
+                    active_iobs.append(ob)
 
         # ---- Internal Bearish Structure Break (crossunder close, ibtm_y) ---
         if (show_iob and not np.isnan(ibtm_y) and ibtm_cross
@@ -1442,48 +1424,55 @@ def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swin
                 pass
             elif _bear_concordant(i):
                 ibtm_cross = False
-                ob = find_pine_ob(parsed_h, parsed_l, i, ibtm_x,
+                ob = find_pine_ob(h, l, c, threshold_arr, i, ibtm_x,
                                   is_bullish_break=False)
                 if ob:
                     ob.is_internal = True
-                    if len(active_iobs) >= 100:
-                        active_iobs.pop()
-                    active_iobs.insert(0, ob)
+                    active_iobs.append(ob)
 
         # ---- Swing Bullish Structure Break ---------------------------------
         if (show_ob and not np.isnan(top_y) and top_cross
                 and c_curr > top_y and c_prev <= top_y):
             top_cross = False
-            ob = find_pine_ob(parsed_h, parsed_l, i, top_x,
+            ob = find_pine_ob(h, l, c, threshold_arr, i, top_x,
                               is_bullish_break=True)
             if ob:
                 ob.is_internal = False
-                if len(active_obs) >= 100:
-                    active_obs.pop()
-                active_obs.insert(0, ob)
+                active_obs.append(ob)
 
         # ---- Swing Bearish Structure Break ---------------------------------
         if (show_ob and not np.isnan(btm_y) and btm_cross
                 and c_curr < btm_y and c_prev >= btm_y):
             btm_cross = False
-            ob = find_pine_ob(parsed_h, parsed_l, i, btm_x,
+            ob = find_pine_ob(h, l, c, threshold_arr, i, btm_x,
                               is_bullish_break=False)
             if ob:
                 ob.is_internal = False
-                if len(active_obs) >= 100:
-                    active_obs.pop()
-                active_obs.insert(0, ob)
+                active_obs.append(ob)
 
-        # ---- Mitigation (Pine deleteOrderBlocks: internal first, then swing) ----
-        bear_src = c_curr if ob_mitigation == 'Close' else h[i]
-        bull_src = c_curr if ob_mitigation == 'Close' else l[i]
-        _pine_delete_order_blocks(active_iobs, bear_src, bull_src)
-        _pine_delete_order_blocks(active_obs, bear_src, bull_src)
+        # ---- Invalidate broken Internal OBs --------------------------------
+        surviving_iobs = []
+        for ob in active_iobs:
+            if ob.is_demand and c_curr < ob.bottom:
+                continue          # Bullish IOB broken
+            if not ob.is_demand and c_curr > ob.top:
+                continue          # Bearish IOB broken
+            surviving_iobs.append(ob)
+        active_iobs = surviving_iobs
 
-    # Pine draws the newest N (orderBlocks is newest-first). Return them oldest -> newest,
-    # which is the order callers already receive.
-    final_iobs = active_iobs[:iob_showlast][::-1] if iob_showlast > 0 else []
-    final_obs  = active_obs[:ob_showlast][::-1]   if ob_showlast  > 0 else []
+        # ---- Invalidate broken Swing OBs -----------------------------------
+        surviving_obs = []
+        for ob in active_obs:
+            if ob.is_demand and c_curr < ob.bottom:
+                continue
+            if not ob.is_demand and c_curr > ob.top:
+                continue
+            surviving_obs.append(ob)
+        active_obs = surviving_obs
+
+    # Return the most recent N active zones (Pine: show_last)
+    final_iobs = active_iobs[-iob_showlast:] if iob_showlast > 0 else []
+    final_obs  = active_obs[-ob_showlast:]   if ob_showlast  > 0 else []
     return final_iobs, final_obs
 
 def calculate_ob_equilibrium(h: np.ndarray, l: np.ndarray, i: int, lookback: int) -> float:
@@ -1498,33 +1487,6 @@ def calculate_ob_equilibrium(h: np.ndarray, l: np.ndarray, i: int, lookback: int
     range_low = np.min(l[i - lookback:i])
     return (range_high + range_low) / 2.0
 
-def calculate_smc_equilibrium(h: np.ndarray, l: np.ndarray, swing_len: int) -> np.ndarray:
-    """Exact LuxAlgo SMC premium/discount equilibrium for EVERY bar:
-    avg(trailing.top, trailing.bottom). Per Pine bar order: updateTrailingExtremes()
-    (top = max(high, top), bottom = min(low, bottom)), then the zone is drawn, then a new
-    swing pivot (length `swing_len`) resets trailing.top / trailing.bottom to the pivot
-    price. Both stay NaN until a swing high AND a swing low have been confirmed
-    (math.max / math.min with na return na in Pine)."""
-    n = len(h)
-    eq = np.full(n, np.nan, dtype=np.float64)
-    tops, btms = _pine_swings(h, l, swing_len)
-    top_at = {det: price for det, price, _ in tops}
-    btm_at = {det: price for det, price, _ in btms}
-    t_top = np.nan
-    t_bot = np.nan
-    for i in range(n):
-        if not np.isnan(t_top):
-            t_top = max(h[i], t_top)
-        if not np.isnan(t_bot):
-            t_bot = min(l[i], t_bot)
-        if not (np.isnan(t_top) or np.isnan(t_bot)):
-            eq[i] = (t_top + t_bot) / 2.0
-        if i in top_at:
-            t_top = top_at[i]
-        if i in btm_at:
-            t_bot = btm_at[i]
-    return eq
-
 def _order_block_gate_reason(o, h, l, c, atr_short_arr, i15, cfg_obj):
     atr200 = calculate_atr_rma(h[:i15+1], l[:i15+1], c[:i15+1], 200)
     active_iobs, active_obs = calculate_pine_order_blocks(
@@ -1532,15 +1494,14 @@ def _order_block_gate_reason(o, h, l, c, atr_short_arr, i15, cfg_obj):
         swing_len=cfg_obj.OB_LOOKBACK_CANDLES,
         internal_len=5,
         filter_confluence=cfg_obj.OB_FILTER_CONFLUENCE,
-        iob_showlast=10,
+        iob_showlast=10, 
         ob_showlast=10,
-        ob_mitigation=cfg_obj.OB_MITIGATION,
     )
     zones = active_obs + active_iobs
     equilibrium = None
     lookback = cfg_obj.OB_LOOKBACK_CANDLES
     if cfg_obj.ENABLE_OB_PREMIUM_DISCOUNT_FILTER:
-        eq_val = float(calculate_smc_equilibrium(h, l, lookback)[i15])
+        eq_val = calculate_ob_equilibrium(h, l, i15, lookback)
         if not np.isnan(eq_val):
             equilibrium = eq_val
  
@@ -1769,29 +1730,15 @@ def _pine_fvg_flags(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray):
         bear[2:] = (h[2:] < l[:-2]) & (c[1:-1] < l[:-2]) & (-dp[2:] > thr[2:])
     return bull, bear
 
-def _pine_fvg_removal_bars(h: np.ndarray, l: np.ndarray, bull: np.ndarray, bear: np.ndarray, end: int) -> np.ndarray:
-    """Replays LuxAlgo SMC deleteFairValueGaps() over bars 0..end and returns, per bar k,
-    the bar at which the FVG created at k was deleted (-1 = still alive at `end`).
-    Pine order per bar: delete first, then create. A bullish FVG (top = low[k],
-    bottom = high[k-2]) dies when low < bottom; a bearish one (top = high[k],
-    bottom = low[k-2]) dies when high > top. Like the order blocks, the Pine
-    `for ... in` + remove(index) loop skips the element that slides into a removed slot."""
-    removed = np.full(len(h), -1, dtype=np.int64)
-    alive: List[Tuple[int, float, float, bool]] = []      # newest first: (k, top, bottom, is_bull)
-    for t in range(min(end, len(h) - 1) + 1):
-        j = 0
-        while j < len(alive):
-            k, top, bottom, is_bull = alive[j]
-            if (is_bull and l[t] < bottom) or ((not is_bull) and h[t] > top):
-                removed[k] = t
-                del alive[j]
-            j += 1
-        if t >= 2:
-            if bull[t]:
-                alive.insert(0, (t, l[t], h[t - 2], True))
-            elif bear[t]:
-                alive.insert(0, (t, h[t], l[t - 2], False))
-    return removed
+def _pine_fvg_unfilled(h: np.ndarray, l: np.ndarray, k: int, end: int, is_buy: bool) -> bool:
+    """True while the FVG formed at bar k has not been removed by bar `end`.
+    Pine removes a bullish FVG when low < box bottom (= high[k-2]) and a bearish
+    FVG when high > box top (= high[k]), checked on every bar after it forms."""
+    if end <= k:
+        return True
+    if is_buy:
+        return not bool(np.any(l[k + 1:end + 1] < h[k - 2]))
+    return not bool(np.any(h[k + 1:end + 1] > h[k]))
 
 def _choch_poi_tap(o, h, l, c, br, sweep_idx, is_buy, cfg_obj):
     try:
@@ -1802,7 +1749,6 @@ def _choch_poi_tap(o, h, l, c, br, sweep_idx, is_buy, cfg_obj):
             internal_len=5,
             filter_confluence=cfg_obj.OB_FILTER_CONFLUENCE,
             iob_showlast=10, ob_showlast=10,
-            ob_mitigation=cfg_obj.OB_MITIGATION,
         )
     except Exception:
         logger.error(
@@ -1836,7 +1782,6 @@ def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
 
     tops, btms = _get_minor_swings(h, l, length, scan_start, i15)
     fvg_bull, fvg_bear = _pine_fvg_flags(o, h, l, c)
-    fvg_removed = _pine_fvg_removal_bars(h, l, fvg_bull, fvg_bear, i15)
 
     def _nearest_before(pivots, before_idx):
         for (idx, price, piv_idx) in reversed(pivots):
@@ -1927,7 +1872,7 @@ def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
             # Pine (LuxAlgo SMC) FVG: middle-candle close beyond the gap, middle-candle body
             # above the auto threshold, and the gap must still be unfilled at i15.
             has_fvg = any(
-                bool(fvg_arr[k]) and fvg_removed[k] < 0
+                bool(fvg_arr[k]) and _pine_fvg_unfilled(h, l, k, i15, is_buy)
                 for k in range(max(sweep_idx, 2), min(r + 2, i15 + 1, len(h)))
             )
             if cfg_obj.CHOCH_REQUIRE_FVG and not has_fvg:

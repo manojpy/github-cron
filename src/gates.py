@@ -17,7 +17,7 @@ from indicators import (
     get_volume_percentile, get_adaptive_rvol_threshold,
     get_adaptive_cpr_threshold, _order_block_gate_reason,
     _oi_funding_gate_reason, get_adaptive_adx_threshold_smoothed, _get_smoothed_pctl,
-    _choch_gate_reason, _trendline_events, calculate_smc_equilibrium,
+    _choch_gate_reason, _trendline_events, calculate_ob_equilibrium,
 )
 
 # Per-run, per-pair record of the legacy "relaxed common" gate, written by _eval_gate
@@ -1408,11 +1408,13 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
 
         equilibrium_curr = equilibrium_prev = None
         if cfg.ENABLE_EQUILIBRIUM_CROSS:
-            _smc_eq = calculate_smc_equilibrium(
-                data_15m.high, data_15m.low, cfg.OB_LOOKBACK_CANDLES
+            equilibrium_curr = calculate_ob_equilibrium(
+                data_15m.high, data_15m.low, i15, cfg.OB_LOOKBACK_CANDLES
             )
-            equilibrium_curr = float(_smc_eq[i15])
-            equilibrium_prev = float(_smc_eq[i15 - 1])
+            equilibrium_prev = calculate_ob_equilibrium(
+                data_15m.high, data_15m.low, i15 - 1, cfg.OB_LOOKBACK_CANDLES
+            )
+
         choch_gate_ok_buy = choch_gate_ok_sell = None
         choch_reason = None
         choch_fvg_buy = choch_fvg_sell = False
