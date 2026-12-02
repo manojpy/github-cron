@@ -281,6 +281,7 @@ class BotConfig(BaseModel):
     PLAYBOOK_SB_TAKE_MIN_BLOCKS: int = Field(default=60, ge=1, description="Scoreboard T1: independent 3h blocks of forward trades needed")
     PLAYBOOK_SB_AVOID_MIN_BLOCKS: int = Field(default=30, ge=1, description="Scoreboard A1: independent 3h blocks of forward trades needed")
     PLAYBOOK_SB_CALIB_TOL: float = Field(default=0.10, gt=0, lt=1, description="Scoreboard T3: allowed gap between realized and predicted win share")
+    PLAYBOOK_MIN_PATH_COVERAGE: float = Field(default=0.85, ge=0.0, le=1.0, description="The learner writes the playbook, the scoreboard and its state only when at least this share of archived rows old enough to have one carries a full-length candle path. Trades that closed early (stop or target) are stored without a path and get it back only from path recovery; below this share the playbook would be built mostly from trades that were never stopped out. 0 = never block")
     PLAYBOOK_RECON_MAX_CALLS: int = Field(default=120, ge=0, le=600, description="Candle-history requests per learner run used to rebuild missing paths of old real alerts (0 = off)")
     PLAYBOOK_NOTIFY: str = Field(default="changes", pattern="^(changes|always|never)$", description="Learner Telegram summary: changes | always | never")
     ENABLE_TRADE_AUTOPSY: bool = Field(default=True, description="Learner also builds the per-trade autopsy, edge map, shadow rejection audit and Trust Meter (report only, never changes a verdict) and stores it under the brain_autopsy metadata key")

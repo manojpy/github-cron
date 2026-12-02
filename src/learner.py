@@ -196,6 +196,17 @@ def typical_cost_by_pair(rows: List[Dict[str, Any]], min_rows: int = 5) -> Dict[
             by.setdefault(str(r["pair"]), []).append(float(c))
     return {p: statistics.median(v) for p, v in by.items() if len(v) >= min_rows}
 
+def path_coverage(rows: List[Dict[str, Any]], now_ts: float) -> Tuple[int, int]:
+    """(rows with a full-length candle path, rows old enough to have one).
+    A trade that closed early is stored without a path and gets it back only from path
+    recovery. While that is incomplete the rows that do have a path are mostly trades
+    that were never stopped out, so every plan looks better than it was."""
+    full_len = int(cfg.OUTCOME_LOOKAHEAD_CANDLES) + 1
+    age_sec = (int(cfg.OUTCOME_FILL_DELAY_CANDLES) + int(cfg.OUTCOME_LOOKAHEAD_CANDLES) + 2) * _CANDLE_SEC
+    eligible = [r for r in rows if r.get("entry_ts") is not None and float(r["entry_ts"]) + age_sec <= now_ts]
+    covered = sum(1 for r in eligible if len(r.get("path_fav") or []) >= full_len)
+    return covered, len(eligible)
+
 
 def load_rows(data_dir: str, window_days: int) -> List[Dict[str, Any]]:
     """Real alerts are tagged LIVE and shadow (would-have-fired) rows SHADOW."""
@@ -465,7 +476,12 @@ async def run(args: argparse.Namespace) -> int:
             _say(f"[learner] path recovery: {rstats}")
         n_path = sum(1 for r in rows if r.get("path_fav"))
         _say(f"[learner] rows={len(rows)} with_path={n_path}")
-
+        cov_n, cov_d = path_coverage(rows, now_ts)
+        cov_need = float(cfg.PLAYBOOK_MIN_PATH_COVERAGE)
+        path_ok = cov_d == 0 or cov_n / cov_d >= cov_need
+        _say(f"[learner] full-path coverage {cov_n}/{cov_d}"
+             + (f" = {cov_n / cov_d:.0%}" if cov_d else "") + f" (need {cov_need:.0%}): "
+             + ("ok" if path_ok else "TOO LOW - the playbook, scoreboard and their state are NOT written this cycle"))
         control = None
         control_note = "skipped (--no-control)"
         if not args.no_control:
@@ -574,7 +590,7 @@ async def run(args: argparse.Namespace) -> int:
         at_mode = str(cfg.AUTOTUNE_MODE)
         live_ts = [float(r["entry_ts"]) for r in rows if r.get("source") == "LIVE" and r.get("entry_ts") is not None]
         newest_ts = max(live_ts) if live_ts else None
-        data_ok = bool(rows) and n_path / len(rows) >= 0.6
+        data_ok = bool(rows) and path_ok and n_path / len(rows) >= 0.6
         if cfg.ENABLE_INTELLIGENCE:
             try:
                 prev_intel = _jl(await _strict_get(sdb, KEY_INTEL), {})
@@ -683,7 +699,7 @@ async def run(args: argparse.Namespace) -> int:
                 win_lift: Optional[Dict[str, Any]] = None
                 setup_card: Optional[Dict[str, Any]] = None
                 win_days = int(cfg.INTEL_WIN_SEARCH_DAYS)
-                if win_days > 0:
+                if win_days > 0 and path_ok:
                     wp_prev = _jl(await _strict_get(sdb, KEY_WIN_POOL), {})
                     due_win = (now_ts - float(wp_prev.get("last_run_ts") or 0)) >= win_days * 86400
                     wp, wsum = update_hypothesis_pool(
@@ -788,16 +804,17 @@ async def run(args: argparse.Namespace) -> int:
         led = _jl(await _strict_get(sdb, KEY_LEDGER), [])
         led = (led + [e for e in ledger if e.get("decision") != "COLLECTING"])[-_LEDGER_CAP:]
         writes: List[Tuple[str, str]] = []
-        if cur and changes:                      # keep the last version only when something changed
-            writes.append((KEY_PREV, cur))
-            if cur_state:
-                writes.append((KEY_STATE_PREV, cur_state))
-        writes += [
-            (KEY_CURRENT, json_dumps(blob)),
-            (KEY_STATE, json_dumps(new_state)),
-            (KEY_SCORE, json_dumps(sb)),
-            (KEY_LEDGER, json_dumps(led)),
-        ]
+        if path_ok:                              # otherwise keep the last playbook; it is ignored once older than PLAYBOOK_MAX_AGE_HOURS
+            if cur and changes:                  # keep the last version only when something changed
+                writes.append((KEY_PREV, cur))
+                if cur_state:
+                    writes.append((KEY_STATE_PREV, cur_state))
+            writes += [
+                (KEY_CURRENT, json_dumps(blob)),
+                (KEY_STATE, json_dumps(new_state)),
+                (KEY_SCORE, json_dumps(sb)),
+                (KEY_LEDGER, json_dumps(led)),
+            ]
         if ap_blob is not None:
             writes.append((KEY_AUTOPSY, json_dumps(ap_blob)))
         if intel_blob is not None:
@@ -817,9 +834,12 @@ async def run(args: argparse.Namespace) -> int:
         if adv_out is not None:
             writes.append((KEY_ADVISOR, json_dumps(adv_out["state"])))
         await _strict_set_many(sdb, writes, _TTL)
-        _say(f"[learner] playbook {blob['label']} written ({len(blob['entries'])} entries, {len(changes)} change(s))")
+        if path_ok:
+            _say(f"[learner] playbook {blob['label']} written ({len(blob['entries'])} entries, {len(changes)} change(s))")
+        else:
+            _say("[learner] playbook NOT written: too few rows have a full candle path (see the coverage line above)")
         mode = str(cfg.PLAYBOOK_NOTIFY)
-        if mode == "always" or (mode == "changes" and changes):
+        if path_ok and (mode == "always" or (mode == "changes" and changes)):
             await notify(text)
         if ap_blob is not None and ap_due and ap_text:
             await notify(ap_text)
