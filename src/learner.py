@@ -613,8 +613,8 @@ async def run(args: argparse.Namespace) -> int:
                         events.append(ledger_event("VETO", ch["key"], f"{ch['event']} veto {ch['key']}: {ch['reason'] or 'proven useful again'}",
                                                    now_ts, event=ch["event"], mode=veto_mode))
 
-                # 2. delivery firewall contract
-                if fw_mode != "off":
+                # 2. delivery firewall contract (not while too few rows have a full candle path: see path_ok)
+                if fw_mode != "off" and path_ok:
                     fw_res, fw_state_new = firewall_contract(
                         verdict_items(rows, fixed=fixed, cost_pct=cost_pct), now_ts=now_ts, newest_ts=newest_ts,
                         n_rows=len(rows), n_path=n_path, prev_state=_jl(await _strict_get(sdb, KEY_FIREWALL), {}),

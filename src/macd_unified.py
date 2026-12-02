@@ -1862,7 +1862,9 @@ async def run_once() -> Optional[bool]:
                     + ("(Redis error)" if lock.error else "(another instance is running)")
                     + " - exiting gracefully"
                 )
-                return None
+                # Another instance running is a normal skip (exit 0). A Redis error is not: the
+                # run did not happen, and an exit 0 would show as a success in GitHub and to the watchdog.
+                return False if lock.error else None
 
         async def extend_lock_periodically(lock_obj: RedisLock, telegram_queue: TelegramQueue):
             while not shutdown_event.is_set():
