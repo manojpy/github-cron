@@ -529,7 +529,7 @@ jobs:
             PAIRS=$(grep -oP "Pairs:\s*\K[\d/]+" <<< "$SUMMARY_LINE" | head -1 || echo "N/A")
             MEMORY=$(grep -oP "Memory:\s*\K\d+MB" <<< "$SUMMARY_LINE" | head -1 || echo "N/A")
             REDIS_STATUS=$(grep -oP "Redis:\s*\K\w+" <<< "$SUMMARY_LINE" | head -1 || echo "UNKNOWN")
-          elif grep -q "Could not take the run lock" "$LOG_FILE"; then
+          elif grep -q "Could not take the run lock (another instance" "$LOG_FILE"; then
             STATUS="Skipped"
             ERROR_MSG="Run lock held by another instance - run skipped"
           else
