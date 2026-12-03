@@ -59,11 +59,15 @@ jobs:
           pull_retry() {
             img="$1"; tries="$2"; n=1
             while [ "$n" -le "$tries" ]; do
-              if docker pull --quiet --platform linux/amd64 "$img" > /tmp/image-pull.attempt 2>&1; then
+              att_start=$(date +%s)
+              echo "attempt $n start $att_start for $img" >> /tmp/image-pull.log
+              if docker pull --platform linux/amd64 "$img" > /tmp/image-pull.attempt 2>&1; then
                 cat /tmp/image-pull.attempt >> /tmp/image-pull.log
+                echo "attempt $n OK in $(( $(date +%s) - att_start ))s" >> /tmp/image-pull.log
                 return 0
               fi
               cat /tmp/image-pull.attempt >> /tmp/image-pull.log
+              echo "attempt $n FAILED after $(( $(date +%s) - att_start ))s" >> /tmp/image-pull.log
               if grep -q "manifest unknown" /tmp/image-pull.attempt; then
                 return 1
               fi
@@ -332,6 +336,8 @@ jobs:
           echo "✅ Image ready: pull ran $(( $(date +%s) - PULL_STARTED ))s in total, this step waited $(( $(date +%s) - WAIT_START ))s, ${SIZE_MB} MB on disk"
           DIGEST=$(docker image inspect -f '{{join .RepoDigests ", "}}' "$IMAGE" 2>/dev/null || true)
           echo "🔖 Image identity: ${IMAGE} | digest: ${DIGEST:-n/a} | commit: ${GITHUB_SHA}"
+          echo "🐳 Pull log (attempts + per-layer download/extract):"
+          tail -n 60 /tmp/image-pull.log 2>/dev/null || true
 
       - name: ✅ Apply Brain Plan (on-demand)
         if: inputs.apply_brain_plan == true
