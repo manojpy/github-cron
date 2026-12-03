@@ -1498,32 +1498,247 @@ def calculate_ob_equilibrium(h: np.ndarray, l: np.ndarray, i: int, lookback: int
     range_low = np.min(l[i - lookback:i])
     return (range_high + range_low) / 2.0
 
-def calculate_smc_equilibrium(h: np.ndarray, l: np.ndarray, swing_len: int) -> np.ndarray:
-    """Exact LuxAlgo SMC premium/discount equilibrium for EVERY bar:
-    avg(trailing.top, trailing.bottom). Per Pine bar order: updateTrailingExtremes()
-    (top = max(high, top), bottom = min(low, bottom)), then the zone is drawn, then a new
-    swing pivot (length `swing_len`) resets trailing.top / trailing.bottom to the pivot
-    price. Both stay NaN until a swing high AND a swing low have been confirmed
-    (math.max / math.min with na return na in Pine)."""
+def _smc_trailing(h: np.ndarray, l: np.ndarray, swing_len: int):
+    """LuxAlgo SMC trailing extremes (updateTrailingExtremes + swing-pivot resets).
+    Returns per-bar arrays (top, bottom, top_bar, bottom_bar, anchor_bar) holding the state
+    Pine uses when it draws on that bar: after `top = max(high, top)` / `bottom = min(low, bottom)`
+    and BEFORE that bar's swing pivot resets them. top / bottom stay NaN until a swing high
+    and a swing low (length `swing_len`) are confirmed (math.max / math.min with na give na).
+    top_bar / bottom_bar = bar of the last trailing high / low (Pine lastTopTime / lastBottomTime),
+    anchor_bar = bar of the last swing pivot (Pine trailing.barIndex), -1 = none yet."""
     n = len(h)
-    eq = np.full(n, np.nan, dtype=np.float64)
+    top = np.full(n, np.nan, dtype=np.float64)
+    bottom = np.full(n, np.nan, dtype=np.float64)
+    top_bar = np.full(n, -1, dtype=np.int64)
+    bottom_bar = np.full(n, -1, dtype=np.int64)
+    anchor_bar = np.full(n, -1, dtype=np.int64)
     tops, btms = _pine_swings(h, l, swing_len)
-    top_at = {det: price for det, price, _ in tops}
-    btm_at = {det: price for det, price, _ in btms}
+    top_at = {det: (price, pbar) for det, price, pbar in tops}
+    btm_at = {det: (price, pbar) for det, price, pbar in btms}
     t_top = np.nan
     t_bot = np.nan
+    t_top_bar = -1
+    t_bot_bar = -1
+    t_anchor = -1
     for i in range(n):
         if not np.isnan(t_top):
             t_top = max(h[i], t_top)
+            if t_top == h[i]:
+                t_top_bar = i
         if not np.isnan(t_bot):
             t_bot = min(l[i], t_bot)
-        if not (np.isnan(t_top) or np.isnan(t_bot)):
-            eq[i] = (t_top + t_bot) / 2.0
+            if t_bot == l[i]:
+                t_bot_bar = i
+        top[i] = t_top
+        bottom[i] = t_bot
+        top_bar[i] = t_top_bar
+        bottom_bar[i] = t_bot_bar
+        anchor_bar[i] = t_anchor
         if i in top_at:
-            t_top = top_at[i]
+            t_top, t_top_bar = top_at[i]
+            t_anchor = t_top_bar
         if i in btm_at:
-            t_bot = btm_at[i]
-    return eq
+            t_bot, t_bot_bar = btm_at[i]
+            t_anchor = t_bot_bar
+    return top, bottom, top_bar, bottom_bar, anchor_bar
+
+def calculate_smc_equilibrium(h: np.ndarray, l: np.ndarray, swing_len: int) -> np.ndarray:
+    """Exact LuxAlgo SMC equilibrium for EVERY bar: avg(trailing.top, trailing.bottom)."""
+    top, bottom = _smc_trailing(h, l, swing_len)[:2]
+    with np.errstate(invalid='ignore'):
+        return (top + bottom) / 2.0
+
+def smc_zone_levels(top, bottom):
+    """LuxAlgo SMC Premium / Equilibrium / Discount boxes for a trailing top / bottom
+    (scalars or arrays). Each zone is (lower_edge, upper_edge)."""
+    return {
+        'premium': (0.95 * top + 0.05 * bottom, top),
+        'equilibrium': (0.525 * bottom + 0.475 * top, 0.525 * top + 0.475 * bottom),
+        'discount': (bottom, 0.95 * bottom + 0.05 * top),
+    }
+
+@dataclass(slots=True)
+class SmcEvent:
+    bar: int            # bar whose close broke the level
+    tag: str            # 'BOS' or 'CHoCH'
+    bias: int           # +1 bullish break, -1 bearish break
+    internal: bool      # True = internal structure (length 5), False = swing structure
+    level: float        # broken pivot price
+    pivot_bar: int      # bar index of the broken pivot
+
+@dataclass(slots=True)
+class SmcEqual:
+    bar: int            # bar on which the equal high / low was confirmed
+    kind: str           # 'EQH' or 'EQL'
+    level: float        # new pivot price
+    prev_level: float   # previous pivot price it matched
+    prev_bar: int       # bar index of the previous pivot
+    pivot_bar: int      # bar index of the new pivot
+
+@dataclass(slots=True)
+class SmcStructure:
+    events: List[SmcEvent]
+    equal_events: List[SmcEqual]
+    internal_trend: np.ndarray      # bias (+1 / -1 / 0) after each bar
+    swing_trend: np.ndarray
+    strong_high: np.ndarray         # bool: Pine labels the trailing high 'Strong High' (else 'Weak High')
+    strong_low: np.ndarray          # bool: Pine labels the trailing low 'Strong Low' (else 'Weak Low')
+    trailing_top: np.ndarray
+    trailing_bottom: np.ndarray
+    trailing_top_bar: np.ndarray
+    trailing_bottom_bar: np.ndarray
+    trailing_anchor_bar: np.ndarray
+
+class _SmcPivot:
+    __slots__ = ('level', 'bar', 'crossed')
+
+    def __init__(self):
+        self.level = np.nan
+        self.bar = 0
+        self.crossed = False
+
+def calculate_smc_structure(o, h, l, c, swing_len: int = 50, internal_len: int = 5,
+                            equal_len: int = 3, equal_threshold: float = 0.1,
+                            internal_confluence: bool = False, atr200=None) -> SmcStructure:
+    """Exact port of Smart Money Concepts [LuxAlgo] market structure, in Pine bar order:
+    swing / internal pivots (leg()), BOS / CHoCH (displayStructure), equal highs / lows,
+    Strong / Weak High-Low and the trailing extremes used by the Premium / Discount zones.
+    All defaults are the Pine defaults. Causal: values at bar i use bars 0..i only."""
+    n = len(h)
+    if atr200 is None:
+        atr200 = calculate_atr_rma(h, l, c, 200)
+    sw_tops, sw_btms = _pine_swings(h, l, swing_len)
+    in_tops, in_btms = _pine_swings(h, l, internal_len)
+    eq_tops, eq_btms = _pine_swings(h, l, equal_len)
+    sw_top_at = {det: (price, pbar) for det, price, pbar in sw_tops}
+    sw_btm_at = {det: (price, pbar) for det, price, pbar in sw_btms}
+    in_top_at = {det: (price, pbar) for det, price, pbar in in_tops}
+    in_btm_at = {det: (price, pbar) for det, price, pbar in in_btms}
+    eq_top_at = {det: (price, pbar) for det, price, pbar in eq_tops}
+    eq_btm_at = {det: (price, pbar) for det, price, pbar in eq_btms}
+
+    t_top, t_bottom, t_top_bar, t_bottom_bar, t_anchor = _smc_trailing(h, l, swing_len)
+    internal_trend = np.zeros(n, dtype=np.int8)
+    swing_trend = np.zeros(n, dtype=np.int8)
+    strong_high = np.zeros(n, dtype=bool)
+    strong_low = np.zeros(n, dtype=bool)
+    events: List[SmcEvent] = []
+    equal_events: List[SmcEqual] = []
+
+    sw_high, sw_low = _SmcPivot(), _SmcPivot()
+    in_high, in_low = _SmcPivot(), _SmcPivot()
+    eq_high, eq_low = _SmcPivot(), _SmcPivot()
+    sw_bias = 0
+    in_bias = 0
+    bullish_bar = True
+    bearish_bar = True
+
+    for i in range(n):
+        # drawHighLowSwings() runs before the structure code: it sees last bar's swing trend
+        strong_high[i] = (sw_bias == -1)
+        strong_low[i] = (sw_bias == 1)
+
+        # getCurrentStructure(swing), getCurrentStructure(internal)
+        if i in sw_top_at:
+            sw_high.level, sw_high.bar = sw_top_at[i]
+            sw_high.crossed = False
+        if i in sw_btm_at:
+            sw_low.level, sw_low.bar = sw_btm_at[i]
+            sw_low.crossed = False
+        if i in in_top_at:
+            in_high.level, in_high.bar = in_top_at[i]
+            in_high.crossed = False
+        if i in in_btm_at:
+            in_low.level, in_low.bar = in_btm_at[i]
+            in_low.crossed = False
+
+        # getCurrentStructure(equalLen, equalHighLow = true)
+        if i in eq_btm_at:
+            price, pbar = eq_btm_at[i]
+            if abs(eq_low.level - price) < equal_threshold * atr200[i]:
+                equal_events.append(SmcEqual(i, 'EQL', price, eq_low.level, eq_low.bar, pbar))
+            eq_low.level, eq_low.bar = price, pbar
+        if i in eq_top_at:
+            price, pbar = eq_top_at[i]
+            if abs(eq_high.level - price) < equal_threshold * atr200[i]:
+                equal_events.append(SmcEqual(i, 'EQH', price, eq_high.level, eq_high.bar, pbar))
+            eq_high.level, eq_high.bar = price, pbar
+
+        # displayStructure(true), then displayStructure()
+        if internal_confluence:
+            upper_wick = h[i] - max(c[i], o[i])
+            bullish_bar = upper_wick > min(c[i], o[i] - l[i])
+            bearish_bar = upper_wick < min(c[i], o[i] - l[i])
+        for internal in (True, False):
+            hi_p, lo_p = (in_high, in_low) if internal else (sw_high, sw_low)
+            bias = in_bias if internal else sw_bias
+
+            extra = ((in_high.level != sw_high.level) and bullish_bar) if internal else True
+            if i > 0 and c[i] > hi_p.level and c[i - 1] <= hi_p.level and not hi_p.crossed and extra:
+                tag = 'CHoCH' if bias == -1 else 'BOS'
+                hi_p.crossed = True
+                bias = 1
+                events.append(SmcEvent(i, tag, 1, internal, hi_p.level, hi_p.bar))
+
+            extra = ((in_low.level != sw_low.level) and bearish_bar) if internal else True
+            if i > 0 and c[i] < lo_p.level and c[i - 1] >= lo_p.level and not lo_p.crossed and extra:
+                tag = 'CHoCH' if bias == 1 else 'BOS'
+                lo_p.crossed = True
+                bias = -1
+                events.append(SmcEvent(i, tag, -1, internal, lo_p.level, lo_p.bar))
+
+            if internal:
+                in_bias = bias
+            else:
+                sw_bias = bias
+        internal_trend[i] = in_bias
+        swing_trend[i] = sw_bias
+
+    return SmcStructure(events, equal_events, internal_trend, swing_trend, strong_high, strong_low,
+                        t_top, t_bottom, t_top_bar, t_bottom_bar, t_anchor)
+
+def calculate_smc_mtf_levels(ts: np.ndarray, h: np.ndarray, l: np.ndarray, period: str, bar_seconds: int = 900):
+    """LuxAlgo SMC 'Highs & Lows MTF': for every bar, the high / low of the PREVIOUS completed
+    Daily ('D'), Weekly ('W') or Monthly ('M') period (Pine: request.security(tf, [high[1], low[1]])).
+    Periods are UTC calendar periods, weeks start on Monday. NaN where the previous period is
+    not fully covered by the supplied bars (its first bar must be present). For 'W' / 'M' pass daily
+    bars with bar_seconds=86400 when the intraday history is shorter than the period."""
+    import calendar
+    n = len(h)
+    prev_high = np.full(n, np.nan, dtype=np.float64)
+    prev_low = np.full(n, np.nan, dtype=np.float64)
+
+    def period_id(t: int) -> int:
+        days = int(t) // 86400
+        if period == 'D':
+            return days
+        if period == 'W':
+            return (days + 3) // 7
+        g = time.gmtime(int(t))
+        return g.tm_year * 12 + (g.tm_mon - 1)
+
+    def period_start(pid: int) -> int:
+        if period == 'D':
+            return pid * 86400
+        if period == 'W':
+            return (pid * 7 - 3) * 86400
+        return calendar.timegm((pid // 12, pid % 12 + 1, 1, 0, 0, 0))
+
+    stats: Dict[int, List[float]] = {}     # pid -> [high, low, first_ts]
+    ids = [period_id(t) for t in ts]
+    for i in range(n):
+        s = stats.get(ids[i])
+        if s is None:
+            stats[ids[i]] = [h[i], l[i], int(ts[i])]
+        else:
+            s[0] = max(s[0], h[i])
+            s[1] = min(s[1], l[i])
+    for i in range(n):
+        s = stats.get(ids[i] - 1)
+        if s is not None and s[2] <= period_start(ids[i] - 1) + bar_seconds - 1:
+            prev_high[i] = s[0]
+            prev_low[i] = s[1]
+    return prev_high, prev_low
 
 def _order_block_gate_reason(o, h, l, c, atr_short_arr, i15, cfg_obj):
     atr200 = calculate_atr_rma(h[:i15+1], l[:i15+1], c[:i15+1], 200)
@@ -1819,30 +2034,31 @@ def _choch_poi_tap(o, h, l, c, br, sweep_idx, is_buy, cfg_obj):
     return False
 
 def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
+    """CHoCH alert = the Smart Money Concepts [LuxAlgo] CHoCH, exactly: a close that breaks the
+    last internal (length 5) and/or swing (OB_LOOKBACK_CANDLES) pivot AGAINST the current
+    structure trend (calculate_smc_structure). The signal is live for CHOCH_PERSISTENCE_CANDLES
+    closed candles after the break while the close stays beyond the broken level.
+    CHOCH_REQUIRE_FVG / CHOCH_CHECK_POI_TAP stay as the bot's own optional confluence
+    (an unfilled Pine FVG, or an order-block tap, between the broken pivot and the break).
+    atr_short_arr is unused; kept so the gates.py call does not change."""
     pair = PAIR_ID.get() or "?"
     n = len(c)
-    length = cfg_obj.CHOCH_SWING_LEN
-    lookback = cfg_obj.CHOCH_LOOKBACK_CANDLES
-    window = cfg_obj.CHOCH_CONFIRM_WINDOW_CANDLES
-    same_candle_ok = cfg_obj.CHOCH_ALLOW_SAME_CANDLE_SWEEP
     persistence = cfg_obj.CHOCH_PERSISTENCE_CANDLES
-    min_body_ratio = cfg_obj.CHOCH_MIN_DISPLACEMENT_BODY_RATIO
+    scope = cfg_obj.CHOCH_SMC_SCOPE
     check_poi = getattr(cfg_obj, "CHOCH_CHECK_POI_TAP", False)
 
-    if i15 is None or i15 >= n or i15 < length + 2:
+    if i15 is None or i15 >= n or i15 < 10:
         return None, None, None, False, False, False, False
 
-    scan_start = max(length, i15 - lookback - persistence)
-
-    tops, btms = _get_minor_swings(h, l, length, scan_start, i15)
+    # Closed candles only: the engine is causal, so slicing at i15 cannot repaint.
+    end = i15 + 1
+    st = calculate_smc_structure(
+        o[:end], h[:end], l[:end], c[:end],
+        swing_len=cfg_obj.OB_LOOKBACK_CANDLES, internal_len=5,
+        internal_confluence=cfg_obj.CHOCH_INTERNAL_CONFLUENCE_FILTER,
+    )
     fvg_bull, fvg_bear = _pine_fvg_flags(o, h, l, c)
     fvg_removed = _pine_fvg_removal_bars(h, l, fvg_bull, fvg_bear, i15)
-
-    def _nearest_before(pivots, before_idx):
-        for (idx, price, piv_idx) in reversed(pivots):
-            if idx < before_idx:
-                return idx, price, piv_idx
-        return None
 
     def _continuity_ok(start_idx, end_idx) -> bool:
         """Verify no timestamp gaps in [start_idx, end_idx]."""
@@ -1855,130 +2071,56 @@ def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
                 return False
         return True
 
+    def _latest_choch(is_buy: bool):
+        bias = 1 if is_buy else -1
+        for ev in reversed(st.events):          # newest first
+            if ev.tag != 'CHoCH' or ev.bias != bias:
+                continue
+            if scope == 'internal' and not ev.internal:
+                continue
+            if scope == 'swing' and ev.internal:
+                continue
+            return ev
+        return None
+
     def _scan(is_buy: bool):
-        sweep_pivots = btms if is_buy else tops
-        found_entry = None
-        found_sweep_idx = None
-        found_sweep_price = None
-        found_reason = None
-        found_fvg = False
-
-        for r in range(i15, scan_start - 1, -1):
-            # Localized NaN/Inf guard — a NaN candle simply fails to match
-            if not (np.isfinite(o[r]) and np.isfinite(h[r]) and
-                    np.isfinite(l[r]) and np.isfinite(c[r]) and
-                    np.isfinite(atr_short_arr[r])):
-                continue
-
-            rng = h[r] - l[r]
-            if rng <= 1e-12:
-                continue
-
-            body = (c[r] - o[r]) if is_buy else (o[r] - c[r])
-            if body <= 0 or (body / rng) < min_body_ratio:
-                continue
-
-            sweep_hi = r if same_candle_ok else r - 1
-            sweep_lo = max(scan_start, r - window)
-            sweep_idx = None
-            sweep_level_price = None
-            for k in range(sweep_hi, sweep_lo - 1, -1):
-                if k < 0:
-                    break
-                if not (np.isfinite(l[k]) and np.isfinite(h[k]) and
-                        np.isfinite(c[k]) and np.isfinite(atr_short_arr[k])):
-                    continue
-
-                pivot = _nearest_before(sweep_pivots, k)
-                if pivot is None:
-                    continue
-                _, level_price, _ = pivot
-
-                min_sweep_dist = cfg_obj.CHOCH_MIN_SWEEP_DISTANCE_ATR * atr_short_arr[k]
-                if is_buy:
-                    wick_swept = l[k] < level_price - min_sweep_dist
-                else:
-                    wick_swept = h[k] > level_price + min_sweep_dist
-                if not wick_swept:
-                    continue
-
-                recovered = (c[r] > level_price) if is_buy else (c[r] < level_price)
-                if not recovered:
-                    continue
-
-                sweep_idx = k
-                sweep_level_price = level_price
-                break
-
-            if sweep_idx is None:
-                continue
-            if not same_candle_ok and r == sweep_idx:
-                continue
-
-            # Continuity: sweep must flow into the displacement candle without gaps
-            if not _continuity_ok(sweep_idx, r):
-                continue
-
-            fvg_arr = fvg_bull if is_buy else fvg_bear
-            # k = r + 1 completes the classic FVG (displacement candle in the middle), but
-            # the array also holds the still-forming candle at i15 + 1. Never read past
-            # i15: an FVG ending on an unclosed candle repaints between runs. A gap whose
-            # third candle closes later is picked up on the next run through persistence.
-            # Pine (LuxAlgo SMC) FVG: middle-candle close beyond the gap, middle-candle body
-            # above the auto threshold, and the gap must still be unfilled at i15.
-            has_fvg = any(
-                bool(fvg_arr[k]) and fvg_removed[k] < 0
-                for k in range(max(sweep_idx, 2), min(r + 2, i15 + 1, len(h)))
-            )
-            if cfg_obj.CHOCH_REQUIRE_FVG and not has_fvg:
-                continue
-
-            found_entry = r
-            found_sweep_idx = sweep_idx
-            found_sweep_price = sweep_level_price
-            found_fvg = has_fvg
-            found_reason = (
-                f"{'Bullish' if is_buy else 'Bearish'} CHoCH (early/displacement): swept "
-                f"{'low' if is_buy else 'high'} {sweep_level_price:.4g} @idx{sweep_idx}, "
-                f"displacement close {c[r]:.4g} @idx{r}" + (" | FVG" if has_fvg else "")
-            )
-            break
-
-        if found_entry is None:
+        ev = _latest_choch(is_buy)
+        if ev is None:
             return None, None, False, False
+        reason = (
+            f"{'Bullish' if is_buy else 'Bearish'} {'internal' if ev.internal else 'swing'} CHoCH (SMC): "
+            f"close {c[ev.bar]:.4g} broke {ev.level:.4g} (pivot idx {ev.pivot_bar}) @idx{ev.bar}"
+        )
+        age = i15 - ev.bar
+        if age > persistence:
+            return False, f"{reason} (stale, {age} candles old > persistence {persistence})", False, False
+        if not _continuity_ok(ev.pivot_bar, i15):
+            return False, f"{reason} (data gap between pivot @{ev.pivot_bar} and now @{i15})", False, False
 
-        # POI tap (bonus only)
+        # Pine FVG between the broken pivot and the break candle (a gap whose third candle
+        # closes later is picked up on the next run). Never read past i15.
+        fvg_arr = fvg_bull if is_buy else fvg_bear
+        has_fvg = any(
+            bool(fvg_arr[k]) and fvg_removed[k] < 0
+            for k in range(max(ev.pivot_bar, 2), min(ev.bar + 2, i15 + 1, len(h)))
+        )
+        if has_fvg:
+            reason = f"{reason} | FVG"
+        if cfg_obj.CHOCH_REQUIRE_FVG and not has_fvg:
+            return False, f"{reason} (no unfilled FVG)", has_fvg, False
+
         poi_tap = False
         if check_poi:
-            poi_tap = _choch_poi_tap(o, h, l, c, found_entry, found_sweep_idx, is_buy, cfg_obj)
+            poi_tap = _choch_poi_tap(o, h, l, c, ev.bar, ev.pivot_bar, is_buy, cfg_obj)
             if poi_tap:
-                found_reason = f"{found_reason} | POI tap"
+                reason = f"{reason} | POI tap"
 
-        age = i15 - found_entry
-        if age == 0:
-            return True, found_reason, found_fvg, poi_tap
-
-        if age > persistence:
-            return False, (
-                f"{found_reason} (stale, {age} candles old > persistence {persistence})"
-            ), found_fvg, poi_tap
-
-        if not _continuity_ok(found_entry, i15):
-            return False, (
-                f"{found_reason} (data gap between entry @{found_entry} and now @{i15})"
-            ), found_fvg, poi_tap
-
-        if is_buy and c[i15] <= found_sweep_price:
-            return False, (
-                f"Bullish CHoCH stale: close {c[i15]:.4g} back below swept level {found_sweep_price:.4g}"
-            ), found_fvg, poi_tap
-
-        if not is_buy and c[i15] >= found_sweep_price:
-            return False, (
-                f"Bearish CHoCH stale: close {c[i15]:.4g} back above swept level {found_sweep_price:.4g}"
-            ), found_fvg, poi_tap
-
-        return True, found_reason, found_fvg, poi_tap
+        if age > 0:
+            if is_buy and c[i15] <= ev.level:
+                return False, f"Bullish CHoCH stale: close {c[i15]:.4g} back below broken level {ev.level:.4g}", has_fvg, poi_tap
+            if not is_buy and c[i15] >= ev.level:
+                return False, f"Bearish CHoCH stale: close {c[i15]:.4g} back above broken level {ev.level:.4g}", has_fvg, poi_tap
+        return True, reason, has_fvg, poi_tap
 
     choch_ok_buy, reason_buy, fvg_buy, poi_tap_buy = _scan(is_buy=True)
     choch_ok_sell, reason_sell, fvg_sell, poi_tap_sell = _scan(is_buy=False)
@@ -1989,7 +2131,7 @@ def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
     )
     logger.debug(
         f"[{pair}] CHoCH diag | ok_buy={choch_ok_buy} ok_sell={choch_ok_sell} | "
-        f"reason={reason or 'no qualifying sweep+break structure found'}"
+        f"reason={reason or 'no SMC CHoCH found'}"
     )
     return (
         choch_ok_buy, choch_ok_sell, reason,

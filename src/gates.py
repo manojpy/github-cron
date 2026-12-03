@@ -175,7 +175,7 @@ class GateResult:
     equilibrium_curr: Optional[float] = None
     equilibrium_prev: Optional[float] = None
     
-    # -- CHoCH liquidity-sweep reversal (optional confluence vote) --
+    # -- CHoCH (Smart Money Concepts, LuxAlgo) (optional confluence vote) --
     choch_gate_ok_buy: Optional[bool] = None
     choch_gate_ok_sell: Optional[bool] = None
     choch_reason: Optional[str] = None
