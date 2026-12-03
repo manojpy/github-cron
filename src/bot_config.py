@@ -155,6 +155,7 @@ class BotConfig(BaseModel):
     OI_DIVERGENCE_MIN_OI_FALL_PCT: float = Field(default=2.0, ge=0.0, le=100.0, description="Min OI decline (%) over the lookback window to count as 'falling with conviction' (closing/covering, not new positioning)")
     ENABLE_OB_GATE: bool = Field(default=False, description="Add institutional order-block (supply/demand) reversal on 15m as a confluence vote. Abstains (None) unless a fresh, first-touch reversal off an unmitigated zone confirms this cycle")
     OB_FILTER_CONFLUENCE: bool = Field(default=False) 
+    OB_MITIGATION: Literal['High/Low', 'Close'] = Field(default='High/Low', description="Order-block mitigation source, same as the Pine 'Order Block Mitigation' input. High/Low (Pine default): a bearish OB is removed when a candle HIGH exceeds its top, a bullish OB when a candle LOW drops below its bottom. Close: uses the candle close instead")
     OB_LOOKBACK_CANDLES: int = Field(default=50, ge=20, le=500, description="How many closed 15m candles back to scan for order-block zones (default 96 ≈ 24h)")
     OB_IMPULSE_LOOKAHEAD: int = Field(default=3, ge=1, le=10, description="Candles after a candidate base candle checked for the impulsive displacement that confirms it as an order block")
     ENABLE_OB_PREMIUM_DISCOUNT_FILTER: bool = Field(default=False, description="Only accept demand-zone OB reversals below the 50% equilibrium of the OB_LOOKBACK_CANDLES dealing range (discount), and supply-zone reversals above it (premium). Zones on the wrong side are skipped entirely.")
