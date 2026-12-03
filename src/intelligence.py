@@ -839,7 +839,10 @@ def format_report(rep: Mapping[str, Any], *, veto_mode: str = "off", firewall_mo
                   f"  last {tr['days']}d: {stat(tr['recent'])}", f"  before  : {stat(tr['prior'])}"]
     v = rep.get("veto") or {}
     if v:
-        lines += ["", f"VETO [{veto_mode}] — {v.get('verdict')}"]
+        # The overall word is "HELPING" only when every rule is; show the per-rule split beside it.
+        _verdicts = [str(g.get("verdict")) for g in (v.get("groups") or {}).values()]
+        _split = ", ".join(f"{_verdicts.count(k)} {k}" for k in sorted(set(_verdicts), key=lambda k: (-_verdicts.count(k), k)))
+        lines += ["", f"VETO [{veto_mode}] — {v.get('verdict')}" + (f" ({_split})" if _split else "")]
         if v.get("n_avoid_groups"):
             lines += [f"  all restricted ({v['n_avoid_groups']} rule(s)): {stat(v['restricted'])}", f"  delivered: {stat(v['delivered'])}"]
             for k, g in (v.get("groups") or {}).items():

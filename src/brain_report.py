@@ -2257,12 +2257,19 @@ def _brief_pieces(F: Dict[str, Any], cfg, stamp: str, elliott_rows: Optional[Seq
         s_stop, s_tp = ssl / len(sh), stp / len(sh)
         r_stop = cnt.get("stop", 0) / known
         r_tp = cnt.get("target", 0) / known
+        # Is the gap in stop-outs bigger than luck? (Rejected rows overlap in time, so this z is a little generous.)
+        _se_stop = (r_stop * (1 - r_stop) / known + s_stop * (1 - s_stop) / len(sh)) ** 0.5
+        _z_stop = (s_stop - r_stop) / _se_stop if _se_stop > 0 else 0.0
         out.append(_p(
             f"🔍 ARE THE FILTERS HELPING?\nSent: {r_tp:.0%} reached target, {r_stop:.0%} stopped. "
             f"Rejected: {s_tp:.0%} reached target, {s_stop:.0%} stopped.\n"
-            + ("Rejected alerts did no worse than the ones sent, so the filters are not yet picking winners."
+            + ("Rejected alerts were stopped out clearly more often than the ones sent (more than luck alone "
+               "would usually give), so the filters are doing their job."
+               if _z_stop >= 2.0 and s_tp <= r_tp else
+               "Rejected alerts did no worse than the ones sent, so the filters are not yet picking winners."
                if s_stop <= r_stop + 0.02 and s_tp >= r_tp - 0.02 else
-               "Rejected alerts did worse than the ones sent, so the filters are doing their job.")))
+               "Rejected alerts did a little worse than the ones sent, but the gap is within normal luck, "
+               "so this is not yet proof that the filters help.")))
 
     # 5) session noise check
     sess = F.get("sessions") or []
