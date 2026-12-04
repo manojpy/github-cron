@@ -107,7 +107,8 @@ def test_no_data_never_invents_a_conviction():
     a = adv([None], bias="with", votes=clean)
     assert a.conviction is None and a.verdict == WATCH and a.risk_label == "Missing"
     b = adv([None], bias="against")
-    assert b.conviction is None and b.verdict == AVOID
+    assert b.conviction is None and b.verdict == WATCH   # bias is informational: no forced AVOID
+    assert "against the market bias" in b.risk_line      # …but the counter-trend risk is still shown
     c = adv([None], bias="with", score=17, total=27)          # weak technicals
     assert c.verdict == AVOID and not c.risk_line.startswith(";")
 
