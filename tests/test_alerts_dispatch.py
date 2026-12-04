@@ -96,12 +96,11 @@ def test_conflicting_signals_downgrade_take_to_watch():
 def test_blocked_verdict_is_avoid():
     assert adv([tq(ev=0.5, verdict="BLOCKED")]).verdict == AVOID
 
-
-def test_against_bias_and_oi_failed_is_avoid():
+def test_against_bias_and_oi_failed_is_not_avoid():
     v = dict(GOOD_VOTES, oi_funding=False)
-    a = adv([tq(ev=0.5, shadow=False, p=0.7)], bias="against", votes=v)
-    assert a.verdict == AVOID
-
+    a = adv(tqs=[tq(ev=0.5, shadow=False, p=0.7)], bias="against", votes=v)
+    assert a.verdict == WATCH          # bias no longer forces AVOID; still shows the risk
+    assert "against the market bias" in a.risk_line
 
 def test_no_data_never_invents_a_conviction():
     clean = {k: True for k in GOOD_VOTES}
@@ -234,10 +233,9 @@ def test_unproven_take_needs_every_condition():
     assert un(score=24, total=27).verdict == WATCH                         # 89% < 90% bar
     assert un(votes=dict(CLEAN, oi_funding=False)).verdict == WATCH        # OI/funding failed
     assert un(conflicting=True).verdict == WATCH                           # opposing signal
-    assert un(bias="against", votes=dict(CLEAN, oi_funding=False)).verdict == AVOID
-    assert un(bias="against").verdict == WATCH                             # counter-trend, 96%: watch only
-    assert un(bias="against", score=24, total=27).verdict == AVOID         # counter-trend, 89%
-
+    assert un(bias="against", votes=dict(CLEAN, oi_funding=False)).verdict == WATCH
+    assert un(bias="against").verdict == TAKE                              # counter-trend, 96%: same as neutral
+    assert un(bias="against", score=24, total=27).verdict == WATCH         # counter-trend, 89%
 
 def test_unproven_take_is_off_by_default_and_with_flag_none():
     a = advise_pair(direction="buy", score=26, total=27, required=21, votes=CLEAN,
