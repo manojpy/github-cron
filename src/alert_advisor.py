@@ -22,10 +22,9 @@ Evidence limits: with only SHADOW / INSUFFICIENT evidence conviction is capped
 Hard rules (applied after the score):
     net EV < 0                                -> AVOID
     quality gate verdict BLOCKED              -> AVOID
-    against the market bias AND OI/funding failed -> AVOID
+    (market bias is informational only — it never changes the verdict)
     no brain data at all (no conviction % is ever invented):
-        blocked, technicals < 75%, or counter-trend with OI/funding failed -> AVOID
-        counter-trend (OI ok) -> WATCH only if technicals >= the unproven bar, else AVOID
+        blocked or technicals < 75% -> AVOID
         technicals >= the unproven bar, not counter-trend, OI/funding ok,
             no opposing signal                 -> TAKE (small size, unproven)
         anything else                          -> WATCH
@@ -228,23 +227,15 @@ def _advise_pair_core(*, direction: str, score: Optional[float], total: Optional
     if not data:
         strong_bar = (unproven_take_min_pct if unproven_take_min_pct is not None else 90.0) / 100.0
         qualifier = ""
+
         if blocked or pct is None or pct < 0.75:
             verdict = AVOID
-        elif against and oi_failed:
-            verdict = AVOID
-        elif against:
-            # counter-trend: only a very strong setup earns a WATCH
-            verdict = WATCH if pct >= strong_bar else AVOID
         elif (unproven_take_min_pct is not None and pct >= strong_bar
               and not oi_failed and not conflicting):
             verdict, qualifier = TAKE, "small size"
         else:
             verdict = WATCH
-        if against and oi_failed:
-            reason = "it fights the market bias, OI/funding disagrees and it has no track record"
-        elif against:
-            reason = "it is counter-trend and has no track record yet"
-        elif verdict == AVOID:
+        if verdict == AVOID:
             reason = "technicals are not strong enough to act on without a track record"
         elif verdict == TAKE:
             reason = ""
@@ -308,9 +299,11 @@ def _advise_pair_core(*, direction: str, score: Optional[float], total: Optional
             s_gate = _clamp((pct - 0.60) / 0.40 * 100.0)
     else:
         s_gate = 50.0
-    s_bias = {"with": 100.0, "against": 0.0}.get(bias, 50.0)
+    # Market bias is informational only: it must never change conviction or the
+    # verdict. A counter-trend alert that meets every other condition is scored
+    # exactly like a neutral one. Flat neutral contribution keeps weights at 1.0.
+    s_bias = 50.0
     conv = 0.40 * s_ev + 0.20 * s_reg + 0.20 * s_tp1 + 0.10 * s_gate + 0.10 * s_bias
-
     state = _best_evidence(data)
     limited = state in _LIMITED_STATES
     if limited:
@@ -322,8 +315,6 @@ def _advise_pair_core(*, direction: str, score: Optional[float], total: Optional
         verdict, why_neg = AVOID, "the quality gate vetoed it"
     elif ev is not None and ev < 0:
         verdict, why_neg = AVOID, "its historical expected value is negative"
-    elif against and oi_failed:
-        verdict, why_neg = AVOID, "it fights the market bias and OI/funding disagrees"
     elif conviction >= take_min:
         verdict, why_neg = TAKE, ""
     elif conviction >= watch_min:
@@ -494,7 +485,7 @@ def _advise_pair_playbook(*, playbook: Optional[Dict[str, Any]] = None, playbook
                 advice.risk_label = "Risk"
                 advice.risk_line = "playbook: " + "; ".join(notes) + "; " + advice.risk_line
         elif (playbook_allow_upgrade and status == "VALIDATED" and advice.verdict == WATCH
-              and not kwargs.get("conflicting") and kwargs.get("bias") != "against"
+              and not kwargs.get("conflicting")
               and (advice.conviction is None or advice.conviction >= float(kwargs.get("watch_min", 50.0)))):
             advice.verdict = TAKE
             advice.qualifier = "validated plan"
