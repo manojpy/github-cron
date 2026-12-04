@@ -1276,7 +1276,6 @@ class OrderBlock:
     bottom: float
     is_demand: bool
     is_internal: bool = False 
-    break_bar: int = -1   # bar whose close broke the pivot and so CREATED the zone (-1 = unknown)
 
 def find_pine_ob(parsed_h, parsed_l, break_idx, pivot_idx, is_bullish_break):
     """LuxAlgo SMC storeOrdeBlock(): scan parsedLows (bullish) / parsedHighs (bearish)
@@ -1432,7 +1431,6 @@ def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swin
                                   is_bullish_break=True)
                 if ob:
                     ob.is_internal = True
-                    ob.break_bar = i
                     if len(active_iobs) >= 100:
                         active_iobs.pop()
                     active_iobs.insert(0, ob)
@@ -1448,7 +1446,6 @@ def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swin
                                   is_bullish_break=False)
                 if ob:
                     ob.is_internal = True
-                    ob.break_bar = i
                     if len(active_iobs) >= 100:
                         active_iobs.pop()
                     active_iobs.insert(0, ob)
@@ -1461,10 +1458,9 @@ def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swin
                               is_bullish_break=True)
             if ob:
                 ob.is_internal = False
-                ob.break_bar = i
                 if len(active_obs) >= 100:
                     active_obs.pop()
-                active_obs.insert(0, ob)                            
+                active_obs.insert(0, ob)
 
         # ---- Swing Bearish Structure Break ---------------------------------
         if (show_ob and not np.isnan(btm_y) and btm_cross
@@ -1474,7 +1470,6 @@ def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swin
                               is_bullish_break=False)
             if ob:
                 ob.is_internal = False
-                ob.break_bar = i
                 if len(active_obs) >= 100:
                     active_obs.pop()
                 active_obs.insert(0, ob)

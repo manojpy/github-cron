@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from alert_registry import is_elliott_key, is_smc_key
+from alert_registry import is_elliott_key
 from bot_config import cfg
 from plan_replay import coerce_path_fields, recost_rows
 from outcome_storage import (
@@ -45,7 +45,7 @@ def _outcome_rank(raw: dict) -> int:
         return 2
     return 1 if _coerce_bool(raw.get("final"), default=False) else 0
 
-def _parse_jsonl_row(raw: dict, *, drop_stale_schema: bool = True, include_elliott: bool = False, include_smc: bool = False) -> Optional[dict]:
+def _parse_jsonl_row(raw: dict, *, drop_stale_schema: bool = True, include_elliott: bool = False) -> Optional[dict]:
     """Convert archived JSONL row → Brain _parse_rows format.
         
     Filters out two classes of row that would silently corrupt
@@ -79,14 +79,10 @@ def _parse_jsonl_row(raw: dict, *, drop_stale_schema: bool = True, include_ellio
         # canonical marker of "this row describes an outcome."
         if "win" not in raw:
             return None
+
         # Elliott Wave rows are archived for their own report, but their 0-100 score is
         # not a confluence score: keep them out of every legacy Brain / threshold analysis.
         if not include_elliott and is_elliott_key(str(raw.get("alert_key") or "")):
-            return None
-        # SMC engine rows carry a candle-tier rank (0-3 of 3.0), not a confluence score, and are
-        # shadow-only: never part of any legacy analysis, whatever include_elliott says. Only the
-        # SMC report (smc_report.py) opts in with include_smc=True.
-        if not include_smc and is_smc_key(str(raw.get("alert_key") or "")):
             return None
 
         # ── Class 2: migrate rows written under an older schema ──
@@ -240,7 +236,7 @@ def _opt_fill_price(v: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
 
-def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = False, *, drop_stale_schema: bool = True, return_stats: bool = False, include_elliott: bool = False, include_smc: bool = False):
+def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = False, *, drop_stale_schema: bool = True, return_stats: bool = False, include_elliott: bool = False):
     """Load outcomes from archived JSONL files (newest first).
 
     Rows are filtered on three axes:
@@ -274,7 +270,6 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
         "dropped_duplicate_sid": 0,
         "upgraded_early": 0,
         "dropped_elliott": 0,        # Elliott outcome rows: kept for their own report, not a legacy row
-        "dropped_smc": 0,            # SMC engine rows: shadow-only, never a legacy row
         "kept": 0,
     }
 
@@ -367,7 +362,7 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
                             # Migratable — let _parse_jsonl_row handle it
                             migrated = True
 
-                    parsed = _parse_jsonl_row(raw, drop_stale_schema=drop_stale_schema, include_elliott=include_elliott, include_smc=include_smc)
+                    parsed = _parse_jsonl_row(raw, drop_stale_schema=drop_stale_schema, include_elliott=include_elliott)
                     if parsed and replace_idx is not None:
                         rows[replace_idx] = parsed          # early row upgraded to full row
                         stats["upgraded_early"] += 1
@@ -381,8 +376,6 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
                             stats["migrated_forward"] += 1
                     elif not include_elliott and is_elliott_key(str(raw.get("alert_key") or "")):
                         stats["dropped_elliott"] += 1
-                    elif not include_smc and is_smc_key(str(raw.get("alert_key") or "")):
-                        stats["dropped_smc"] += 1
                     else:
                         # Passed every filter above but still rejected by the row
                         # parser (bad entry_ts, total<=0, ...). Previously uncounted,
@@ -399,7 +392,6 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
         + stats["dropped_before_window"]
         + stats["dropped_duplicate_sid"]
         + stats["dropped_elliott"]
-        + stats["dropped_smc"]
         + stats["lines_malformed"]
     )
     if dropped_total > 0 or stats["migrated_forward"] > 0:

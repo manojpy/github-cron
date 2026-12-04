@@ -46,8 +46,6 @@ LAYER_OF: Dict[str, str] = {
     "intelligence": RESEARCH, "autotune": RESEARCH,
     # Elliott Wave engine: pure computation on candles, proposes nothing live
     "elliott_wave": RESEARCH,
-    # SMC engine + HTF context: pure NumPy on candles; smc_report only reads archived shadow rows
-    "smc_engine": RESEARCH, "smc_context": RESEARCH, "smc_report": RESEARCH,
     # ── validation ──
     "threshold_validation": VALIDATION, "repair_ledger": VALIDATION, "brain_audit": VALIDATION,
     # ── policy ──
@@ -62,15 +60,13 @@ LAYER_OF: Dict[str, str] = {
     "pathrecon": INFRA, "feedback": INFRA, "brain_layers": INFRA, "alert_registry": INFRA,
     # Elliott Wave wiring (Redis, Telegram, outcome rows) and its follow-up tracker
     "elliott_alerts": INFRA, "elliott_tracker": INFRA,
-    # SMC wiring (Redis claims, shadow rows, Telegram message)
-    "smc_alerts": INFRA,
 }
+
 # Modules that must be pure computation: no Redis, no state store, no files.
 PURE = frozenset({
     "feature_store", "hypothesis_gen", "plan_replay", "rulemine", "autopsy", "threshold_stats",
     "threshold_analysis", "threshold_models", "threshold_quality", "threshold_repair",
     "threshold_validation", "intelligence", "autotune", "elliott_wave",
-    "smc_engine", "smc_context",
 })
 # State-store methods that change what the bot does.
 POLICY_WRITERS = frozenset({
