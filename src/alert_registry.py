@@ -30,6 +30,7 @@ __all__ = [
     "pretty_alert", "alert_family_of", "resolve_alert_config_path",
     "get_spec", "keys_for", "redis_key_of", "direction_of", "registry_problems",
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
+    "SMC_REGISTRY", "SMC_KEYS", "is_smc_key",
 ]
 
 BUY = "buy"
@@ -65,9 +66,16 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("gaussian_cross_", "Confluence"),
     ("cirrus_cross_", "Confluence"),
     ("elliott_", "Elliott Wave"),
+    ("smc_ob_reversal_", "SMC OB Reversal"),
+    ("smc_eq_cross_", "SMC EQ Cross"),
+    ("smc_choch_internal_", "SMC CHoCH Internal"),
+    ("smc_choch_swing_", "SMC CHoCH Swing"),
+    ("smc_choch_fvg_reject_", "SMC CHoCH FVG Rejection"),
+    ("smc_choch_immediate_reversal_", "SMC CHoCH Immediate"),
 ]
 
 # ── display names ────────────────────────────────────────────────────────
+
 TOKEN_NAMES: Dict[str, str] = {
     "choch": "CHoCH", "tl": "TL", "ppo": "PPO", "vwap": "VWAP", "rsi": "RSI", "tk": "TK",
     "rma": "RMA", "hist": "Hist", "ppohist": "PPO Hist", "adx": "ADX",
@@ -76,6 +84,7 @@ TOKEN_NAMES: Dict[str, str] = {
     "r3": "R3", "p": "P", "ob": "OB", "fvg": "FVG", "bos": "BOS", "atr": "ATR",
     "ema": "EMA", "sma": "SMA", "bb": "BB",
     "elliott": "Elliott", "wave3": "Wave 3", "wave5": "Wave 5", "abc": "ABC",
+    "smc": "SMC", "eq": "EQ", "reject": "Rejection",
 }
 
 def pretty_alert(key: str) -> str:
@@ -226,8 +235,36 @@ ELLIOTT_REGISTRY: Dict[str, AlertSpec] = {
 }
 ELLIOTT_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in ELLIOTT_REGISTRY.items()}
 
+# ── SMC engine keys ──────────────────────────────────────────────────────
+# Same isolation as Elliott: NOT part of REGISTRY / ALERT_KEYS / BUY_ALERT_KEYS /
+# SELL_ALERT_KEYS / ALERT_DEFINITIONS. smc_alerts.py evaluates them after the legacy
+# dispatch, with its own dedup claims and caps, so no legacy gate, confluence score,
+# veto or one-trade rule can see them. The flag is the DELIVERY switch (SMC_DELIVER_*,
+# default off = shadow only): detection and shadow recording continue either way.
+_SMC_ROWS: List[Tuple[str, str, str, str]] = [
+    ("smc_ob_reversal_buy", BUY, "SMC OB Reversal", "SMC_DELIVER_OB"),
+    ("smc_ob_reversal_sell", SELL, "SMC OB Reversal", "SMC_DELIVER_OB"),
+    ("smc_eq_cross_buy", BUY, "SMC EQ Cross", "SMC_DELIVER_EQ"),
+    ("smc_eq_cross_sell", SELL, "SMC EQ Cross", "SMC_DELIVER_EQ"),
+    ("smc_choch_internal_buy", BUY, "SMC CHoCH Internal", "SMC_DELIVER_CHOCH_INTERNAL"),
+    ("smc_choch_internal_sell", SELL, "SMC CHoCH Internal", "SMC_DELIVER_CHOCH_INTERNAL"),
+    ("smc_choch_swing_buy", BUY, "SMC CHoCH Swing", "SMC_DELIVER_CHOCH_SWING"),
+    ("smc_choch_swing_sell", SELL, "SMC CHoCH Swing", "SMC_DELIVER_CHOCH_SWING"),
+    ("smc_choch_fvg_reject_buy", BUY, "SMC CHoCH FVG Rejection", "SMC_DELIVER_CHOCH_FVG"),
+    ("smc_choch_fvg_reject_sell", SELL, "SMC CHoCH FVG Rejection", "SMC_DELIVER_CHOCH_FVG"),
+    ("smc_choch_immediate_reversal_buy", BUY, "SMC CHoCH Immediate", "SMC_DELIVER_CHOCH_IMMEDIATE"),
+    ("smc_choch_immediate_reversal_sell", SELL, "SMC CHoCH Immediate", "SMC_DELIVER_CHOCH_IMMEDIATE"),
+]
+SMC_REGISTRY: Dict[str, AlertSpec] = {
+    k: AlertSpec(key=k, family=fam, display_name=pretty_alert(k), direction=d,
+                 config_flag=flag, kind="smc")
+    for k, d, fam, flag in _SMC_ROWS
+}
+SMC_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in SMC_REGISTRY.items()}
+
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})
+_BY_KEY_LOWER.update({k.lower(): s for k, s in SMC_REGISTRY.items()})
 
 # ── derived views ────────────────────────────────────────────────────────
 ALERT_KEYS: Dict[str, str] = {k: s.redis_key for k, s in REGISTRY.items()}
@@ -246,15 +283,15 @@ ALERT_CONFIG_PREFIX_MAP: Dict[str, str] = {}
 def is_elliott_key(key: str) -> bool:
     return str(key or "").lower() in ELLIOTT_REGISTRY
 
+def is_smc_key(key: str) -> bool:
+    return str(key or "").lower() in SMC_REGISTRY
 
 def get_spec(key: str) -> Optional[AlertSpec]:
-    return REGISTRY.get(key) or ELLIOTT_REGISTRY.get(key)
-
+    return REGISTRY.get(key) or ELLIOTT_REGISTRY.get(key) or SMC_REGISTRY.get(key)
 
 def redis_key_of(key: str) -> Optional[str]:
     spec = get_spec(key)
     return spec.redis_key if spec else None
-
 
 def direction_of(key: str) -> Optional[str]:
     spec = get_spec(key)
@@ -278,15 +315,14 @@ def keys_for(*, kind: Optional[str] = None, family: Optional[str] = None, direct
 def resolve_alert_config_path(alert_key: str) -> Optional[str]:
     flag = ALERT_CONFIG_MAP.get(str(alert_key))
     if flag is None:
-        sp = ELLIOTT_REGISTRY.get(str(alert_key))
+        sp = ELLIOTT_REGISTRY.get(str(alert_key)) or SMC_REGISTRY.get(str(alert_key))
         flag = sp.config_flag if sp else None
     return flag
-
 
 def registry_problems() -> List[str]:
     problems: List[str] = []
 
-    for k, s in list(REGISTRY.items()) + list(ELLIOTT_REGISTRY.items()):
+    for k, s in list(REGISTRY.items()) + list(ELLIOTT_REGISTRY.items()) + list(SMC_REGISTRY.items()):
         if not s.family or s.family == "Other":
             problems.append(f"{k}: no canonical family assigned")
         if s.direction not in (BUY, SELL):

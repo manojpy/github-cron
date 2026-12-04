@@ -53,12 +53,14 @@ from alerts import (
 )
 from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key
 from elliott_alerts import run_elliott_scan
+from smc_alerts import run_smc_scan, superseded_legacy_keys
 
 _pair_eval_counter = 0
 STALE_NOTICE_COOLDOWN_SEC = 7200   # repeat a stale-candle Telegram notice at most every 2h
 _CLUSTER_CACHE_MISS = object()
 LAST_CANDLE_OK_THIS_RUN: Dict[str, int] = {}
 ELLIOTT_RUN_STATS: Dict[str, int] = {}   # last run_elliott_scan() stats, read by run_once() for the RUN COMPLETE line
+SMC_RUN_STATS: Dict[str, int] = {}       # last run_smc_scan() stats, read by run_once() for the RUN COMPLETE line
 
 def build_candle_freshness(pairs: Sequence[str], merged: Dict[str, int], this_run: Dict[str, int], now: int, stale_after_sec: int) -> Dict[str, Any]:
     """Per-pair last-successful-candle block for the structured run summary."""
@@ -1129,6 +1131,10 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         except Exception as e:
             logger_main.warning(f"Disabled-alert-keys pre-load failed (fail-open): {e}")
             disabled_alert_keys_run = set()
+    # Legacy keys the operator retired in favour of the SMC engine (SMC_SUPERSEDE_LEGACY_KEYS,
+    # default empty = no change). They are skipped for delivery but still tracked as shadow,
+    # exactly like a Brain-disabled key, so the old and new alerts stay comparable.
+    disabled_alert_keys_run = set(disabled_alert_keys_run) | superseded_legacy_keys()
 
     pair_thresholds_run: Dict[str, float] = {}
     if cfg.ENABLE_PAIR_THRESHOLDS and state_db and not state_db.degraded:
@@ -1613,13 +1619,32 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         ELLIOTT_RUN_STATS.clear()
         ELLIOTT_RUN_STATS.update(_ew_stats or {})
 
+    # SMC engine: independent of every alert above (own claims, caps, message, shadow rows;
+    # never touches the legacy gate, cooldown or one-trade slot). Runs after Elliott so it
+    # cannot change a legacy decision. The legacy alerts already sent this run count against
+    # the global MAX_ALERTS_PER_RUN, so the budget handed over is what is left of it.
+    # Switch off with SMC_ENGINE_ENABLED=false: nothing above changes either way.
+    _smc_stats: Dict[str, int] = {}
+    if cfg.SMC_ENGINE_ENABLED:
+        _smc_stats = await run_smc_scan(
+            parsed_cache, [t[0] for t in prepared_tasks], reference_time,
+            state_db, telegram_queue, logger_main,
+            suppress_delivery=bool(kill_switch_active_run or kill_switch_tripped_this_run),
+            global_budget=max(0, int(max_alerts_per_run) - int(alerts_sent_ref[0])),
+            bias_context=bias_context,
+        )
+        SMC_RUN_STATS.clear()
+        SMC_RUN_STATS.update(_smc_stats or {})
+
     # ── Open (Recorded) Trades notice ──
     # Only when NOTHING else was delivered this 15m run: main alerts, pullback WATCH,
     # trade updates (target / stop / horizon) and Elliott alerts. It must sit after
     # the Elliott scan, which is the last thing that can send an alert.
     _ew_delivered = int((_ew_stats or {}).get("delivered", 0)) if cfg.ENABLE_ELLIOTT_WAVE else 0
+    _smc_delivered = int((_smc_stats or {}).get("delivered", 0))
     any_notification_sent = (
         (sent > 0) or (pullback_sent > 0) or (trade_close_sent > 0) or (_ew_delivered > 0)
+        or (_smc_delivered > 0)
     )
     if not any_notification_sent:
         try:
@@ -2072,7 +2097,8 @@ async def run_once() -> Optional[bool]:
             f"Duration: {run_duration:.1f}s | "
             f"Pairs: {len(all_results)}/{len(pairs_to_process)} | "
             f"Deferred: {deferred_n} | "
-            f"Alerts: {alerts_sent_ref[0]} (+{int(ELLIOTT_RUN_STATS.get('delivered', 0))} Elliott) | "
+            f"Alerts: {alerts_sent_ref[0]} (+{int(ELLIOTT_RUN_STATS.get('delivered', 0))} Elliott"
+            f" +{int(SMC_RUN_STATS.get('delivered', 0))} SMC) | "
             f"OI/Funding blocks: {fetcher_stats.get('oi_funding_blocks', 0)} | "
             f"Memory: {int(final_memory_mb)}MB (Δ{memory_delta:+.0f}MB) | "
             f"Redis: {redis_status}{redis_mem_field}"
@@ -2166,6 +2192,8 @@ async def run_once() -> Optional[bool]:
                 "deferred_pairs": deferred_pairs[:50],
                 "alerts_sent": alerts_sent_ref[0],
                 "elliott_alerts_sent": int(ELLIOTT_RUN_STATS.get("delivered", 0)),
+                "smc_alerts_sent": int(SMC_RUN_STATS.get("delivered", 0)),
+                "smc_shadowed": int(SMC_RUN_STATS.get("shadowed", 0)),
                 "oi_funding_blocks": fetcher_stats.get("oi_funding_blocks", 0),
                 "memory_mb_start": round(container_memory_mb, 1),
                 "memory_mb_end": round(final_memory_mb, 1),

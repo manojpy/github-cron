@@ -14,7 +14,7 @@ import time
 from collections import defaultdict, Counter
 from typing import Any, Dict, List, Optional, Tuple, Sequence
 from alerts import escape_markdown_v2
-from alert_registry import is_elliott_key
+from alert_registry import is_elliott_key, is_smc_key
 
 from bot_config import cfg, json_dumps, json_loads, format_ist_time, CONFLUENCE_WEIGHTS
 from state import RedisKeyPrefix, RedisStateStore, _rc
@@ -1210,6 +1210,8 @@ class BrainCore:
                 # score, not a confluence score: never feed them to legacy analysis.
                 if is_elliott_key(str(f.get("alert_key") or "")):
                     continue
+                if is_smc_key(str(f.get("alert_key") or "")):
+                    continue            # SMC tier rank (0-3 of 3.0) is not a confluence score
                 score = float(f["score"])
                 total = float(f["total"])
                 if total <= 0:
