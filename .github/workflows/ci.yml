@@ -80,7 +80,7 @@ jobs:
             src/rulemine.py src/feature_store.py src/scoreboard.py src/feedback.py src/pathrecon.py src/autopsy.py \
             src/intelligence.py src/autotune.py src/config_advisor.py \
             src/elliott_wave.py src/elliott_alerts.py src/elliott_tracker.py src/smc_engine.py src/smc_alerts.py \
-            src/smc_context.py src/smc_report.py \
+            src/smc_context.py src/smc_report.py src/smc_replay.py \
             src/redis_audit.py src/cleanup_outcomes.py
 
   unit-tests:
