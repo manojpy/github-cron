@@ -128,9 +128,8 @@ def make_params(families: Sequence[str]) -> Any:
     """The configured thresholds (config_macd.json / defaults), with exactly the requested
     families switched on. Delivery switches play no role here."""
     base = sa.params_from_cfg()
-    flags = {f"enable_{f}": (f in families) for f in ALL_FAMILIES}
+    flags: Dict[str, Any] = {f"enable_{f}": (f in families) for f in ALL_FAMILIES}
     return dataclasses.replace(base, **flags)
-
 
 def _record(pair: str, s: Any, ts: np.ndarray, end: int) -> Dict[str, Any]:
     idx = int(np.searchsorted(ts, s.ts))
