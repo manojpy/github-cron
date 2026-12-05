@@ -251,6 +251,31 @@ This line is logged on every run (every 15 minutes) and is also included in the 
 
 ---
 
+## 🧩 SMC engine (shadow-first)
+
+An independent Smart Money Concepts engine: `smc_engine.py` (pure logic), `smc_alerts.py` (run-level wiring, Telegram, shadow rows), `smc_context.py` (higher-timeframe metadata), `smc_report.py` (outcome report). It does not touch the legacy alerts, the confluence score, the one-trade slot or the Brain's trade accounting. Every event is its own `smc_*` key. Only closed 15m candles are used, and an event is information, not an entry.
+
+| Family | Keys | Delivery switch |
+|---|---|---|
+| Order block reversal | `smc_ob_reversal_*` | `SMC_DELIVER_OB` |
+| Equilibrium cross | `smc_eq_cross_*` | `SMC_DELIVER_EQ` |
+| CHoCH (internal / swing / + FVG / immediate) | `smc_choch_*` | `SMC_DELIVER_CHOCH_*` |
+| Liquidity sweep | `smc_liq_sweep_buy/sell` | `SMC_DELIVER_SWEEP` |
+| Reversal candle | `smc_reversal_candle_buy/sell` | `SMC_DELIVER_REVERSAL` |
+| RSI divergence, early / confirmed | `smc_div_rsi_bull/bear`, `smc_div_rsi_strong_bull/bear` | `SMC_DELIVER_DIV_RSI`, `SMC_DELIVER_DIV_RSI_STRONG` |
+| FVG created / rejected | `smc_fvg_create_*`, `smc_fvg_reject_*` | `SMC_DELIVER_FVG_CREATE`, `SMC_DELIVER_FVG_REJECT` |
+| BOS | `smc_bos_buy/sell` | `SMC_DELIVER_BOS` |
+| Breaker / mitigation retest | `smc_breaker_retest_*`, `smc_mitigation_retest_*` | `SMC_DELIVER_BREAKER`, `SMC_DELIVER_MITIGATION` |
+| POI tap, SMT divergence | `smc_poi_tap_*`, `smc_smt_div_*` | none: research only, never delivered |
+
+- `SMC_ENGINE_ENABLED` is the master switch. `SMC_ENABLE_<FAMILY>` turns detection on or off. `SMC_DELIVER_<FAMILY>` (default `false`) decides whether the event is also sent to Telegram; with `false` it is recorded as a shadow row only.
+- `SMC_ENABLE_POI_TAP` and `SMC_ENABLE_SMT` default to `false`. SMT compares the two pairs in `SMC_SMT_PAIRS` and is skipped (and counted) when either pair lacks data or the two last closed candles differ.
+- The thresholds are hypotheses, not tuned values. Check them before delivering anything:
+  - `python3 scripts/smc_replay.py --fetch BTCUSD ETHUSD --days 30 --baseline` replays history point-in-time and compares each family with random entries.
+  - `python smc_report.py --days 30` (inside the bot image, with the outcome data checked out) reports the live shadow outcomes by family and higher-timeframe slice.
+
+---
+
 ## 🔧 Local Development
 
 ```bash
@@ -361,6 +386,8 @@ github-cron/
 │   ├── outcome_storage.py       # JSONL outcome writers
 │   ├── archive_reader.py        # Schema-aware outcome reading
 │   ├── redis_audit.py           # Key / TTL audit
+│   ├── smc_engine.py / smc_alerts.py   # SMC engine (pure logic) and run-level wiring
+│   ├── smc_context.py / smc_report.py  # SMC higher-timeframe metadata and outcome report
 │   ├── aot_bridge.py / aot_meta.py / numba_functions_shared.py
 │   └── cython_functions.pyx
 ├── .github/workflows/
@@ -372,6 +399,7 @@ github-cron/
 │   ├── cleanup-outcomes.yml     # Daily archive pruning (dispatched 02:00)
 │   ├── replay-outcomes.yml      # Recovers un-pushed outcomes (chained after bot run)
 │   └── ci.yml                   # Syntax & basic tests
+├── scripts/smc_replay.py        # Point-in-time SMC replay and baseline comparison
 ├── config_macd.json
 ├── Dockerfile                   # Multi-stage, non-root, 900 MB limit
 ├── requirements.txt
