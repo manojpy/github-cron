@@ -38,6 +38,17 @@ def default_criteria() -> Dict[str, Any]:
 def criteria_hash(c: Mapping[str, Any]) -> str:
     return hashlib.sha1(json.dumps(dict(c), sort_keys=True).encode()).hexdigest()[:10]
 
+def stopped_by_other_gate(r: Mapping[str, Any]) -> bool:
+    """True for a shadow row that some gate other than the playbook veto rejected. The veto did not
+    stop it, so it says nothing about whether the veto helps (config_advisor applies the same rule)."""
+    if r.get("source") != "SHADOW":
+        return False
+    reason = r.get("rejection_reason")
+    ctx = r.get("context")
+    if not reason and isinstance(ctx, dict):
+        reason = ctx.get("rejection_reason")
+    reason = str(reason or "").split(":")[0].strip()
+    return bool(reason) and reason != "playbook_veto"
 
 def _pool(items: List[Tuple[Row, float, float]]) -> Dict[str, Any]:
     """items = [(row, net_pnl, plan_sl)] -> pooled forward statistics."""
@@ -115,7 +126,7 @@ def build_scoreboard(blob: Mapping[str, Any], rows: Sequence[Row], *, cost_pct: 
             continue
         for r in groups.get(k, []):
             rid = (r.get("pair"), r.get("alert_key"), r.get("entry_ts"))
-            if r["entry_ts"] <= e["avoid_since_ts"] or rid in seen_a:
+            if r["entry_ts"] <= e["avoid_since_ts"] or rid in seen_a or stopped_by_other_gate(r):
                 continue
             res = replay_plan(r, fx[0], fx[1], fx[2], cost_pct)
             if res is None:

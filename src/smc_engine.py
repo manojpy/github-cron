@@ -8,6 +8,13 @@ already-audited LuxAlgo primitives as plain data:
     trailing extremes  SmcStructure.trailing_*        equilibrium = avg(top, bottom)
     order-block zones  calculate_pine_order_blocks()  unmitigated zones (+ break_bar)
     pattern tags       detect_reversal_candle_pattern (optional callback)
+    RSI series         calculate_rsi_core()                   (RSI divergence families only)
+    closed-zone view   calculate_pine_order_blocks(Close)     (breaker / mitigation retests only)
+
+Families: order block, equilibrium cross, CHoCH (internal / swing / immediate / + FVG), liquidity
+sweep, standalone reversal candle, RSI divergence (early + confirmed), standalone FVG (created /
+rejected), BOS, breaker and mitigation retests, POI tap and SMT divergence (the last two are
+shadow-only and never deliverable).
 
 The engine never reads past the last CLOSED candle `end`, never uses a pivot before
 its confirmation bar, and is a pure function of its inputs: the same candles give
@@ -31,7 +38,9 @@ import numpy as np
 __all__ = [
     "TIER_RANK", "SmcParams", "Quality", "SmcSignal", "SmcInputs",
     "candle_quality", "integrity_ok", "contiguous_start", "evaluate",
-    "ob_signals", "eq_signals", "choch_signals", "KEY_FAMILY",
+    "ob_signals", "eq_signals", "choch_signals", "sweep_signals", "reversal_signals",
+    "div_signals", "fvg_signals", "bos_signals", "breaker_signals", "poi_signals",
+    "SmtSeries", "smt_signals", "KEY_FAMILY",
 ]
 
 TIER_RANK: Dict[str, int] = {"none": 0, "basic": 1, "moderate": 2, "strong": 3}
@@ -46,6 +55,17 @@ KEY_FAMILY: Dict[str, str] = {
     "smc_choch_fvg_reject_buy": "choch_fvg", "smc_choch_fvg_reject_sell": "choch_fvg",
     "smc_choch_immediate_reversal_buy": "choch_immediate",
     "smc_choch_immediate_reversal_sell": "choch_immediate",
+    "smc_liq_sweep_buy": "sweep", "smc_liq_sweep_sell": "sweep",
+    "smc_reversal_candle_buy": "reversal", "smc_reversal_candle_sell": "reversal",
+    "smc_div_rsi_bull": "div_rsi", "smc_div_rsi_bear": "div_rsi",
+    "smc_div_rsi_strong_bull": "div_rsi_strong", "smc_div_rsi_strong_bear": "div_rsi_strong",
+    "smc_fvg_create_bull": "fvg_create", "smc_fvg_create_bear": "fvg_create",
+    "smc_fvg_reject_bull": "fvg_reject", "smc_fvg_reject_bear": "fvg_reject",
+    "smc_bos_buy": "bos", "smc_bos_sell": "bos",
+    "smc_breaker_retest_buy": "breaker", "smc_breaker_retest_sell": "breaker",
+    "smc_mitigation_retest_buy": "mitigation", "smc_mitigation_retest_sell": "mitigation",
+    "smc_poi_tap_buy": "poi_tap", "smc_poi_tap_sell": "poi_tap",
+    "smc_smt_div_bull": "smt", "smc_smt_div_bear": "smt",
 }
 
 # priority classes: lower = more important when a cap forces a choice
@@ -70,6 +90,12 @@ class SmcParams:
     eq_min_quality: str = "basic"
     choch_fvg_min_quality: str = "moderate"
     choch_immediate_min_quality: str = "moderate"
+    sweep_min_quality: str = "moderate"
+    reversal_min_quality: str = "moderate"
+    div_confirm_min_quality: str = "moderate"
+    fvg_reject_min_quality: str = "moderate"
+    breaker_min_quality: str = "moderate"
+    mitigation_min_quality: str = "moderate"
     # ── families switched on ──
     enable_ob: bool = True
     enable_eq: bool = True
@@ -77,6 +103,17 @@ class SmcParams:
     enable_choch_swing: bool = True
     enable_choch_fvg: bool = True
     enable_choch_immediate: bool = True
+    enable_sweep: bool = True
+    enable_reversal: bool = True
+    enable_div_rsi: bool = True
+    enable_div_rsi_strong: bool = True
+    enable_fvg_create: bool = True
+    enable_fvg_reject: bool = True
+    enable_bos: bool = True
+    enable_breaker: bool = True
+    enable_mitigation: bool = True
+    enable_poi_tap: bool = False         # research only (shadow, never delivered)
+    enable_smt: bool = False             # research only (needs two pairs; shadow, never delivered)
     # ── order block ──
     ob_touch_window: int = 8
     ob_max_age: int = 200
@@ -95,6 +132,28 @@ class SmcParams:
     fvg_assoc_window: int = 3
     choch_fvg_max_age: int = 8
     fvg_invalidate_on: str = "far_edge"   # "far_edge" | "ce"
+    # ── liquidity sweep / standalone reversal candle ──
+    eq_level_tol_atr: float = 0.05        # two pivot levels within this many ATR are "equal"
+    sweep_pivot_len: int = 5
+    sweep_lookback: int = 60              # a level older than this many bars is no longer liquidity
+    reversal_prior_bars: int = 3
+    reversal_prior_move_atr: float = 1.0  # opposing move required before a standalone reversal candle
+    # ── RSI divergence ──
+    div_pivot_len: int = 4
+    div_min_sep: int = 5
+    div_max_sep: int = 60
+    div_confirm_window: int = 5
+    div_min_rsi_diff: float = 1.0
+    # ── standalone FVG ──
+    fvg_ttl_bars: int = 50
+    fvg_touch_window: int = 8
+    # ── breaker / mitigation ──
+    breaker_max_age: int = 50
+    breaker_sweep_window: int = 30
+    zone_stride: int = 8
+    # ── SMT (two-pair divergence) ──
+    smt_pivot_len: int = 4
+    smt_history: int = 400
     # ── cadence ──
     backfill: int = 1
 
@@ -147,6 +206,8 @@ class SmcInputs:
     trailing_bottom: Optional[np.ndarray] = None
     zones_fn: Optional[Callable[[int], Sequence[Any]]] = None   # zones alive BEFORE bar j
     pattern_fn: Optional[Callable[[int], Tuple[bool, bool, str]]] = None
+    rsi: Optional[np.ndarray] = None         # RSI series (RSI divergence families only)
+    zones_close_fn: Optional[Callable[[int], Sequence[Any]]] = None   # alive zones, Close mitigation
 
 
 # ═════════════════════════ data hygiene ═════════════════════════
@@ -301,21 +362,39 @@ def _window_bars(end: int, p: SmcParams) -> range:
 
 
 # ═════════════════════════ order-block reversal ═════════════════════════
+def _zone_break(z: Any) -> int:
+    """Bar whose close created the zone (older OrderBlock without break_bar: best causal guess)."""
+    brk = int(getattr(z, "break_bar", -1))
+    return brk if brk >= 0 else int(z.index) + 1
+
+
+def _zone_tag(inp: SmcInputs, z: Any, brk: int) -> str:
+    scope = "internal" if bool(getattr(z, "is_internal", False)) else "swing"
+    return (f"{'i' if scope == 'internal' else 's'}{int(inp.ts[int(z.index)])}-"
+            f"{int(inp.ts[brk]) if brk < len(inp.ts) else brk}")
+
+
 def _ob_signal_for_zone(inp: SmcInputs, p: SmcParams, z: Any, j: int,
-                        qcache: Dict[Tuple[int, bool], Quality]) -> Optional[SmcSignal]:
+                        qcache: Dict[Tuple[int, bool], Quality], *,
+                        stem: str = "smc_ob_reversal", family: str = "ob", setup_stem: str = "ob",
+                        min_quality: Optional[str] = None, max_age: Optional[int] = None,
+                        noun: Optional[str] = None,
+                        extra_tags: Optional[Dict[str, Any]] = None) -> Optional[SmcSignal]:
     """Replays zone z over bars after its break and returns a signal only when bar j is
-    the FIRST qualifying rejection candle of a touch run. Causal: bars <= j only."""
+    the FIRST qualifying rejection candle of a touch run. Causal: bars <= j only.
+
+    The keyword arguments let the breaker / mitigation families reuse this exact replay on a
+    polarity-flipped zone; their defaults reproduce the order-block reversal signal."""
     is_buy = bool(z.is_demand)
     top, bottom = float(z.top), float(z.bottom)
-    brk = int(getattr(z, "break_bar", -1))
-    if brk < 0:
-        brk = int(z.index) + 1            # older OrderBlock without break_bar: best causal guess
+    brk = _zone_break(z)
     start = brk + 1
-    if start > j or j - brk > p.ob_max_age:
+    age_limit = int(p.ob_max_age if max_age is None else max_age)
+    if start > j or j - brk > age_limit:
         return None
     h, l, c = inp.h, inp.l, inp.c
     W = max(0, int(p.ob_touch_window))
-    need = _min_rank(p.ob_min_quality)
+    need = _min_rank(p.ob_min_quality if min_quality is None else min_quality)
 
     run_starts: List[int] = []
     prev_touched = False
@@ -355,8 +434,8 @@ def _ob_signal_for_zone(inp: SmcInputs, p: SmcParams, z: Any, j: int,
         q = _quality_at(inp, j, is_buy, p, qcache)
         scope = "internal" if bool(getattr(z, "is_internal", False)) else "swing"
         first = run_no == 0
-        zone_tag = f"{'i' if scope == 'internal' else 's'}{int(inp.ts[int(z.index)])}-{int(inp.ts[brk]) if brk < len(inp.ts) else brk}"
-        setup_id = f"ob:{_side(is_buy)}:{zone_tag}"
+        zone_tag = _zone_tag(inp, z, brk)
+        setup_id = f"{setup_stem}:{_side(is_buy)}:{zone_tag}"
         swept = bool(l[j] < bottom) if is_buy else bool(h[j] > top)
         tags: Dict[str, Any] = {
             "ob_index_ts": int(inp.ts[int(z.index)]), "ob_break_ts": int(inp.ts[brk]) if brk < len(inp.ts) else None,
@@ -364,19 +443,23 @@ def _ob_signal_for_zone(inp: SmcInputs, p: SmcParams, z: Any, j: int,
             "zone_age_bars": j - brk, "swept_zone": swept,
             "candle_tags": list(q.tags), "candle_metrics": dict(q.metrics),
         }
+        if extra_tags:
+            tags.update(extra_tags)
         eqv = _eq_at(inp, p, j)
         if eqv is not None:
             mid = (top + bottom) / 2.0
             tags["pd_location"] = "discount" if mid < eqv else "premium"
         kind = "Demand" if is_buy else "Supply"
+        what = noun or f"{kind} OB"
+        key = f"{stem}_{_side(is_buy)}"
         return SmcSignal(
-            key=f"smc_ob_reversal_{_side(is_buy)}", family="ob", direction=_side(is_buy),
+            key=key, family=family, direction=_side(is_buy),
             bar=j, ts=int(inp.ts[j]), price=float(c[j]), tier=q.tier,
             event_bar=t0, event_ts=int(inp.ts[t0]), candles_elapsed=j - t0, late=False,
-            event_id=f"smc_ob_reversal_{_side(is_buy)}|{setup_id}|run{run_no + 1}",
+            event_id=f"{key}|{setup_id}|run{run_no + 1}",
             setup_id=setup_id, scope=scope, touch="first" if first else "subsequent",
             level=None, zone=(bottom, top), tags=tags,
-            reason=f"{scope.capitalize()} {kind} OB {bottom:.6g}-{top:.6g} "
+            reason=f"{scope.capitalize()} {what} {bottom:.6g}-{top:.6g} "
                    f"{'first' if first else 'subsequent'} touch, {q.tier} {'bullish' if is_buy else 'bearish'} rejection",
             priority=PRIO_ACTIONABLE, deliverable=bool(first or p.ob_subsequent_deliver),
         )
@@ -626,6 +709,619 @@ def choch_signals(inp: SmcInputs, p: SmcParams, end: int,
     return out
 
 
+# ═════════════════════════ causal pivots and liquidity sweeps ═════════════════════════
+def _pivots(arr: np.ndarray, length: int, lo: int, hi: int, is_low: bool) -> List[int]:
+    """Confirmed pivot bars `pb` with lo <= pb and pb + length <= hi, ascending.
+
+    A pivot low needs arr[pb] <= every one of the `length` bars before it and < every one of
+    the `length` bars after it (a pivot high is the mirror), so it is only knowable at bar
+    pb + length. Nothing after `hi` is read: the list is causal."""
+    L = max(1, int(length))
+    out: List[int] = []
+    for pb in range(max(int(lo), L), int(hi) - L + 1):
+        v = float(arr[pb])
+        if not math.isfinite(v):
+            continue
+        left = arr[pb - L: pb]
+        right = arr[pb + 1: pb + L + 1]
+        if is_low:
+            if v <= float(np.min(left)) and v < float(np.min(right)):
+                out.append(pb)
+        else:
+            if v >= float(np.max(left)) and v > float(np.max(right)):
+                out.append(pb)
+    return out
+
+
+def _pivot_pack(inp: SmcInputs, p: SmcParams, end: int) -> Dict[bool, List[int]]:
+    """Sweep levels, computed once per evaluation: True = pivot lows (a buy-side sweep takes
+    one), False = pivot highs. A pivot is only used from the bar AFTER its confirmation, so
+    one list serves every replayed bar j <= end."""
+    L = int(p.sweep_pivot_len)
+    span = (int(p.breaker_max_age) + int(p.breaker_sweep_window) + int(p.sweep_lookback)
+            + L + int(p.backfill) + 6)
+    lo = max(0, end - span)
+    return {True: _pivots(inp.l, L, lo, end - 1, True), False: _pivots(inp.h, L, lo, end - 1, False)}
+
+
+def _sweep_at(inp: SmcInputs, p: SmcParams, j: int, is_buy: bool,
+              piv: List[int]) -> Optional[Dict[str, Any]]:
+    """Liquidity taken by candle j: a confirmed, still untaken pivot level pierced by the wick
+    and reclaimed by the CLOSE of the same candle. A close beyond the level is a breakout
+    (BOS / failed-CHoCH territory), never a sweep. Uses bars <= j only."""
+    L = int(p.sweep_pivot_len)
+    ext = inp.l if is_buy else inp.h
+    c = inp.c
+    levels: List[Tuple[float, int]] = []
+    for pb in piv:
+        if pb + L > j - 1 or pb < j - int(p.sweep_lookback):
+            continue
+        lvl = float(ext[pb])
+        seg = ext[pb + 1: j]
+        if len(seg) and ((float(np.min(seg)) < lvl) if is_buy else (float(np.max(seg)) > lvl)):
+            continue                                   # already taken by an earlier candle
+        levels.append((lvl, pb))
+    if is_buy:
+        swept = [(v, b) for v, b in levels if float(inp.l[j]) < v and float(c[j]) > v]
+    else:
+        swept = [(v, b) for v, b in levels if float(inp.h[j]) > v and float(c[j]) < v]
+    if not swept:
+        return None
+    lvl, pb = max(swept) if is_buy else min(swept)     # the level reached first
+    atr = float(inp.atr[j]) if j < len(inp.atr) else float("nan")
+    tol = float(p.eq_level_tol_atr) * atr if _valid(atr) and atr > 0 else 0.0
+    equal = sum(1 for v, _b in levels if abs(v - lvl) <= tol)      # includes the level itself
+    depth = (lvl - float(inp.l[j])) if is_buy else (float(inp.h[j]) - lvl)
+    return {"level": lvl, "pivot_bar": pb, "n_swept": len(swept), "equal_count": equal,
+            "depth_atr": (depth / atr) if _valid(atr) and atr > 0 else None}
+
+
+def sweep_signals(inp: SmcInputs, p: SmcParams, end: int,
+                  qcache: Dict[Tuple[int, bool], Quality],
+                  pivs: Dict[bool, List[int]]) -> List[SmcSignal]:
+    out: List[SmcSignal] = []
+    need = _min_rank(p.sweep_min_quality)
+    for j in _window_bars(end, p):
+        for is_buy in (True, False):
+            got = _sweep_at(inp, p, j, is_buy, pivs[is_buy])
+            if got is None:
+                continue
+            q = _quality_at(inp, j, is_buy, p, qcache)
+            if q.rank < need or q.rank == 0:
+                continue
+            side = _side(is_buy)
+            pb = int(got["pivot_bar"])
+            sid = f"sweep:{side}:{int(inp.ts[pb])}:{int(inp.ts[j])}"
+            lvl = float(got["level"])
+            out.append(SmcSignal(
+                key=f"smc_liq_sweep_{side}", family="sweep", direction=side,
+                bar=j, ts=int(inp.ts[j]), price=float(inp.c[j]), tier=q.tier,
+                event_bar=j, event_ts=int(inp.ts[j]), candles_elapsed=0, late=False,
+                event_id=f"smc_liq_sweep_{side}|{sid}", setup_id=sid, level=lvl,
+                tags={"swept_level": lvl, "level_pivot_ts": int(inp.ts[pb]),
+                      "level_age_bars": j - pb, "sweep_depth_atr": got["depth_atr"],
+                      "levels_swept": int(got["n_swept"]), "equal_level": bool(got["equal_count"] >= 2),
+                      "equal_count": int(got["equal_count"]),
+                      "candle_tags": list(q.tags), "candle_metrics": dict(q.metrics)},
+                reason=f"{'Bullish' if is_buy else 'Bearish'} liquidity sweep: "
+                       f"{'low' if is_buy else 'high'} {(inp.l[j] if is_buy else inp.h[j]):.6g} took {lvl:.6g} "
+                       f"and closed back {'above' if is_buy else 'below'} it ({q.tier} rejection)",
+                priority=PRIO_ACTIONABLE, deliverable=True,
+            ))
+    return out
+
+
+# ═════════════════════════ standalone reversal candle ═════════════════════════
+_NOT_A_PATTERN = {"rejection_wick", "big_body"}
+
+
+def reversal_signals(inp: SmcInputs, p: SmcParams, end: int,
+                     qcache: Dict[Tuple[int, bool], Quality]) -> List[SmcSignal]:
+    """A >= moderate candle that carries a named pattern (engulfing, pin bar or a
+    detect_reversal_candle_pattern hit) after an opposing move of at least
+    reversal_prior_move_atr x ATR over the previous reversal_prior_bars candles. No trend,
+    zone or structure condition: this is the candle-only family."""
+    out: List[SmcSignal] = []
+    need = _min_rank(p.reversal_min_quality)
+    pb = int(p.reversal_prior_bars)
+    thr = float(p.reversal_prior_move_atr)
+    for j in _window_bars(end, p):
+        for is_buy in (True, False):
+            q = _quality_at(inp, j, is_buy, p, qcache)
+            if q.rank < need or q.rank == 0:
+                continue
+            pats = [t for t in q.tags if t not in _NOT_A_PATTERN]
+            if not pats:
+                continue
+            move_atr: Optional[float] = None
+            if thr > 0:
+                if j - 1 - pb < 0:
+                    continue
+                a = float(inp.atr[j - 1]) if j - 1 < len(inp.atr) else float("nan")
+                if not (_valid(a) and a > 0):
+                    continue
+                move = (float(inp.c[j - 1 - pb]) - float(inp.c[j - 1])) if is_buy \
+                    else (float(inp.c[j - 1]) - float(inp.c[j - 1 - pb]))
+                move_atr = move / a
+                if move_atr < thr:
+                    continue
+            side = _side(is_buy)
+            sid = f"rev:{side}:{int(inp.ts[j])}"
+            out.append(SmcSignal(
+                key=f"smc_reversal_candle_{side}", family="reversal", direction=side,
+                bar=j, ts=int(inp.ts[j]), price=float(inp.c[j]), tier=q.tier,
+                event_bar=j, event_ts=int(inp.ts[j]), candles_elapsed=0, late=False,
+                event_id=f"smc_reversal_candle_{side}|{sid}", setup_id=sid,
+                tags={"patterns": pats, "prior_move_atr": None if move_atr is None else round(move_atr, 4),
+                      "prior_bars": pb, "candle_tags": list(q.tags), "candle_metrics": dict(q.metrics)},
+                reason=f"{q.tier.capitalize()} {'bullish' if is_buy else 'bearish'} reversal candle "
+                       f"({', '.join(pats)})"
+                       + ("" if move_atr is None else f" after a {move_atr:.2f} ATR opposing move"),
+                priority=PRIO_ACTIONABLE, deliverable=True,
+            ))
+    return out
+
+
+# ═════════════════════════ RSI divergence (early + confirmed) ═════════════════════════
+def div_signals(inp: SmcInputs, p: SmcParams, end: int,
+                qcache: Dict[Tuple[int, bool], Quality]) -> List[SmcSignal]:
+    """Regular divergence between two CONSECUTIVE confirmed price pivots.
+    bullish: price lower low + RSI higher low; bearish: price higher high + RSI lower high.
+
+    Early  (smc_div_rsi_*)         on the pivot-confirmation candle, the earliest bar at which the
+                                   second pivot objectively exists. Event-style: no candle rule.
+    Confirmed (smc_div_rsi_strong_*) the first >= div_confirm_min_quality directional candle within
+                                   div_confirm_window candles after that; a close beyond the second
+                                   pivot first cancels it."""
+    out: List[SmcSignal] = []
+    rsi = inp.rsi
+    if rsi is None or len(rsi) != len(inp.c):
+        return out
+    L = int(p.div_pivot_len)
+    W = int(p.div_confirm_window)
+    horizon = int(p.div_max_sep) + L + W + int(p.backfill) + 2
+    lo = max(0, end - horizon)
+    need = _min_rank(p.div_confirm_min_quality)
+    window = _window_bars(end, p)
+    c = inp.c
+    for is_buy in (True, False):
+        arr = inp.l if is_buy else inp.h
+        piv = _pivots(arr, L, lo, end, is_buy)
+        side = _side(is_buy)
+        word = "bull" if is_buy else "bear"
+        for a, b in zip(piv[:-1], piv[1:]):
+            sep = b - a
+            if sep < int(p.div_min_sep) or sep > int(p.div_max_sep):
+                continue
+            ra, rb = float(rsi[a]), float(rsi[b])
+            if not (math.isfinite(ra) and math.isfinite(rb)):
+                continue
+            md = float(p.div_min_rsi_diff)
+            if is_buy:
+                ok = float(arr[b]) < float(arr[a]) and rb > ra + md
+            else:
+                ok = float(arr[b]) > float(arr[a]) and rb < ra - md
+            if not ok:
+                continue
+            cb = b + L
+            sid = f"div:{side}:{int(inp.ts[a])}:{int(inp.ts[b])}"
+            base_tags = {"pivot1_ts": int(inp.ts[a]), "pivot2_ts": int(inp.ts[b]),
+                         "pivot_sep_bars": sep, "price1": float(arr[a]), "price2": float(arr[b]),
+                         "rsi1": round(ra, 3), "rsi2": round(rb, 3), "pivot_confirm_delay_bars": L}
+            if cb in window and p.enable_div_rsi:
+                out.append(SmcSignal(
+                    key=f"smc_div_rsi_{word}", family="div_rsi", direction=side,
+                    bar=cb, ts=int(inp.ts[cb]), price=float(c[cb]), tier="none",
+                    event_bar=b, event_ts=int(inp.ts[b]), candles_elapsed=cb - b, late=False,
+                    event_id=f"smc_div_rsi_{word}|{sid}", setup_id=sid, level=float(arr[b]),
+                    tags=dict(base_tags),
+                    reason=f"{'Bullish' if is_buy else 'Bearish'} RSI divergence: price {'lower low' if is_buy else 'higher high'} "
+                           f"{float(arr[b]):.6g} vs {float(arr[a]):.6g}, RSI {rb:.1f} vs {ra:.1f} "
+                           f"(pivot confirmed {L} candles after the extreme)",
+                    priority=PRIO_EVENT, deliverable=True,
+                ))
+            if not p.enable_div_rsi_strong:
+                continue
+            for r in range(cb + 1, min(cb + W, end) + 1):
+                if (float(c[r]) < float(arr[b])) if is_buy else (float(c[r]) > float(arr[b])):
+                    break                              # closed beyond the divergence extreme: failed
+                q = _quality_at(inp, r, is_buy, p, qcache)
+                if q.rank >= need and q.rank > 0:
+                    if r in window:
+                        out.append(SmcSignal(
+                            key=f"smc_div_rsi_strong_{word}", family="div_rsi_strong", direction=side,
+                            bar=r, ts=int(inp.ts[r]), price=float(c[r]), tier=q.tier,
+                            event_bar=b, event_ts=int(inp.ts[b]), candles_elapsed=r - b, late=False,
+                            event_id=f"smc_div_rsi_strong_{word}|{sid}", setup_id=sid,
+                            level=float(arr[b]),
+                            tags={**base_tags, "confirm_delay_bars": r - cb,
+                                  "early_ts": int(inp.ts[cb]),
+                                  "candle_tags": list(q.tags), "candle_metrics": dict(q.metrics)},
+                            reason=f"{'Bullish' if is_buy else 'Bearish'} RSI divergence confirmed by a {q.tier} "
+                                   f"candle {r - cb} candle(s) after the early signal",
+                            priority=PRIO_ACTIONABLE, deliverable=True,
+                        ))
+                    break
+    return out
+
+
+# ═════════════════════════ standalone FVG: created / rejected ═════════════════════════
+def _fvg_reject_for(inp: SmcInputs, p: SmcParams, k: int, bullish: bool, end: int,
+                    window: range, qcache: Dict[Tuple[int, bool], Quality]) -> Optional[SmcSignal]:
+    """One FVG created at bar k, replayed causally to `end`: price must first touch it within
+    fvg_ttl_bars, then a directional candle with >= fvg_reject_min_quality must close within
+    fvg_touch_window candles of that first touch. A body close through the far edge (or the
+    CE, per fvg_invalidate_on) marks the gap inverted and cancels the setup (the IFVG case)."""
+    g = _fvg_at(inp, p, k, bullish)
+    if g is None:
+        return None
+    bottom, top = g
+    ce = (bottom + top) / 2.0
+    is_buy = bullish
+    h, l, c = inp.h, inp.l, inp.c
+    need = _min_rank(p.fvg_reject_min_quality)
+    ttl, W = int(p.fvg_ttl_bars), int(p.fvg_touch_window)
+    touch = -1
+    ce_touched = False
+    deep_fill = False
+    for j in range(k + 1, min(end, k + ttl + W) + 1):
+        if touch < 0 and j - k > ttl:
+            return None                                # never revisited in time
+        if is_buy:
+            far = bottom if p.fvg_invalidate_on == "far_edge" else ce
+            if c[j] < far:
+                return None
+            touched = bool(l[j] <= top)
+            if touched:
+                if touch < 0:
+                    touch = j
+                ce_touched = ce_touched or bool(l[j] <= ce)
+                deep_fill = deep_fill or bool(l[j] <= bottom)
+        else:
+            far = top if p.fvg_invalidate_on == "far_edge" else ce
+            if c[j] > far:
+                return None
+            touched = bool(h[j] >= bottom)
+            if touched:
+                if touch < 0:
+                    touch = j
+                ce_touched = ce_touched or bool(h[j] >= ce)
+                deep_fill = deep_fill or bool(h[j] >= top)
+        if touch < 0:
+            continue
+        if j - touch > W:
+            return None                                # touch-then-reject window expired
+        q = _quality_at(inp, j, is_buy, p, qcache)
+        if q.rank >= need and q.rank > 0:
+            if j not in window:
+                return None                            # fired on an earlier bar: not this run's event
+            side = _side(is_buy)
+            word = "bull" if is_buy else "bear"
+            sid = f"fvg:{side}:{int(inp.ts[k])}"
+            atr = float(inp.atr[k]) if k < len(inp.atr) else float("nan")
+            return SmcSignal(
+                key=f"smc_fvg_reject_{word}", family="fvg_reject", direction=side,
+                bar=j, ts=int(inp.ts[j]), price=float(c[j]), tier=q.tier,
+                event_bar=k, event_ts=int(inp.ts[k]), candles_elapsed=j - k, late=False,
+                event_id=f"smc_fvg_reject_{word}|{sid}", setup_id=sid, touch="first",
+                fvg=(bottom, top),
+                tags={"fvg_created_ts": int(inp.ts[k]), "fvg_ce": round(ce, 8),
+                      "first_touch_ts": int(inp.ts[touch]), "ce_touched": ce_touched,
+                      "deep_fill": deep_fill, "fvg_age_bars": j - k,
+                      "fvg_size_atr": round((top - bottom) / atr, 4) if _valid(atr) and atr > 0 else None,
+                      "invalidate_on": p.fvg_invalidate_on,
+                      "candle_tags": list(q.tags), "candle_metrics": dict(q.metrics)},
+                reason=f"{'Bullish' if is_buy else 'Bearish'} FVG {bottom:.6g}-{top:.6g} created {j - k} candle(s) ago "
+                       f"rejected on its first touch ({q.tier})",
+                priority=PRIO_ACTIONABLE, deliverable=True,
+            )
+    return None
+
+
+def fvg_signals(inp: SmcInputs, p: SmcParams, end: int,
+                qcache: Dict[Tuple[int, bool], Quality]) -> List[SmcSignal]:
+    out: List[SmcSignal] = []
+    window = _window_bars(end, p)
+    if p.enable_fvg_create:
+        for k in window:
+            for bullish in (True, False):
+                g = _fvg_at(inp, p, k, bullish)
+                if g is None:
+                    continue
+                bottom, top = g
+                side = _side(bullish)
+                word = "bull" if bullish else "bear"
+                sid = f"fvg:{side}:{int(inp.ts[k])}"
+                atr = float(inp.atr[k]) if k < len(inp.atr) else float("nan")
+                out.append(SmcSignal(
+                    key=f"smc_fvg_create_{word}", family="fvg_create", direction=side,
+                    bar=k, ts=int(inp.ts[k]), price=float(inp.c[k]), tier="none",
+                    event_bar=k, event_ts=int(inp.ts[k]), candles_elapsed=0, late=False,
+                    event_id=f"smc_fvg_create_{word}|{sid}", setup_id=sid, fvg=(bottom, top),
+                    tags={"fvg_ce": round((bottom + top) / 2.0, 8),
+                          "fvg_size_atr": round((top - bottom) / atr, 4) if _valid(atr) and atr > 0 else None},
+                    reason=f"{'Bullish' if bullish else 'Bearish'} FVG {bottom:.6g}-{top:.6g} created (information)",
+                    priority=PRIO_INFO, deliverable=True,
+                ))
+    if p.enable_fvg_reject:
+        horizon = int(p.fvg_ttl_bars) + int(p.fvg_touch_window) + int(p.backfill) + 2
+        for k in range(max(2, end - horizon), end + 1):
+            for bullish in (True, False):
+                s = _fvg_reject_for(inp, p, k, bullish, end, window, qcache)
+                if s is not None:
+                    out.append(s)
+    return out
+
+
+# ═════════════════════════ BOS (information) ═════════════════════════
+def bos_signals(inp: SmcInputs, p: SmcParams, end: int) -> List[SmcSignal]:
+    out: List[SmcSignal] = []
+    window = _window_bars(end, p)
+    for ev in inp.events:
+        if str(ev.tag) != "BOS":
+            continue
+        b = int(ev.bar)
+        if b not in window:
+            continue
+        scope = "internal" if bool(ev.internal) else "swing"
+        is_buy = int(ev.bias) == 1
+        side = _side(is_buy)
+        sid = f"bos:{scope}:{side}:{int(inp.ts[b])}"
+        colour = "green" if inp.c[b] > inp.o[b] else "red" if inp.c[b] < inp.o[b] else "doji"
+        out.append(SmcSignal(
+            key=f"smc_bos_{side}", family="bos", direction=side,
+            bar=b, ts=int(inp.ts[b]), price=float(inp.c[b]), tier="none",
+            event_bar=b, event_ts=int(inp.ts[b]), candles_elapsed=0, late=False,
+            event_id=f"smc_bos_{side}|{sid}", setup_id=sid, scope=scope, level=float(ev.level),
+            tags={"pivot_bar_ts": int(inp.ts[int(ev.pivot_bar)]),
+                  "pivot_age_bars": b - int(ev.pivot_bar), "candle_colour": colour},
+            reason=f"{scope.capitalize()} {'bullish' if is_buy else 'bearish'} BOS: close "
+                   f"{float(inp.c[b]):.6g} broke {float(ev.level):.6g} in the trend direction",
+            priority=PRIO_INFO, deliverable=True,
+        ))
+    return out
+
+
+# ═════════════════════════ breaker / mitigation retest ═════════════════════════
+@dataclass
+class _FlippedZone:
+    """An order block whose polarity has flipped; carries the attributes the OB replay reads."""
+    index: int
+    top: float
+    bottom: float
+    is_demand: bool
+    is_internal: bool
+    break_bar: int
+
+
+def _zone_snapshots(inp: SmcInputs, p: SmcParams, end: int) -> List[Any]:
+    """Union of the order blocks that were alive (Close mitigation) at the start of the
+    horizon, at every structure-event bar, every `zone_stride` bars and at `end`. A zone is
+    removed the moment a candle closes through it, so these snapshots are how a zone that
+    FAILED inside the horizon is still found. Deterministic: the snapshot bars depend only on
+    `end` and the event list."""
+    j0 = max(1, end - (int(p.breaker_max_age) + int(p.backfill) + 2))
+    stride = max(1, int(p.zone_stride))
+    cps = {j0, end}
+    cps.update(range(j0, end + 1, stride))
+    for ev in inp.events:
+        b = int(ev.bar) + 1
+        if j0 < b <= end:
+            cps.add(b)
+    zones: Dict[Tuple[int, bool, float, float], Any] = {}
+    fn = inp.zones_close_fn
+    if fn is None:
+        return []
+    for j in sorted(cps):
+        try:
+            for z in fn(j):
+                k = (int(z.index), bool(z.is_demand), round(float(z.top), 10), round(float(z.bottom), 10))
+                zones.setdefault(k, z)
+        except Exception:
+            continue
+    return list(zones.values())
+
+
+def _failure_bar(inp: SmcInputs, z: Any, end: int) -> Optional[int]:
+    """First bar after the zone was created whose CLOSE is beyond its far edge (a retest needs
+    at least one later bar, so only bars < end count)."""
+    top, bottom = float(z.top), float(z.bottom)
+    c = inp.c
+    for i in range(_zone_break(z) + 1, end):
+        if (float(c[i]) < bottom) if bool(z.is_demand) else (float(c[i]) > top):
+            return i
+    return None
+
+
+def breaker_signals(inp: SmcInputs, p: SmcParams, end: int,
+                    qcache: Dict[Tuple[int, bool], Quality],
+                    pivs: Dict[bool, List[int]]) -> List[SmcSignal]:
+    """Retest of an order block that failed, with the zone's polarity flipped.
+
+      breaker block     the zone failed BY DISPLACEMENT (body >= displacement_atr x ATR) after the
+                        opposite-side liquidity had been swept shortly before the failure.
+      mitigation block  the zone failed WITHOUT any liquidity sweep before the failure.
+      (swept liquidity but no displacement matches neither definition: skipped)
+
+    A supply zone that fails upward becomes a BUY zone, a demand zone that fails downward a SELL
+    zone. The retest itself is the order-block replay (first touch, rejection candle, touch window)
+    run on the flipped zone."""
+    out: List[SmcSignal] = []
+    if inp.zones_close_fn is None:
+        return out
+    window = _window_bars(end, p)
+    max_age = int(p.breaker_max_age)
+    for z in _zone_snapshots(inp, p, end):
+        f = _failure_bar(inp, z, end)
+        if f is None or end - f > max_age + int(p.backfill) + 1:
+            continue
+        atr_f = float(inp.atr[f]) if f < len(inp.atr) else float("nan")
+        body_f = abs(float(inp.c[f]) - float(inp.o[f]))
+        disp = (body_f / atr_f) if _valid(atr_f) and atr_f > 0 else None
+        displaced = disp is not None and disp >= float(p.displacement_atr)
+        flip_buy = not bool(z.is_demand)
+        swept: Optional[Dict[str, Any]] = None
+        for s in range(max(int(z.index) + 1, f - int(p.breaker_sweep_window)), f):
+            swept = _sweep_at(inp, p, s, flip_buy, pivs[flip_buy])
+            if swept is not None:
+                break
+        if swept is not None and displaced:
+            kind = "breaker"
+        elif swept is None:
+            kind = "mitigation"
+        else:
+            continue
+        if (kind == "breaker" and not p.enable_breaker) or (kind == "mitigation" and not p.enable_mitigation):
+            continue
+        fz = _FlippedZone(index=int(z.index), top=float(z.top), bottom=float(z.bottom),
+                          is_demand=flip_buy, is_internal=bool(getattr(z, "is_internal", False)),
+                          break_bar=f)
+        extra = {"flipped_from": "demand" if bool(z.is_demand) else "supply",
+                 "original_break_ts": int(inp.ts[_zone_break(z)]) if _zone_break(z) < len(inp.ts) else None,
+                 "failure_ts": int(inp.ts[f]),
+                 "failure_displacement_atr": None if disp is None else round(disp, 4),
+                 "liquidity_swept": swept is not None,
+                 "swept_level": None if swept is None else swept["level"]}
+        noun = f"{'Bullish' if flip_buy else 'Bearish'} {kind} block"
+        mq = p.breaker_min_quality if kind == "breaker" else p.mitigation_min_quality
+        for j in window:
+            sg = _ob_signal_for_zone(inp, p, fz, j, qcache, stem=f"smc_{kind}_retest", family=kind,
+                                     setup_stem=kind, min_quality=mq, max_age=max_age, noun=noun,
+                                     extra_tags=extra)
+            if sg is not None:
+                out.append(sg)
+    return out
+
+
+# ═════════════════════════ POI tap (early zone-arrival warning, shadow only) ═════════════════════════
+def poi_signals(inp: SmcInputs, p: SmcParams, end: int) -> List[SmcSignal]:
+    """First touch of an unmitigated order block, fired on the arrival candle BEFORE any
+    rejection exists. Shadow only (deliverable is always False): it is a research row that
+    measures how early the zone arrival is, not an entry. It shares its setup_id with the
+    order-block reversal of the same zone so the stages cluster."""
+    out: List[SmcSignal] = []
+    if inp.zones_fn is None:
+        return out
+    h, l = inp.h, inp.l
+    for j in _window_bars(end, p):
+        try:
+            zones = list(inp.zones_fn(j))
+        except Exception:
+            continue
+        for z in zones:
+            is_buy = bool(z.is_demand)
+            top, bottom = float(z.top), float(z.bottom)
+            brk = _zone_break(z)
+            start = brk + 1
+            if start > j or j - brk > int(p.ob_max_age):
+                continue
+            if not (l[j] <= top and h[j] >= bottom):
+                continue
+            if any(bool(l[i] <= top and h[i] >= bottom) for i in range(start, j)):
+                continue                                # not the first arrival
+            scope = "internal" if bool(getattr(z, "is_internal", False)) else "swing"
+            side = _side(is_buy)
+            sid = f"ob:{side}:{_zone_tag(inp, z, brk)}"
+            out.append(SmcSignal(
+                key=f"smc_poi_tap_{side}", family="poi_tap", direction=side,
+                bar=j, ts=int(inp.ts[j]), price=float(inp.c[j]), tier="none",
+                event_bar=j, event_ts=int(inp.ts[j]), candles_elapsed=0, late=False,
+                event_id=f"smc_poi_tap_{side}|{sid}", setup_id=sid, scope=scope, touch="first",
+                zone=(bottom, top),
+                tags={"zone_age_bars": j - brk, "ob_index_ts": int(inp.ts[int(z.index)])},
+                reason=f"{scope.capitalize()} {'Demand' if is_buy else 'Supply'} OB {bottom:.6g}-{top:.6g} "
+                       f"touched for the first time (early arrival, no rejection yet)",
+                priority=PRIO_INFO, deliverable=False,
+            ))
+    return out
+
+
+# ═════════════════════════ SMT divergence (two correlated pairs) ═════════════════════════
+@dataclass
+class SmtSeries:
+    name: str
+    ts: np.ndarray
+    h: np.ndarray
+    l: np.ndarray
+    c: np.ndarray
+
+
+def smt_signals(a: SmtSeries, b: SmtSeries, p: SmcParams) -> Dict[str, List[SmcSignal]]:
+    """Smart-money-technique divergence between two correlated pairs, on their COMMON
+    closed candles. For each pair X (the "sweeper") take two consecutive confirmed pivot lows:
+    X makes a lower low while the partner's low around the same two times is HIGHER (the partner
+    failed to confirm) = bullish; pivot highs mirrored = bearish. Fires on the confirmation
+    candle of X's second pivot. Shadow only (never deliverable). Returns {pair: [signals]}; bar
+    indexes refer to the aligned (common-timestamp) arrays, the caller remaps them.
+
+    Skips cleanly (empty result) when the two series share too few contiguous candles."""
+    out: Dict[str, List[SmcSignal]] = {a.name: [], b.name: []}
+    if a.name == b.name:
+        return out
+    common = np.intersect1d(np.asarray(a.ts, dtype=np.int64), np.asarray(b.ts, dtype=np.int64))
+    L = int(p.smt_pivot_len)
+    if len(common) < 2 * L + 8:
+        return out
+    common = common[contiguous_start(common, len(common) - 1, int(p.smt_history)):]
+    n = len(common)
+    if n < 2 * L + 8:
+        return out
+    ia = np.searchsorted(a.ts, common)
+    ib = np.searchsorted(b.ts, common)
+    ser = {a.name: (a.h[ia], a.l[ia], a.c[ia]), b.name: (b.h[ib], b.l[ib], b.c[ib])}
+    end = n - 1
+    horizon = int(p.div_max_sep) + L + int(p.backfill) + 2
+    lo = max(0, end - horizon)
+    window = range(max(1, end - int(p.backfill)), end + 1)
+    for x, y in ((a.name, b.name), (b.name, a.name)):
+        xh, xl, xc = ser[x]
+        yh, yl, _yc = ser[y]
+        for is_buy in (True, False):
+            xa = xl if is_buy else xh
+            ya = yl if is_buy else yh
+            piv = _pivots(xa, L, lo, end, is_buy)
+            for p1, p2 in zip(piv[:-1], piv[1:]):
+                sep = p2 - p1
+                if sep < int(p.div_min_sep) or sep > int(p.div_max_sep):
+                    continue
+                cb = p2 + L
+                if cb not in window:
+                    continue
+                if is_buy:
+                    if not float(xa[p2]) < float(xa[p1]):
+                        continue
+                    yv1 = float(np.min(ya[p1 - L: p1 + L + 1]))
+                    yv2 = float(np.min(ya[p2 - L: p2 + L + 1]))
+                    if not yv2 > yv1:
+                        continue
+                else:
+                    if not float(xa[p2]) > float(xa[p1]):
+                        continue
+                    yv1 = float(np.max(ya[p1 - L: p1 + L + 1]))
+                    yv2 = float(np.max(ya[p2 - L: p2 + L + 1]))
+                    if not yv2 < yv1:
+                        continue
+                side = _side(is_buy)
+                word = "bull" if is_buy else "bear"
+                sid = f"smt:{side}:{x}:{int(common[p1])}:{int(common[p2])}"
+                out[x].append(SmcSignal(
+                    key=f"smc_smt_div_{word}", family="smt", direction=side,
+                    bar=cb, ts=int(common[cb]), price=float(xc[cb]), tier="none",
+                    event_bar=p2, event_ts=int(common[p2]), candles_elapsed=cb - p2,
+                    late=cb < end, event_id=f"smc_smt_div_{word}|{sid}", setup_id=sid,
+                    level=float(xa[p2]),
+                    tags={"partner": y, "x_extreme_1": float(xa[p1]), "x_extreme_2": float(xa[p2]),
+                          "partner_extreme_1": yv1, "partner_extreme_2": yv2,
+                          "pivot1_ts": int(common[p1]), "pivot2_ts": int(common[p2]),
+                          "pivot_confirm_delay_bars": L},
+                    reason=f"SMT {'bullish' if is_buy else 'bearish'} divergence: {x} made a "
+                           f"{'lower low' if is_buy else 'higher high'} ({float(xa[p2]):.6g} vs {float(xa[p1]):.6g}) "
+                           f"while {y} did not ({yv2:.6g} vs {yv1:.6g})",
+                    priority=PRIO_INFO, deliverable=False,
+                ))
+    return out
+
+
 # ═════════════════════════ top level ═════════════════════════
 def _finalize(sigs: List[SmcSignal], end: int) -> List[SmcSignal]:
     """Mark late signals, merge same (key, bar) duplicates (internal + swing CHoCH on the
@@ -670,4 +1366,21 @@ def evaluate(inp: SmcInputs, p: SmcParams, end: int) -> List[SmcSignal]:
     if (p.enable_choch_internal or p.enable_choch_swing or p.enable_choch_fvg
             or p.enable_choch_immediate):
         sigs += choch_signals(inp, p, end, qcache)
+    pivs: Optional[Dict[bool, List[int]]] = None
+    if p.enable_sweep or p.enable_breaker or p.enable_mitigation:
+        pivs = _pivot_pack(inp, p, end)
+    if p.enable_sweep and pivs is not None:
+        sigs += sweep_signals(inp, p, end, qcache, pivs)
+    if p.enable_reversal:
+        sigs += reversal_signals(inp, p, end, qcache)
+    if (p.enable_div_rsi or p.enable_div_rsi_strong) and inp.rsi is not None:
+        sigs += div_signals(inp, p, end, qcache)
+    if p.enable_fvg_create or p.enable_fvg_reject:
+        sigs += fvg_signals(inp, p, end, qcache)
+    if p.enable_bos:
+        sigs += bos_signals(inp, p, end)
+    if (p.enable_breaker or p.enable_mitigation) and pivs is not None and inp.zones_close_fn is not None:
+        sigs += breaker_signals(inp, p, end, qcache, pivs)
+    if p.enable_poi_tap:
+        sigs += poi_signals(inp, p, end)
     return _finalize(sigs, end)

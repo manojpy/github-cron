@@ -46,7 +46,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from hypothesis_gen import row_features, rules_hit
 from plan_replay import Row, has_path, replay_plan
 from playbook import group_rows
-from scoreboard import _pool as _fwd_pool
+from scoreboard import _pool as _fwd_pool, stopped_by_other_gate
 from threshold_stats import row_net_pnl_pct
 
 KEY_VETO_MON = "intel_veto_monitor"
@@ -152,7 +152,7 @@ def restricted_by_group(
         items: Items = []
         for r in groups.get(k, []):
             rid = _rid(r)
-            if r["entry_ts"] <= since[k] or rid in seen:
+            if r["entry_ts"] <= since[k] or rid in seen or stopped_by_other_gate(r):
                 continue
             res = replay_plan(r, sl, tp, h, cost_pct)
             if res is None:

@@ -392,14 +392,14 @@ def signal_metrics(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, a
         if fvg is not None:
             out["fvg_atr"] = (float(fvg[1]) - float(fvg[0])) / a
         disp = None
-        if family.startswith("choch"):
+        if family.startswith("choch") or family == "bos":
             ea = float(atr[event_idx])
             if _fin(ea) and ea > 0:
                 disp = abs(float(c[event_idx]) - float(o[event_idx])) / ea
                 out["displacement_atr"] = disp
-        if family.startswith("choch"):
+        if family.startswith("choch") or family == "bos":
             val, name = disp, "DISPLACEMENT"
-        elif family == "ob":
+        elif family in ("ob", "sweep", "breaker", "mitigation", "fvg_reject"):
             val, name = out["rejection_wick_atr"], "REJECTION"
         else:
             val, name = out["body_atr"], "CANDLE"

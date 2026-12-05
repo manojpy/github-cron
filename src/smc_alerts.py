@@ -45,11 +45,11 @@ from bot_config import cfg, format_ist_time, json_dumps, logger
 from fetcher import PriceData, detect_reversal_candle_pattern, get_last_closed_index_from_array
 from indicators import (
     _pine_swings, calculate_adx_core, calculate_atr_rma, calculate_gaussian_trend_numpy,
-    calculate_pine_order_blocks, calculate_smc_structure, ema_loop_pine,
+    calculate_pine_order_blocks, calculate_rsi_core, calculate_smc_structure, ema_loop_pine,
 )
 from smc_engine import (
     PRIO_ACTIONABLE, PRIO_EVENT, PRIO_INFO, TIER_RANK, SmcInputs, SmcParams,
-    SmcSignal, contiguous_start, evaluate, integrity_ok,
+    SmtSeries, SmcSignal, contiguous_start, evaluate, integrity_ok, smt_signals,
 )
 from state import RedisKeyPrefix, RedisStateStore, _execute_pipeline, _rc
 
@@ -57,11 +57,16 @@ __all__ = ["params_from_cfg", "ctx_params_from_cfg", "scan_pair", "run_smc_scan"
            "format_smc_message", "deliver_enabled", "superseded_legacy_keys", "SMC_FEATURE_VERSION"]
 
 INTERVAL_MIN = 15
-SMC_FEATURE_VERSION = "smc2"
+SMC_FEATURE_VERSION = "smc3"
 _FAMILY_TITLE = {
     "ob": "Order Block", "eq": "Equilibrium", "choch_internal": "CHoCH internal",
     "choch_swing": "CHoCH swing", "choch_fvg": "CHoCH + FVG rejection",
     "choch_immediate": "CHoCH immediate reversal",
+    "sweep": "Liquidity sweep", "reversal": "Reversal candle",
+    "div_rsi": "RSI divergence (early)", "div_rsi_strong": "RSI divergence (confirmed)",
+    "fvg_create": "FVG created", "fvg_reject": "FVG rejection", "bos": "BOS",
+    "breaker": "Breaker retest", "mitigation": "Mitigation retest",
+    "poi_tap": "POI tap", "smt": "SMT divergence",
 }
 _TIER_BADGE = {"none": "event", "basic": "Basic", "moderate": "Moderate", "strong": "Strong"}
 _PRIO_NAME = {PRIO_ACTIONABLE: "actionable", PRIO_EVENT: "event", PRIO_INFO: "info"}
@@ -80,12 +85,29 @@ def params_from_cfg() -> SmcParams:
         eq_min_quality=str(cfg.SMC_EQ_MIN_QUALITY),
         choch_fvg_min_quality=str(cfg.SMC_CHOCH_FVG_MIN_QUALITY),
         choch_immediate_min_quality=str(cfg.SMC_CHOCH_IMMEDIATE_MIN_QUALITY),
+        sweep_min_quality=str(cfg.SMC_SWEEP_MIN_QUALITY),
+        reversal_min_quality=str(cfg.SMC_REVERSAL_MIN_QUALITY),
+        div_confirm_min_quality=str(cfg.SMC_DIV_CONFIRM_MIN_QUALITY),
+        fvg_reject_min_quality=str(cfg.SMC_FVG_REJECT_MIN_QUALITY),
+        breaker_min_quality=str(cfg.SMC_BREAKER_MIN_QUALITY),
+        mitigation_min_quality=str(cfg.SMC_MITIGATION_MIN_QUALITY),
         enable_ob=bool(cfg.SMC_ENABLE_OB),
         enable_eq=bool(cfg.SMC_ENABLE_EQ),
         enable_choch_internal=bool(cfg.SMC_ENABLE_CHOCH_INTERNAL),
         enable_choch_swing=bool(cfg.SMC_ENABLE_CHOCH_SWING),
         enable_choch_fvg=bool(cfg.SMC_ENABLE_CHOCH_FVG),
         enable_choch_immediate=bool(cfg.SMC_ENABLE_CHOCH_IMMEDIATE),
+        enable_sweep=bool(cfg.SMC_ENABLE_SWEEP),
+        enable_reversal=bool(cfg.SMC_ENABLE_REVERSAL),
+        enable_div_rsi=bool(cfg.SMC_ENABLE_DIV_RSI),
+        enable_div_rsi_strong=bool(cfg.SMC_ENABLE_DIV_RSI_STRONG),
+        enable_fvg_create=bool(cfg.SMC_ENABLE_FVG_CREATE),
+        enable_fvg_reject=bool(cfg.SMC_ENABLE_FVG_REJECT),
+        enable_bos=bool(cfg.SMC_ENABLE_BOS),
+        enable_breaker=bool(cfg.SMC_ENABLE_BREAKER),
+        enable_mitigation=bool(cfg.SMC_ENABLE_MITIGATION),
+        enable_poi_tap=bool(cfg.SMC_ENABLE_POI_TAP),
+        enable_smt=bool(cfg.SMC_ENABLE_SMT),
         ob_touch_window=int(cfg.SMC_OB_TOUCH_WINDOW),
         ob_max_age=int(cfg.SMC_OB_MAX_AGE),
         ob_max_distance_atr=float(cfg.SMC_OB_MAX_DISTANCE_ATR),
@@ -100,6 +122,22 @@ def params_from_cfg() -> SmcParams:
         fvg_assoc_window=int(cfg.SMC_FVG_ASSOC_WINDOW),
         choch_fvg_max_age=int(cfg.SMC_CHOCH_FVG_MAX_AGE),
         fvg_invalidate_on=str(cfg.SMC_FVG_INVALIDATE_ON),
+        eq_level_tol_atr=float(cfg.SMC_EQ_LEVEL_TOL_ATR),
+        sweep_pivot_len=int(cfg.SMC_SWEEP_PIVOT_LEN),
+        sweep_lookback=int(cfg.SMC_SWEEP_LOOKBACK),
+        reversal_prior_bars=int(cfg.SMC_REVERSAL_PRIOR_BARS),
+        reversal_prior_move_atr=float(cfg.SMC_REVERSAL_PRIOR_MOVE_ATR),
+        div_pivot_len=int(cfg.SMC_DIV_PIVOT_LEN),
+        div_min_sep=int(cfg.SMC_DIV_MIN_SEP),
+        div_max_sep=int(cfg.SMC_DIV_MAX_SEP),
+        div_confirm_window=int(cfg.SMC_DIV_CONFIRM_WINDOW),
+        div_min_rsi_diff=float(cfg.SMC_DIV_MIN_RSI_DIFF),
+        fvg_ttl_bars=int(cfg.SMC_FVG_TTL_BARS),
+        fvg_touch_window=int(cfg.SMC_FVG_TOUCH_WINDOW),
+        breaker_max_age=int(cfg.SMC_BREAKER_MAX_AGE),
+        breaker_sweep_window=int(cfg.SMC_BREAKER_SWEEP_WINDOW),
+        zone_stride=int(cfg.SMC_ZONE_STRIDE),
+        smt_pivot_len=int(cfg.SMC_SMT_PIVOT_LEN),
         backfill=int(cfg.SMC_BACKFILL_CANDLES),
     )
 
@@ -281,6 +319,27 @@ def scan_pair(pair: str, pd_15m: Any, reference_time: int, params: SmcParams
             zone_cache[j] = got
         return got
 
+    close_cache: Dict[int, List[Any]] = {}
+
+    def zones_close_fn(j: int) -> List[Any]:
+        """Order blocks alive after bars [0, j) when mitigation is judged on the CLOSE (a wick
+        through a zone does not kill it). Used only to find zones that later FAIL (breaker /
+        mitigation retests); independent of the OB_MITIGATION setting the OB reversal uses."""
+        got = close_cache.get(j)
+        if got is None:
+            iobs, obs = calculate_pine_order_blocks(
+                o[:j], h[:j], l[:j], c[:j], atr200[:j],
+                swing_len=params.swing_pivot_len, internal_len=params.internal_pivot_len,
+                filter_confluence=bool(cfg.OB_FILTER_CONFLUENCE),
+                iob_showlast=10, ob_showlast=10, ob_mitigation="Close")
+            got = list(obs) + list(iobs)
+            close_cache[j] = got
+        return got
+
+    need_rsi = params.enable_div_rsi or params.enable_div_rsi_strong
+    rsi = calculate_rsi_core(c, int(cfg.SMC_DIV_RSI_LEN)) if need_rsi else None
+    need_close = params.enable_breaker or params.enable_mitigation
+
     pdw = PriceData(ts=ts, open=o, high=h, low=l, close=c, volume=v)
 
     def pattern_fn(k: int) -> Tuple[bool, bool, str]:
@@ -291,9 +350,60 @@ def scan_pair(pair: str, pd_15m: Any, reference_time: int, params: SmcParams
 
     inp = SmcInputs(ts=ts, o=o, h=h, l=l, c=c, atr=atr, events=events,
                     trailing_top=st.trailing_top, trailing_bottom=st.trailing_bottom,
-                    zones_fn=zones_fn, pattern_fn=pattern_fn)
+                    zones_fn=zones_fn, pattern_fn=pattern_fn, rsi=rsi,
+                    zones_close_fn=zones_close_fn if need_close else None)
     sigs = evaluate(inp, params, end)
     return i, sigs, _build_contexts(pd_15m, i, start, sigs)
+
+
+def smt_scan(parsed_cache: Dict[str, Tuple[Any, Any, Any]], pair_names: List[str],
+             reference_time: int, params: SmcParams
+             ) -> Tuple[Dict[str, Tuple[int, List[SmcSignal], Dict[str, Any]]], str]:
+    """SMT divergence between the two configured correlated pairs (CPU only, no I/O).
+    Returns ({pair: (closed-candle index, signals, context)}, skip_reason). skip_reason is ""
+    when the comparison ran. It is skipped, never guessed, when either pair has no data, no
+    closed candle, a bad closed candle, a short history, or the two pairs' last closed candles
+    differ (a stale pair would compare different moments)."""
+    names = [str(x).strip() for x in (pair_names or []) if str(x).strip()]
+    if len(names) != 2 or names[0] == names[1]:
+        return {}, "bad_config"
+    infos: List[Tuple[str, Any, int, int]] = []
+    for nm in names:
+        pdx = (parsed_cache.get(nm) or (None, None, None))[0]
+        if pdx is None or len(pdx) == 0:
+            return {}, "no_data"
+        i = get_last_closed_index_from_array(pdx.ts, INTERVAL_MIN, reference_time, nm)
+        if i is None:
+            return {}, "no_closed_candle"
+        i = int(i)
+        ok, _why = integrity_ok(float(pdx.open[i]), float(pdx.high[i]), float(pdx.low[i]),
+                                float(pdx.close[i]), float(pdx.volume[i]))
+        if not ok:
+            return {}, "integrity"
+        start = contiguous_start(pdx.ts, i, int(cfg.SMC_HISTORY_BARS))
+        if i - start + 1 < int(cfg.SMC_MIN_HISTORY_BARS):
+            return {}, "short_history"
+        infos.append((nm, pdx, i, start))
+    if int(infos[0][1].ts[infos[0][2]]) != int(infos[1][1].ts[infos[1][2]]):
+        return {}, "not_aligned"
+    ser = []
+    for nm, pdx, i, start in infos:
+        ser.append(SmtSeries(
+            name=nm, ts=np.asarray(pdx.ts[start: i + 1], dtype=np.int64),
+            h=np.asarray(pdx.high[start: i + 1], dtype=np.float64),
+            l=np.asarray(pdx.low[start: i + 1], dtype=np.float64),
+            c=np.asarray(pdx.close[start: i + 1], dtype=np.float64)))
+    got = smt_signals(ser[0], ser[1], params)
+    out: Dict[str, Tuple[int, List[SmcSignal], Dict[str, Any]]] = {}
+    for (nm, pdx, i, start), sr in zip(infos, ser):
+        sigs = got.get(nm) or []
+        if not sigs:
+            continue
+        for s in sigs:                                  # aligned-array index -> this pair's window index
+            s.bar = int(np.searchsorted(sr.ts, s.ts))
+            s.event_bar = int(np.searchsorted(sr.ts, s.event_ts))
+        out[nm] = (i, sigs, _build_contexts(pdx, i, start, sigs))
+    return out, ""
 
 
 # ── identities ────────────────────────────────────────────────────────────
@@ -433,11 +543,16 @@ def _signal_block(pair: str, s: SmcSignal, meta: Dict[str, Any], now: int) -> st
     lines = [e(f"{icon} {pair} — SMC {title} {'BUY' if buy else 'SELL'}" + (" · LATE" if s.late else ""))]
     where: List[str] = [f"Price: {_px(s.price)}"]
     if s.zone:
-        where.append(f"🏛️ {'Demand' if buy else 'Supply'} OB: {_px(s.zone[0])}–{_px(s.zone[1])}")
+        flip = {"breaker": "Breaker block", "mitigation": "Mitigation block"}.get(s.family)
+        zname = f"{flip} (now {'Demand' if buy else 'Supply'})" if flip else f"{'Demand' if buy else 'Supply'} OB"
+        where.append(f"🏛️ {zname}: {_px(s.zone[0])}–{_px(s.zone[1])}")
     if s.fvg:
         where.append(f"FVG: {_px(s.fvg[0])}–{_px(s.fvg[1])}")
     if s.level and not s.zone:
-        where.append(("⚖️ Equilibrium: " if s.family == "eq" else "Level: ") + _px(s.level))
+        lbl = {"eq": "⚖️ Equilibrium: ", "sweep": "💧 Swept level: ", "bos": "Broken level: ",
+               "smt": "Extreme: ", "div_rsi": "Divergence extreme: ",
+               "div_rsi_strong": "Divergence extreme: "}.get(s.family, "Level: ")
+        where.append(lbl + _px(s.level))
     lines.append(e(" · ".join(where)))
     ctags = [str(t) for t in ((s.tags or {}).get("candle_tags") or [])]
     candle = f"🕯️ Candle: {_TIER_BADGE.get(s.tier, s.tier)} {dirword}" + (f" ({', '.join(ctags)})" if ctags else "")
@@ -479,7 +594,7 @@ def format_smc_message(items: List[Tuple[str, SmcSignal, Dict[str, Any]]],
 def _new_stats() -> Dict[str, int]:
     return {"pairs": 0, "signals": 0, "delivered": 0, "shadowed": 0, "duplicates": 0,
             "late": 0, "over_cap": 0, "pair_capped": 0, "family_capped": 0,
-            "short_history": 0, "errors": 0}
+            "short_history": 0, "errors": 0, "smt_skipped": 0}
 
 
 async def run_smc_scan(
@@ -536,6 +651,19 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
 
     scanned = await asyncio.gather(*[_one(p) for p in pairs])
 
+    smt_found: Dict[str, Tuple[int, List[SmcSignal], Dict[str, Any]]] = {}
+    if params.enable_smt:
+        smt_names = [str(x).strip() for x in (cfg.SMC_SMT_PAIRS or [])]
+        try:
+            smt_found, why = await asyncio.to_thread(smt_scan, parsed_cache, smt_names, reference_time, params)
+        except Exception as exc:
+            log.warning(f"SMC SMT scan failed: {exc!r}")
+            stats["errors"] += 1
+            smt_found, why = {}, "error"
+        if why:
+            stats["smt_skipped"] = 1
+            log.info(f"🧩 SMC: SMT comparison skipped ({why})")
+
     # (pair, signal, meta)
     cands: List[Tuple[str, SmcSignal, Dict[str, Any]]] = []
     for pair, (i, sigs, ctxs) in scanned:
@@ -547,6 +675,9 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
             continue
         for s in sigs:
             cands.append((pair, s, ctxs.get(s.event_id, {})))
+    for pair, (_ii, ssigs, sctx) in smt_found.items():
+        for s in ssigs:
+            cands.append((pair, s, sctx.get(s.event_id, {})))
     stats["signals"] = len(cands)
     stats["late"] = sum(1 for _, s, _m in cands if s.late)
     if not cands:
@@ -559,7 +690,7 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
     for pair, s, m in cands:
         eid = _eid(pair, s)
         if not s.deliverable:
-            why_not[eid] = "shadow_only_subsequent"
+            why_not[eid] = "shadow_only_subsequent" if s.touch == "subsequent" else "shadow_only"
         elif not deliver_enabled(s.family):
             why_not[eid] = "delivery_off_family"
         elif not can_send:

@@ -72,6 +72,17 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("smc_choch_swing_", "SMC CHoCH Swing"),
     ("smc_choch_fvg_reject_", "SMC CHoCH FVG Rejection"),
     ("smc_choch_immediate_reversal_", "SMC CHoCH Immediate"),
+    ("smc_liq_sweep_", "SMC Liquidity Sweep"),
+    ("smc_reversal_candle_", "SMC Reversal Candle"),
+    ("smc_div_rsi_strong_", "SMC RSI Divergence Confirmed"),
+    ("smc_div_rsi_", "SMC RSI Divergence Early"),
+    ("smc_fvg_create_", "SMC FVG Created"),
+    ("smc_fvg_reject_", "SMC FVG Rejection"),
+    ("smc_bos_", "SMC BOS"),
+    ("smc_breaker_retest_", "SMC Breaker Retest"),
+    ("smc_mitigation_retest_", "SMC Mitigation Retest"),
+    ("smc_poi_tap_", "SMC POI Tap"),
+    ("smc_smt_div_", "SMC SMT Divergence"),
 ]
 
 # ── display names ────────────────────────────────────────────────────────
@@ -85,6 +96,9 @@ TOKEN_NAMES: Dict[str, str] = {
     "ema": "EMA", "sma": "SMA", "bb": "BB",
     "elliott": "Elliott", "wave3": "Wave 3", "wave5": "Wave 5", "abc": "ABC",
     "smc": "SMC", "eq": "EQ", "reject": "Rejection",
+    "liq": "Liquidity", "sweep": "Sweep", "div": "Divergence", "poi": "POI", "tap": "Tap",
+    "smt": "SMT", "bull": "BULL", "bear": "BEAR", "breaker": "Breaker", "retest": "Retest",
+    "mitigation": "Mitigation", "create": "Created", "candle": "Candle",
 }
 
 def pretty_alert(key: str) -> str:
@@ -241,6 +255,8 @@ ELLIOTT_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in ELLIOTT_REGISTRY.it
 # dispatch, with its own dedup claims and caps, so no legacy gate, confluence score,
 # veto or one-trade rule can see them. The flag is the DELIVERY switch (SMC_DELIVER_*,
 # default off = shadow only): detection and shadow recording continue either way.
+# smc_poi_tap_* and smc_smt_div_* are shadow-only by construction (never delivered); their flag
+# is the ENABLE switch.  *_bull / *_bear keys carry direction buy / sell.
 _SMC_ROWS: List[Tuple[str, str, str, str]] = [
     ("smc_ob_reversal_buy", BUY, "SMC OB Reversal", "SMC_DELIVER_OB"),
     ("smc_ob_reversal_sell", SELL, "SMC OB Reversal", "SMC_DELIVER_OB"),
@@ -254,6 +270,28 @@ _SMC_ROWS: List[Tuple[str, str, str, str]] = [
     ("smc_choch_fvg_reject_sell", SELL, "SMC CHoCH FVG Rejection", "SMC_DELIVER_CHOCH_FVG"),
     ("smc_choch_immediate_reversal_buy", BUY, "SMC CHoCH Immediate", "SMC_DELIVER_CHOCH_IMMEDIATE"),
     ("smc_choch_immediate_reversal_sell", SELL, "SMC CHoCH Immediate", "SMC_DELIVER_CHOCH_IMMEDIATE"),
+    ("smc_liq_sweep_buy", BUY, "SMC Liquidity Sweep", "SMC_DELIVER_SWEEP"),
+    ("smc_liq_sweep_sell", SELL, "SMC Liquidity Sweep", "SMC_DELIVER_SWEEP"),
+    ("smc_reversal_candle_buy", BUY, "SMC Reversal Candle", "SMC_DELIVER_REVERSAL"),
+    ("smc_reversal_candle_sell", SELL, "SMC Reversal Candle", "SMC_DELIVER_REVERSAL"),
+    ("smc_div_rsi_bull", BUY, "SMC RSI Divergence Early", "SMC_DELIVER_DIV_RSI"),
+    ("smc_div_rsi_bear", SELL, "SMC RSI Divergence Early", "SMC_DELIVER_DIV_RSI"),
+    ("smc_div_rsi_strong_bull", BUY, "SMC RSI Divergence Confirmed", "SMC_DELIVER_DIV_RSI_STRONG"),
+    ("smc_div_rsi_strong_bear", SELL, "SMC RSI Divergence Confirmed", "SMC_DELIVER_DIV_RSI_STRONG"),
+    ("smc_fvg_create_bull", BUY, "SMC FVG Created", "SMC_DELIVER_FVG_CREATE"),
+    ("smc_fvg_create_bear", SELL, "SMC FVG Created", "SMC_DELIVER_FVG_CREATE"),
+    ("smc_fvg_reject_bull", BUY, "SMC FVG Rejection", "SMC_DELIVER_FVG_REJECT"),
+    ("smc_fvg_reject_bear", SELL, "SMC FVG Rejection", "SMC_DELIVER_FVG_REJECT"),
+    ("smc_bos_buy", BUY, "SMC BOS", "SMC_DELIVER_BOS"),
+    ("smc_bos_sell", SELL, "SMC BOS", "SMC_DELIVER_BOS"),
+    ("smc_breaker_retest_buy", BUY, "SMC Breaker Retest", "SMC_DELIVER_BREAKER"),
+    ("smc_breaker_retest_sell", SELL, "SMC Breaker Retest", "SMC_DELIVER_BREAKER"),
+    ("smc_mitigation_retest_buy", BUY, "SMC Mitigation Retest", "SMC_DELIVER_MITIGATION"),
+    ("smc_mitigation_retest_sell", SELL, "SMC Mitigation Retest", "SMC_DELIVER_MITIGATION"),
+    ("smc_poi_tap_buy", BUY, "SMC POI Tap", "SMC_ENABLE_POI_TAP"),
+    ("smc_poi_tap_sell", SELL, "SMC POI Tap", "SMC_ENABLE_POI_TAP"),
+    ("smc_smt_div_bull", BUY, "SMC SMT Divergence", "SMC_ENABLE_SMT"),
+    ("smc_smt_div_bear", SELL, "SMC SMT Divergence", "SMC_ENABLE_SMT"),
 ]
 SMC_REGISTRY: Dict[str, AlertSpec] = {
     k: AlertSpec(key=k, family=fam, display_name=pretty_alert(k), direction=d,
