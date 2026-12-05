@@ -66,6 +66,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("gaussian_cross_", "Confluence"),
     ("cirrus_cross_", "Confluence"),
     ("elliott_", "Elliott Wave"),
+    ("ema21_retest_", "21 EMA Retest"),
     ("smc_ob_reversal_", "SMC OB Reversal"),
     ("smc_eq_cross_", "SMC EQ Cross"),
     ("smc_choch_internal_", "SMC CHoCH Internal"),
@@ -93,7 +94,7 @@ TOKEN_NAMES: Dict[str, str] = {
     "macd": "MACD", "fib": "Fib", "up": "UP", "down": "DOWN", "buy": "BUY",
     "sell": "SELL", "s1": "S1", "s2": "S2", "s3": "S3", "r1": "R1", "r2": "R2",
     "r3": "R3", "p": "P", "ob": "OB", "fvg": "FVG", "bos": "BOS", "atr": "ATR",
-    "ema": "EMA", "sma": "SMA", "bb": "BB",
+    "ema": "EMA", "sma": "SMA", "bb": "BB", "ema21": "21 EMA",
     "elliott": "Elliott", "wave3": "Wave 3", "wave5": "Wave 5", "abc": "ABC",
     "smc": "SMC", "eq": "EQ", "reject": "Rejection",
     "liq": "Liquidity", "sweep": "Sweep", "div": "Divergence", "poi": "POI", "tap": "Tap",
@@ -293,13 +294,21 @@ _SMC_ROWS: List[Tuple[str, str, str, str]] = [
     ("smc_smt_div_bull", BUY, "SMC SMT Divergence", "SMC_ENABLE_SMT"),
     ("smc_smt_div_bear", SELL, "SMC SMT Divergence", "SMC_ENABLE_SMT"),
 ]
+# ── 21 EMA breakout-retest keys (ema21_alerts.py) ───────────────────────
+# Registered as SMC-style research keys so every legacy reader (state.py slot scans and hi-conf
+# stats, archive_reader.py, brain.py) already skips them, and smc_report.py groups them by
+# `smc_family`. The flag is the per-direction ENABLE switch; delivery has its own switch
+# (EMA21_RETEST_DELIVER, default off = shadow only).
+_EMA21_ROWS: List[Tuple[str, str, str, str]] = [
+    ("ema21_retest_buy", BUY, "21 EMA Retest", "EMA21_RETEST_BUY_ENABLED"),
+    ("ema21_retest_sell", SELL, "21 EMA Retest", "EMA21_RETEST_SELL_ENABLED"),
+]
 SMC_REGISTRY: Dict[str, AlertSpec] = {
     k: AlertSpec(key=k, family=fam, display_name=pretty_alert(k), direction=d,
                  config_flag=flag, kind="smc")
-    for k, d, fam, flag in _SMC_ROWS
+    for k, d, fam, flag in _SMC_ROWS + _EMA21_ROWS
 }
 SMC_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in SMC_REGISTRY.items()}
-
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})
 _BY_KEY_LOWER.update({k.lower(): s for k, s in SMC_REGISTRY.items()})

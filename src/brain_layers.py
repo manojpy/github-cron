@@ -64,8 +64,11 @@ LAYER_OF: Dict[str, str] = {
     "elliott_alerts": INFRA, "elliott_tracker": INFRA,
     # SMC wiring (Redis claims, shadow rows, Telegram message)
     "smc_alerts": INFRA,
+    # 21 EMA breakout-retest wiring (Redis claims, shadow rows, Telegram message)
+    "ema21_alerts": INFRA,
 }
 # Modules that must be pure computation: no Redis, no state store, no files.
+
 PURE = frozenset({
     "feature_store", "hypothesis_gen", "plan_replay", "rulemine", "autopsy", "threshold_stats",
     "threshold_analysis", "threshold_models", "threshold_quality", "threshold_repair",
