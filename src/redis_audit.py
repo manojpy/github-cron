@@ -74,6 +74,7 @@ FAMILIES: List[Tuple[str, str, str]] = [
     ("outcome_log_stream", "outcome_log_stream", "no_ttl_ok"),
     ("shadow_log_stream", "shadow_log_stream", "no_ttl_ok"),
     ("brain_run_counter", "brain_run_counter", "no_ttl_ok"),
+    ("ema21_funnel", "ema21_funnel", "ttl_required"),
 ]
 _FAMILIES_BY_LEN = sorted(FAMILIES, key=lambda f: -len(f[1]))
 
