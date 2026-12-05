@@ -210,9 +210,9 @@ jobs:
                 "/app/src/smc_alerts.py"
                 "/app/src/smc_context.py"
                 "/app/src/smc_report.py"
-                "/app/src/smc_replay.py" 
+                "/app/src/ema21_alerts.py"
                 "/app/src/plan_replay.py"
-                "/app/src/redis_audit.py"
+                "/app/src/redis_audit.py"              
                 "/app/src/cleanup_outcomes.py"
                 "/app/src/cython_functions*.so"
               )
