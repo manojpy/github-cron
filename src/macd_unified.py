@@ -785,7 +785,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             # finds warm caches instead of paying 4 serial Redis round trips.
             preloads.start("brain_warm", _make_warm_brain_engine)
         if cfg.ENABLE_OI_FUNDING_FILTER:
-            preloads.start("oi_hist", lambda: state_db.batch_get_metadata_checked(_oi_hist_keys()))
+            preloads.start("oi_hist", lambda: state_db.load_oi_history(_oi_hist_keys()))
     ticker_task = None
     if cfg.ENABLE_OI_FUNDING_FILTER:
         ticker_task = asyncio.create_task(fetcher.fetch_tickers_batch())
@@ -935,7 +935,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
 
         # Pass 2 — ONE round-trip for ALL history reads
         hist_read_ok, prev_raw_map = await preloads.take(
-            "oi_hist", lambda: state_db.batch_get_metadata_checked(meta_keys_to_read)
+            "oi_hist", lambda: state_db.load_oi_history(meta_keys_to_read)
         )
         new_histories: Dict[str, str] = {}
         for (pair_name, current, meta_key) in oi_entries:
@@ -973,7 +973,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
                 })
         # ONE round-trip for ALL writes
         if new_histories:
-            await state_db.batch_set_metadata(new_histories, ttl=3 * 3600)
+            await state_db.save_oi_history(new_histories, ttl=3 * 3600)
 
     if cfg.ENABLE_WIN_RATE_FILTER and not state_db.degraded and state_db._redis:
         try:
@@ -2076,8 +2076,11 @@ async def run_once() -> Optional[bool]:
             correlation_id, lock, reference_time,
             alerts_sent_ref, alerts_sent_lock, MAX_ALERTS_PER_RUN
         )
+        try:
+            await sdb.flush_candidate_events()
+        except Exception as e:
+            logger_run.warning(f"Candidate event flush failed (non-fatal, rows are in the file archive): {e}")
         logger_run.debug("Cleanup phase with normal garbage collection...")
-
         fetcher_stats = fetcher.get_stats()
 
         total_required = fetcher_stats['candles']['success'] + fetcher_stats['candles']['failed']
@@ -2097,9 +2100,13 @@ async def run_once() -> Optional[bool]:
             )
         final_memory_mb = process.memory_info().rss / 1024 / 1024
         memory_delta = final_memory_mb - container_memory_mb
+        try:
+            if sdb:
+                await sdb.flush_candidate_events()      # no-op (0 commands) when the buffer is empty
+        except Exception as e:
+            logger_run.warning(f"Candidate event flush failed (non-fatal, rows are in the file archive): {e}")
         run_duration = time.time() - start_time
         redis_status = "OK" if (sdb and not sdb.degraded) else "DEGRADED"
-
         valkey_usage_end: Dict[str, Optional[float]] = {}
         if sdb and not sdb.degraded:
             try:

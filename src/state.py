@@ -780,19 +780,28 @@ class RedisStateStore:
         because the pool opens connections on demand anyway."""
         extra = max(0, int(self.PREWARM_CONNECTIONS) - 1)
         client = _rc(self._redis)
+        pool = client.connection_pool
 
-        async def _warm() -> None:
+        async def _open() -> Any:
+            # get_connection() performs the TLS + HELLO handshake itself, so no PING is needed
+            # to open the connection. Every connection is held until all are open (otherwise
+            # a released one would just be handed to the next task) and then returned.
             try:
-                await asyncio.wait_for(client.ping(), timeout=timeout)
+                return await asyncio.wait_for(pool.get_connection(), timeout=timeout)
             except Exception:
-                pass
+                return None
 
-        warm = [asyncio.ensure_future(_warm()) for _ in range(extra)]
+        warm = [asyncio.ensure_future(_open()) for _ in range(extra)]
         try:
             return await self._ping_with_retry(timeout)
         finally:
             if warm:
-                await asyncio.gather(*warm, return_exceptions=True)
+                for conn in await asyncio.gather(*warm, return_exceptions=True):
+                    if conn is not None and not isinstance(conn, BaseException):
+                        try:
+                            await pool.release(conn)
+                        except Exception:
+                            pass
 
     async def _safe_redis_op(self, fn: Callable[[], Any], timeout: float, op_name: str, parser: Optional[Callable[[Any], Any]] = None):
         if not self._redis:
@@ -1127,8 +1136,12 @@ class RedisStateStore:
     async def get_alert_key_history(self) -> Dict[str, Dict[str, float]]:
         """{'disabled_at': {alert_key: ts}, 'reenabled_at': {alert_key: ts}}.
         Missing or malformed data returns empty maps."""
-        empty: Dict[str, Dict[str, float]] = {"disabled_at": {}, "reenabled_at": {}}
         raw = await self.get_durable_metadata(BRAIN_KEY_HISTORY_METADATA_KEY)
+        return self._parse_alert_key_history(raw)
+
+    @staticmethod
+    def _parse_alert_key_history(raw: Optional[str]) -> Dict[str, Dict[str, float]]:
+        empty: Dict[str, Dict[str, float]] = {"disabled_at": {}, "reenabled_at": {}}
         if not raw:
             return empty
         try:
@@ -1177,10 +1190,10 @@ class RedisStateStore:
         # undo or fail the disable/enable itself.
         try:
             if disabled != was_disabled:
-                _h_ok, _ = await self.read_metadata_checked(BRAIN_KEY_HISTORY_METADATA_KEY, durable=True)
+                _h_ok, _h_raw = await self.read_metadata_checked(BRAIN_KEY_HISTORY_METADATA_KEY, durable=True)
                 if not _h_ok:
                     raise RuntimeError("history read failed; not overwriting stored history")
-                hist = await self.get_alert_key_history()
+                hist = self._parse_alert_key_history(_h_raw)
                 now_ts = time.time()
                 if disabled:
                     hist["disabled_at"][alert_key] = now_ts
@@ -1386,6 +1399,56 @@ class RedisStateStore:
             return True
         except Exception as e:
             logger.error(f"batch_set_metadata failed: {e}")
+            return False
+
+    OI_HIST_HASH_KEY = "oi_hist_all"
+
+    async def load_oi_history(self, pair_keys: List[str], timeout: float = 5.0) -> Tuple[bool, Dict[str, Optional[str]]]:
+        """OI/funding history blobs for `pair_keys` ('oi_hist:<PAIR>') in ONE HMGET of the single
+        history hash. Same return shape as batch_get_metadata_checked: (True, map) when Redis
+        answered (a missing pair maps to None), (False, all None) when the read failed.
+        A pair that is not in the hash yet falls back to its old per-pair key with one MGET, so
+        the first runs after the switch keep their warm-up history (the old keys expire in 3h)."""
+        if not pair_keys:
+            return True, {}
+        if not self._redis or self.degraded:
+            return False, {k: None for k in pair_keys}
+        try:
+            vals = await asyncio.wait_for(
+                _rc(self._redis).hmget(f"{self.meta_prefix}{self.OI_HIST_HASH_KEY}", pair_keys),
+                timeout=timeout,
+            )
+            if vals is None or len(vals) != len(pair_keys):
+                raise RedisError("HMGET returned an incomplete response")
+            out: Dict[str, Optional[str]] = dict(zip(pair_keys, cast(List[Optional[str]], vals)))
+            missing = [k for k, v in out.items() if v is None]
+            if missing:
+                legacy = await asyncio.wait_for(
+                    _rc(self._redis).mget([f"{self.meta_prefix}{k}" for k in missing]), timeout=timeout,
+                )
+                if legacy is not None and len(legacy) == len(missing):
+                    for k, v in zip(missing, cast(List[Optional[str]], legacy)):
+                        if v is not None:
+                            out[k] = v
+            return True, out
+        except Exception as e:
+            logger.error(f"load_oi_history failed for {len(pair_keys)} pair(s): {e}")
+            return False, {k: None for k in pair_keys}
+
+    async def save_oi_history(self, items: Dict[str, str], ttl: int, timeout: float = 5.0) -> bool:
+        """Write every pair's history in ONE HSET plus one EXPIRE (inside MULTI, so the hash can
+        never be left without its TTL): 4 commands instead of 30 SETs."""
+        if not self._redis or self.degraded or not items:
+            return True
+        hkey = f"{self.meta_prefix}{self.OI_HIST_HASH_KEY}"
+        try:
+            async with self._redis.pipeline(transaction=True) as pipe:
+                pipe.hset(hkey, mapping=items)
+                pipe.expire(hkey, int(ttl))
+                await asyncio.wait_for(_execute_pipeline(pipe), timeout=timeout)
+            return True
+        except Exception as e:
+            logger.error(f"save_oi_history failed: {e}")
             return False
 
     async def get_last_processed_candle_ts(self, pair_name: str) -> Optional[int]:
@@ -1641,7 +1704,9 @@ class RedisStateStore:
         effective_window = window_sec if window_sec is not None else cfg.ALERT_DEDUP_WINDOW_SEC
         try:
             claim_value = f"{ts}:{self._claim_token}"
-            async with self._redis.pipeline() as pipe:
+            # Each SET NX EX is atomic on its own; MULTI/EXEC only added 2 commands per call.
+            # A partial pipeline failure is already handled below by _release_own_claims.
+            async with self._redis.pipeline(transaction=False) as pipe:
                 for alert_key in alert_keys:
                     recent_key = f"{RedisKeyPrefix.RECENT_ALERT}{pair}:{alert_key}"
                     pipe.set(
@@ -2812,6 +2877,11 @@ class RedisStateStore:
         if self.degraded or not self._redis:
             self.__dict__["_candidate_log_skipped"] = self.__dict__.get("_candidate_log_skipped", 0) + 1
             return
+        if getattr(cfg, "BRAIN_USE_FILE_STORAGE", False) and not file_failed:
+            # The row is already safe in the candidates/<day>.jsonl archive, so the Redis copy
+            # can wait for ONE write per pair at the end of the run (flush_candidate_events).
+            self.__dict__.setdefault("_cand_buf", {}).setdefault(pair, []).append(row)
+            return
         try:
             key = f"{RedisKeyPrefix.CANDIDATE_EVENTS}{pair}"
             async with _rc(self._redis).pipeline(transaction=False) as pipe:
@@ -2833,7 +2903,47 @@ class RedisStateStore:
                     await asyncio.wait_for(_execute_pipeline(pipe), timeout=1.0)
             except Exception:
                 pass
-        
+     
+    async def flush_candidate_events(self) -> int:
+        """Write the candidate rows buffered by log_candidate_event: per pair ONE LPUSH (all
+        its rows, oldest first, so the newest row is still at the head), one LTRIM, one EXPIRE,
+        and one HINCRBY for the day's counter. Same list, cap and TTLs as before; only the
+        number of commands changes (5 per row -> 3 per pair + 2 per run). Safe to call many
+        times: an empty buffer costs nothing. Rows are already in the file archive, so a
+        failed flush only costs the Redis copy, and it is counted as 'failed'. Never raises."""
+        buf = self.__dict__.get("_cand_buf")
+        if not buf:
+            return 0
+        self.__dict__["_cand_buf"] = {}
+        n_rows = sum(len(r) for r in buf.values())
+        if self.degraded or not self._redis:
+            self.__dict__["_candidate_log_skipped"] = self.__dict__.get("_candidate_log_skipped", 0) + n_rows
+            return 0
+        cap = max(1, int(getattr(cfg, "CANDIDATE_LOG_MAX_PER_PAIR", 300)))
+        stats_key = f"{RedisKeyPrefix.CANDIDATE_STATS}{time.strftime('%Y-%m-%d', time.gmtime())}"
+        try:
+            async with _rc(self._redis).pipeline(transaction=False) as pipe:
+                for pair, rows in buf.items():
+                    key = f"{RedisKeyPrefix.CANDIDATE_EVENTS}{pair}"
+                    pipe.lpush(key, *rows)
+                    pipe.ltrim(key, 0, cap - 1)
+                    pipe.expire(key, 14 * 86400)
+                pipe.hincrby(stats_key, "stored", n_rows)
+                pipe.expire(stats_key, 9 * 86400)
+                await asyncio.wait_for(_execute_pipeline(pipe), timeout=5.0)
+            return n_rows
+        except Exception as e:
+            self.__dict__["_candidate_log_failed"] = self.__dict__.get("_candidate_log_failed", 0) + n_rows
+            logger.warning(f"candidate events not written to Redis ({n_rows} row(s), kept in the file archive): {e}")
+            try:                                   # best effort: count the loss, if Redis answers at all
+                async with _rc(self._redis).pipeline(transaction=False) as pipe:
+                    pipe.hincrby(stats_key, "failed", n_rows)
+                    pipe.expire(stats_key, 9 * 86400)
+                    await asyncio.wait_for(_execute_pipeline(pipe), timeout=1.0)
+            except Exception:
+                pass
+            return 0
+
     async def resolve_candidate_outcomes(self, pair: str, data_15m: "PriceData", i15: int,
                                          logger_pair: logging.Logger, data_5m: Optional["PriceData"] = None) -> None:
         """Grade this pair's candidate-only rows (alerts sent or seen but not recorded or
@@ -4055,7 +4165,7 @@ class RedisStateStore:
             return none
 
     OUTCOME_TOTALS_FIELDS: ClassVar[Tuple[str, ...]] = ("wins", "losses", "timeouts", "timeout_wins")
-    OUTCOME_TOTALS_RECONCILE_SEC: ClassVar[int] = 86400
+    OUTCOME_TOTALS_RECONCILE_SEC: ClassVar[int] = 7 * 86400
 
     async def get_cumulative_outcome_stats(self, force: bool = False, reuse_prescan: bool = False) -> Dict[str, Dict[str, int]]:
         """Return cumulative Recorded/Shadowed outcome totals.
@@ -4420,17 +4530,19 @@ class RedisStateStore:
         if self.degraded or not self._redis:
             return None
         try:
-            async with self._redis.pipeline(transaction=False) as pipe:
-                for ak in alert_keys:
-                    pipe.get(f"{RedisKeyPrefix.CUSUM_WATERMARK}{ak}")
-                    pipe.get(f"{RedisKeyPrefix.CUSUM_STATE}{ak}")
-                raw = await asyncio.wait_for(_execute_pipeline(pipe), timeout=5.0)
+            _rcl = _rc(self._redis)
+            wm_vals, st_vals = await asyncio.wait_for(asyncio.gather(
+                _rcl.mget([f"{RedisKeyPrefix.CUSUM_WATERMARK}{ak}" for ak in alert_keys]),
+                _rcl.mget([f"{RedisKeyPrefix.CUSUM_STATE}{ak}" for ak in alert_keys]),
+            ), timeout=5.0)
+            if len(wm_vals) != len(alert_keys) or len(st_vals) != len(alert_keys):
+                raise RedisError("MGET returned an incomplete response")
         except Exception as e:
             logger.warning(f"CUSUM bulk load failed: {e}")
             return None
         out: Dict[str, Tuple[int, Optional[Dict[str, Any]]]] = {}
         for idx, ak in enumerate(alert_keys):
-            wm_raw, st_raw = raw[2 * idx], raw[2 * idx + 1]
+            wm_raw, st_raw = wm_vals[idx], st_vals[idx]
             try:
                 wm = int(wm_raw) if wm_raw else 0
             except (TypeError, ValueError):
