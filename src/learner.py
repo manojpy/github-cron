@@ -633,7 +633,7 @@ async def run(args: argparse.Namespace) -> int:
                 if fw_mode != "off" and path_ok:
                     fw_res, fw_state_new = firewall_contract(
                         verdict_items(rows, fixed=fixed, cost_pct=cost_pct), now_ts=now_ts, newest_ts=newest_ts,
-                        n_rows=len(rows), n_path=n_path, prev_state=_jl(_pre.get(KEY_FIREWALL), {})
+                        n_rows=len(rows), n_path=n_path, prev_state=_jl(_pre.get(KEY_FIREWALL), {}), 
                         candidates=tuple(str(cfg.ALERT_FIREWALL_DROP).split(",")),
                     )
                     pub["firewall"] = {"armed": fw_res["armed"], "ts": int(now_ts)}

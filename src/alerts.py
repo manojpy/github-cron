@@ -4888,40 +4888,40 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             f"🔔🎯🟢 Sent {len(alerts_to_send)} alerts for {pair_name} | "
                             f"Keys: {[ak for _, _, ak in alerts_to_send]}"
                         )
-                elif confirmation_blocked:
-                    logger_pair.info(
-                        f"Alert suppressed by confirmation check | {pair_name} | "
-                        f"Outcome NOT recorded, state NOT committed, candle NOT marked "
-                        f"processed — will retry next run"
-                    )
-                else:
-                    # Capture the owed side effects BEFORE parking the message,
-                    # so a DLQ replay records the trade and activates state just
-                    # like a successful send would. The combined-fallback path
-                    # already does this; the immediate path was missing it.
-                    _owed: List[Dict[str, Any]] = []
-                    if cfg.ENABLE_WIN_RATE_FILTER and _record_win_rates is not None:
-                        try:
-                            await _record_win_rates(_owed)   # sink mode: builds rows, writes nothing
-                        except Exception as e:
-                            logger_pair.warning(f"[{pair_name}] could not capture outcome rows for DLQ: {e}")
-                            _owed = []
-                    if await queue_failed_alert(
-                        sdb, pair_name, msg, ts_curr,
-                        [coalesced_dedup_key] if coalesced_dedup_key
-                        else [ak for _, _, ak in alerts_to_send],
-                        "single_path", logger_pair,
-                        state_changes=list(new_alert_activations),
-                        outcomes=_owed,
-                    ):
-                        await sdb.set_last_processed_candle_ts(pair_name, ts_curr)
-                    else:
-                        await _release_dedup_claims()
-                        logger_pair.error(
-                            f"Alert send failed | {pair_name} | "
-                            f"Outcome NOT recorded, state NOT activated, budget consumed | "
-                            f"Dedup claim retained to prevent duplicate Telegram delivery"
+                    elif confirmation_blocked:
+                        logger_pair.info(
+                            f"Alert suppressed by confirmation check | {pair_name} | "
+                            f"Outcome NOT recorded, state NOT committed, candle NOT marked "
+                            f"processed — will retry next run"
                         )
+                    else:
+                        # Capture the owed side effects BEFORE parking the message,
+                        # so a DLQ replay records the trade and activates state just
+                        # like a successful send would. The combined-fallback path
+                        # already does this; the immediate path was missing it.
+                        _owed: List[Dict[str, Any]] = []
+                        if cfg.ENABLE_WIN_RATE_FILTER and _record_win_rates is not None:
+                            try:
+                                await _record_win_rates(_owed)   # sink mode: builds rows, writes nothing
+                            except Exception as e:
+                                logger_pair.warning(f"[{pair_name}] could not capture outcome rows for DLQ: {e}")
+                                _owed = []
+                        if await queue_failed_alert(
+                            sdb, pair_name, msg, ts_curr,
+                            [coalesced_dedup_key] if coalesced_dedup_key
+                            else [ak for _, _, ak in alerts_to_send],
+                            "single_path", logger_pair,
+                            state_changes=list(new_alert_activations),
+                            outcomes=_owed,
+                        ):
+                            await sdb.set_last_processed_candle_ts(pair_name, ts_curr)
+                        else:
+                            await _release_dedup_claims()
+                            logger_pair.error(
+                                f"Alert send failed | {pair_name} | "
+                                f"Outcome NOT recorded, state NOT activated, budget consumed | "
+                                f"Dedup claim retained to prevent duplicate Telegram delivery"
+                            )
                 else:
                     all_state_changes.extend(new_alert_activations)
                     logger_pair.info(f"[DRY RUN] Would send: {msg[:100]}...")
@@ -4935,7 +4935,6 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 )
         if all_state_changes:
             await sdb.atomic_batch_update(all_state_changes)
-
         failed_conditions = [
             name for name, val in [
                 ("buy_common", buy_common),
