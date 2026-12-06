@@ -1472,7 +1472,8 @@ class _MiniRedis:
         if name == "exists":
             return int(a[0] in d)
         if name == "lpush":
-            d.setdefault(a[0], []).insert(0, a[1])
+            for _v in a[1:]:
+                d.setdefault(a[0], []).insert(0, _v)
             return len(d[a[0]])
         if name == "ltrim":
             d[a[0]] = d.get(a[0], [])[a[1]:a[2] + 1]
@@ -1528,15 +1529,16 @@ def _mini_store():
     s.trade_close_events = []
     return s
 
+
 def _one_trade_cfg(monkeypatch):
     for k, v in dict(
         ENABLE_WIN_RATE_FILTER=True, ENABLE_BRAIN=True, ENABLE_SINGLE_ACTIVE_TRADE=True,
         ENABLE_TRADE_CLOSE_NOTICE=True, ONE_TRADE_ACROSS_SOURCES=True, TRADE_CLOSE_COOLDOWN_CANDLES=3,
         DRY_RUN_MODE=False, CANDIDATE_LOG_MAX_PER_PAIR=300, ENABLE_PULLBACK_CONTINUATION=True,
         PULLBACK_SEND_WATCH=True, TRADE_CLOSE_COOLDOWN_ON_STOP=False,
-        BRAIN_USE_FILE_STORAGE=False,  # Ensure candidate rows are written to Redis immediately
     ).items():
         monkeypatch.setattr(cfg, k, v, raising=False)
+
 
 def _wave(pair="XAUTUSD", direction="sell", ts=T_OPEN):
     return WaveSetup(
@@ -1551,11 +1553,9 @@ def _put(sdb, prefix, pair, key, ts, direction, **extra):
     row = {"direction": direction, "entry_ts": ts, "entry_price": 100.0, **extra}
     sdb._redis.d[f"{prefix}{pair}:{key}:{ts}"] = json.dumps(row)
 
-
 def _candidates(sdb, pair):
+    asyncio.run(sdb.flush_candidate_events())
     return [json.loads(x) for x in sdb._redis.d.get(f"{state.RedisKeyPrefix.CANDIDATE_EVENTS}{pair}", [])]
-
-
 class _TgCapture:
     def __init__(self):
         self.sent = []
