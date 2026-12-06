@@ -378,6 +378,19 @@ async def _strict_get(sdb: RedisStateStore, key: str) -> Optional[str]:
         timeout=5.0,
     )
 
+async def _strict_mget(sdb: RedisStateStore, keys: List[str]) -> Dict[str, Optional[str]]:
+    """One MGET for many metadata keys; raises on any Redis failure so the
+    learner never half-reads. Missing keys map to None (same as _strict_get)."""
+    rc = sdb._redis
+    if rc is None:
+        raise RuntimeError("learner: Redis client not connected")
+    vals = await asyncio.wait_for(
+        rc.mget([f"{sdb.meta_prefix}{k}" for k in keys]), timeout=8.0,
+    )
+    if vals is None or len(vals) != len(keys):
+        raise RuntimeError("learner: MGET returned an incomplete response")
+    return dict(zip(keys, vals))
+
 async def _strict_set_many(sdb: RedisStateStore, items: List[Tuple[str, str]], ttl: int) -> None:
     """All keys written in one MULTI/EXEC; any failure raises, so the learner never half-writes."""
     rc = sdb._redis
@@ -467,7 +480,11 @@ async def run(args: argparse.Namespace) -> int:
         if not data_dir or not os.path.isdir(data_dir):
             _say(f"[learner] outcome data dir not found: {data_dir!r}")
             return 2
-
+            _pre = await _strict_mget(sdb, [
+                KEY_STATE, KEY_CURRENT, KEY_SCORE, KEY_INTEL, HYPOTHESIS_POOL_KEY,
+                KEY_VETO_MON, KEY_FIREWALL, KEY_AUTOTUNE, KEY_WIN_POOL, KEY_ISSUES,
+                KEY_ADVISOR, KEY_LEDGER, KEY_PROMO_LEDGER,
+            ])
         now_ts = time.time()
         rows = load_rows(data_dir, int(cfg.PLAYBOOK_WINDOW_DAYS))
         rstats: Dict[str, int] = {}
@@ -492,8 +509,7 @@ async def run(args: argparse.Namespace) -> int:
                     control, control_note = None, "candle history too short"
         _say(f"[learner] control: {'on' if control else 'OFF'} ({control_note})")
 
-        prev_state = _jl(await _strict_get(sdb, KEY_STATE), {})
-
+        prev_state = _jl(_pre.get(KEY_STATE), {})
         fixed = {
             "sl": float(cfg.OUTCOME_MAE_LOSS_PCT),
             "tp": float(cfg.OUTCOME_MAE_LOSS_PCT) * float(cfg.OUTCOME_RR_TARGET),
@@ -505,7 +521,7 @@ async def run(args: argparse.Namespace) -> int:
             params=params_from_cfg(), control=control, control_note=control_note,
             family_fn=alert_family_of, cost_by_pair=typical_cost_by_pair(rows),
         )
-        prev_sb = _jl(await _strict_get(sdb, KEY_SCORE), {})
+        prev_sb = _jl(_pre.get(KEY_SCORE), {})
         sb = build_scoreboard(blob, rows, cost_pct=cost_pct, fixed=fixed, criteria=criteria_from_cfg(),
                               family_fn=alert_family_of)
         if prev_sb.get("criteria_hash") and prev_sb["criteria_hash"] != sb["criteria_hash"]:
@@ -593,15 +609,15 @@ async def run(args: argparse.Namespace) -> int:
         data_ok = bool(rows) and path_ok and n_path / len(rows) >= 0.6
         if cfg.ENABLE_INTELLIGENCE:
             try:
-                prev_intel = _jl(await _strict_get(sdb, KEY_INTEL), {})
-                prev_pb = _jl(await _strict_get(sdb, KEY_CURRENT), {})
-                hyp_pool = _jl(await _strict_get(sdb, HYPOTHESIS_POOL_KEY), {})
-
+                prev_intel = _jl(_pre.get(KEY_INTEL), {})
+                prev_pb = _jl(_pre.get(KEY_CURRENT), {})
+                hyp_pool = _jl(_pre.get(HYPOTHESIS_POOL_KEY), {})
                 # 1. veto monitor (per rule)
                 if veto_mode != "off":
                     veto_res, veto_state_new = veto_monitor(
                         blob, rows, fixed=fixed, cost_pct=cost_pct,
-                        prev_state=_jl(await _strict_get(sdb, KEY_VETO_MON), {}), now_ts=now_ts,
+
+                        prev_state=_jl(_pre.get(KEY_VETO_MON), {}), now_ts=now_ts,
                         params={"min_blocks": int(cfg.VETO_MONITOR_MIN_BLOCKS),
                                 "harm_cycles": int(cfg.VETO_MONITOR_HARM_CYCLES),
                                 "resume_cycles": int(cfg.VETO_MONITOR_RESUME_CYCLES)},
@@ -617,7 +633,7 @@ async def run(args: argparse.Namespace) -> int:
                 if fw_mode != "off" and path_ok:
                     fw_res, fw_state_new = firewall_contract(
                         verdict_items(rows, fixed=fixed, cost_pct=cost_pct), now_ts=now_ts, newest_ts=newest_ts,
-                        n_rows=len(rows), n_path=n_path, prev_state=_jl(await _strict_get(sdb, KEY_FIREWALL), {}),
+                        n_rows=len(rows), n_path=n_path, prev_state=_jl(_pre.get(KEY_FIREWALL), {})
                         candidates=tuple(str(cfg.ALERT_FIREWALL_DROP).split(",")),
                     )
                     pub["firewall"] = {"armed": fw_res["armed"], "ts": int(now_ts)}
@@ -653,7 +669,7 @@ async def run(args: argparse.Namespace) -> int:
                     at_params = {"step": float(cfg.AUTOTUNE_STEP_PCT), "ceiling": float(cfg.AUTOTUNE_CEILING_PCT),
                                  "cooldown_h": float(cfg.AUTOTUNE_COOLDOWN_HOURS), "eval_h": float(cfg.AUTOTUNE_EVAL_HOURS),
                                  "max_age_h": float(cfg.PLAYBOOK_MAX_AGE_HOURS)}
-                    st_obs, ext = at_observe(_jl(await _strict_get(sdb, KEY_AUTOTUNE), {}), cur_pct, now_ts)
+                    st_obs, ext = at_observe(_jl(_pre.get(KEY_AUTOTUNE), {}), cur_pct, now_ts)
                     for x in ext:
                         events.append(ledger_event("AUTOTUNE", AT_FIELD, x["text"], now_ts, event=x["event"], old=x["old"], new=x["new"]))
                         at_report = {"status": "EXTERNAL_CHANGE", "text": x["text"], "evidence": {}}
@@ -700,7 +716,7 @@ async def run(args: argparse.Namespace) -> int:
                 setup_card: Optional[Dict[str, Any]] = None
                 win_days = int(cfg.INTEL_WIN_SEARCH_DAYS)
                 if win_days > 0 and path_ok:
-                    wp_prev = _jl(await _strict_get(sdb, KEY_WIN_POOL), {})
+                    wp_prev = _jl(_pre.get(KEY_WIN_POOL), {})
                     due_win = (now_ts - float(wp_prev.get("last_run_ts") or 0)) >= win_days * 86400
                     wp, wsum = update_hypothesis_pool(
                         wp_prev, [r for r in rows if r.get("source") == "LIVE"]
@@ -743,7 +759,7 @@ async def run(args: argparse.Namespace) -> int:
                              "lift": win_lift, "scorecard": setup_card}
                             if str(cfg.ALERT_SETUP_ADVISORY_MODE) != "off" else None),
                 )
-                issues_new, fresh_ids = update_issue_state(_jl(await _strict_get(sdb, KEY_ISSUES), {}), intel_blob["issues"], now_ts)
+                issues_new, fresh_ids = update_issue_state(_jl(_pre.get(KEY_ISSUES), {}), intel_blob["issues"], now_ts)
                 intel_text = format_report(intel_blob, veto_mode=veto_mode, firewall_mode=fw_mode, fresh_ids=fresh_ids)
                 last_sent = float(prev_intel.get("sent_ts") or 0)
                 hours = float(cfg.INTEL_NOTIFY_HOURS)
@@ -763,7 +779,7 @@ async def run(args: argparse.Namespace) -> int:
         adv_out: Optional[Dict[str, Any]] = None
         if adv_mode != "off":
             try:
-                adv_prev = _jl(await _strict_get(sdb, KEY_ADVISOR), {})
+                adv_prev = _jl(_pre.get(KEY_ADVISOR), {})
                 adv_override = await sdb.get_config_override_checked()
                 if adv_override is None:
                     raise RuntimeError("the stored config override could not be read")
@@ -793,15 +809,15 @@ async def run(args: argparse.Namespace) -> int:
                     _say("[learner] config advisor WOULD SEND:\n" + a["text"])
             _say("[learner] --dry-run: nothing written")
             return 0
-        cur = await _strict_get(sdb, KEY_CURRENT)
-        cur_state = await _strict_get(sdb, KEY_STATE)
+        cur = _pre.get(KEY_CURRENT)
+        cur_state = _pre.get(KEY_STATE)
         if intel_failed:
             # The monitor could not run: keep a suspension that is already in force instead of
             # silently turning a suspended veto back on.
             kept = _jl(cur, {}).get("veto_suspended")
             if isinstance(kept, dict) and kept and veto_mode == "live":
                 blob["veto_suspended"] = kept
-        led = _jl(await _strict_get(sdb, KEY_LEDGER), [])
+        led = _jl(_pre.get(KEY_LEDGER), [])
         led = (led + [e for e in ledger if e.get("decision") != "COLLECTING"])[-_LEDGER_CAP:]
         writes: List[Tuple[str, str]] = []
         if path_ok:                              # otherwise keep the last playbook; it is ignored once older than PLAYBOOK_MAX_AGE_HOURS
@@ -830,7 +846,7 @@ async def run(args: argparse.Namespace) -> int:
         if issues_new is not None:
             writes.append((KEY_ISSUES, json_dumps(issues_new)))
         if events:
-            writes.append((KEY_PROMO_LEDGER, json_dumps(ledger_append(_jl(await _strict_get(sdb, KEY_PROMO_LEDGER), []), events))))
+            writes.append((KEY_PROMO_LEDGER, json_dumps(ledger_append(_jl(_pre.get(KEY_PROMO_LEDGER), []), events))))
         if adv_out is not None:
             writes.append((KEY_ADVISOR, json_dumps(adv_out["state"])))
         await _strict_set_many(sdb, writes, _TTL)

@@ -27,6 +27,7 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
         threshold suggestion, shadow-mode insight, and a machine-readable
         config patch."""
     engine.clear_ev_first_cache()
+    self._threshold_history_cycle = None
     _bt0 = time.time()
 
     def _bmark(_label: str) -> None:
@@ -358,6 +359,7 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
         # ── Stability Gate check on threshold recommendation ─────────────
         if emit_patch and target_floor is not None:
             _hist_ok, history = await self.sdb.load_threshold_history_checked()
+            self._threshold_history_cycle = list(history) if _hist_ok else None
             gate_ok, gate_reason = self.stability_gate.approve(
                 target_floor, history,
             )
@@ -373,6 +375,11 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
                 emit_patch = False
             else:
                 await self.sdb.save_threshold_value(target_floor)
+                # Mirror the LPUSH+LTRIM(0,9) the save just did, so the report's
+                # threshold_history equals what a fresh read would return.
+                self._threshold_history_cycle = (
+                    [float(target_floor)] + (self._threshold_history_cycle or [])
+                )[:10]
 
         # ─ Net EV + Kelly sizing at recommended threshold ───────────────
         rec_subset_kelly = [
@@ -1705,7 +1712,11 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
             "net_ev_at_threshold": round(net_ev, 4) if net_ev is not None else None,
             "half_kelly": round(half_kelly, 4) if half_kelly is not None else None,
             "cusum_drifts": len(drift_alerts),
-            "threshold_history": await self.sdb.load_threshold_history(),
+            "threshold_history": (
+                self._threshold_history_cycle
+                if getattr(self, "_threshold_history_cycle", None) is not None
+                else await self.sdb.load_threshold_history()
+            ),
             "ood_status": ood_status,
             "ev_objective": (
                 engine.ev_first_objective(real_rows, min_sample=min_sample)
