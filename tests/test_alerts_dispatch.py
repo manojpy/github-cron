@@ -1528,16 +1528,15 @@ def _mini_store():
     s.trade_close_events = []
     return s
 
-
 def _one_trade_cfg(monkeypatch):
     for k, v in dict(
         ENABLE_WIN_RATE_FILTER=True, ENABLE_BRAIN=True, ENABLE_SINGLE_ACTIVE_TRADE=True,
         ENABLE_TRADE_CLOSE_NOTICE=True, ONE_TRADE_ACROSS_SOURCES=True, TRADE_CLOSE_COOLDOWN_CANDLES=3,
         DRY_RUN_MODE=False, CANDIDATE_LOG_MAX_PER_PAIR=300, ENABLE_PULLBACK_CONTINUATION=True,
         PULLBACK_SEND_WATCH=True, TRADE_CLOSE_COOLDOWN_ON_STOP=False,
+        BRAIN_USE_FILE_STORAGE=False,  # Ensure candidate rows are written to Redis immediately
     ).items():
         monkeypatch.setattr(cfg, k, v, raising=False)
-
 
 def _wave(pair="XAUTUSD", direction="sell", ts=T_OPEN):
     return WaveSetup(
