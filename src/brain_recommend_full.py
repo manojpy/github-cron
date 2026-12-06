@@ -182,11 +182,9 @@ async def build_full_recommendations(self) -> Dict[str, Any]:
         # an explicit force=True call elsewhere, this just makes the
         # gate's decision visible every report cycle instead of the
         # challenger sitting unchecked in Redis indefinitely. ──
-        _challenger_checked = False
         if getattr(cfg, "ENABLE_CHAMPION_CHALLENGER", False):
             try:
                 promo = await self.maybe_promote_challenger()
-                _challenger_checked = True
                 if promo.get("promoted"):
                     logger.warning(
                         f"🏆 Challenger promoted to champion (live "
@@ -1300,7 +1298,7 @@ async def build_full_recommendations(self) -> Dict[str, Any]:
     # Challenger weights accumulate via weight_optimizer / apply_pending_plan
     # when ENABLE_CHAMPION_CHALLENGER is on. Promotion is intentionally not
     # automatic while CHALLENGER_SHADOW_ONLY is True (safe-by-default).
-    if getattr(cfg, "ENABLE_CHAMPION_CHALLENGER", False) and not _challenger_checked and not (
+    if getattr(cfg, "ENABLE_CHAMPION_CHALLENGER", False) and not (
         (ai_metrics.get("challenger_promotion") or {}).get("promoted")
     ):
         # (skipped when the early check above already promoted: the challenger is

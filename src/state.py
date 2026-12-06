@@ -475,11 +475,7 @@ class RedisKeyPrefix:
 class RedisStateStore:
     POOL_MAX_AGE_SECONDS = 3600
     SCRIPT_RELOAD_LOCK_TIMEOUT = 2.0
-    # Startup issues ~7-8 concurrent reads (pending scan, calibration fold,
-    # ML blobs, disabled keys, last-processed MGET, warm-brain MGET, OI HMGET);
-    # eval concurrency is cfg.EVAL_CONCURRENCY_LIMIT. 8 covers the wave without
-    # paying TLS + AUTH + SETINFO for connections that are never used.
-    PREWARM_CONNECTIONS = 8
+    PREWARM_CONNECTIONS = 12
     _global_pools: ClassVar[Dict[str, Optional[redis.Redis]]] = {}
     _pool_healthy: ClassVar[Dict[str, bool]] = {}
     _pool_created_at: ClassVar[Dict[str, float]] = {}
@@ -613,11 +609,6 @@ class RedisStateStore:
                 retry_on_timeout=True,
                 max_connections=32,
                 decode_responses=True,
-                # redis-py sends CLIENT SETINFO LIB-NAME + LIB-VER on every
-                # new connection by default (2 commands/conn). They are pure
-                # telemetry; disable them to cut per-run command count.
-                lib_name=None,
-                lib_version=None,
             )
             ok = await (self._ping_and_prewarm(timeout) if prewarm else self._ping_with_retry(timeout))
             if not ok:
@@ -1751,13 +1742,6 @@ class RedisStateStore:
         except Exception as e:
             logger.warning(f"Failed to release dedup claim for {pair}:{alert_key}: {e}")
 
-    async def batch_release_recent_alerts(self, pair: str, alert_keys: List[str]) -> None:
-        """Token-safe release of several claims in ONE pipeline (same Lua as
-        release_recent_alert). Best-effort; never raises."""
-        if not alert_keys:
-            return
-        await self._release_own_claims(pair, alert_keys)
-
     async def _release_own_claims(self, pair: str, alert_keys: List[str]) -> None:
         """Best-effort cleanup after a failed batch claim. Only removes keys
         whose value ends with this instance's claim token."""
@@ -2043,37 +2027,36 @@ class RedisStateStore:
         if self.degraded or not getattr(cfg, "ENABLE_BRAIN", False):
             return "disabled"
 
+        # Live cooldown (Recorded trades only). It no longer blocks shadowing;
+        # it is only stored as a flag on the row.
+        # Elliott rows never see the legacy cooldown (see record_pending_outcome) and
+        # never share the legacy "one open shadow trade per pair" slot (see below).
         _is_ew = is_elliott_key(alert_key)
+        _cd_hit = None if _is_ew else await self.in_trade_cooldown(pair, entry_ts)
+        cooldown_active = _cd_hit is not None
+        # Mirror of cooldown_active: a Recorded trade (any source) is open on this pair, so
+        # this shadow could not have been followed. Reports leave such rows out of the
+        # "followable" book; gate evaluation keeps them.
+        _ra = await self.get_active_trade(pair, elliott=None)
+        recorded_active = _ra is not None
+
         key = f"{RedisKeyPrefix.SHADOW_PENDING}{pair}:{alert_key}:{entry_ts}"
         ratio = (
             float(confluence_score) / float(confluence_total)
             if confluence_score is not None and confluence_total else -1.0
         )
         replace_key: Optional[str] = None
-        # Same-candle weaker key: it is dropped without a row, so it needs
-        # neither the cooldown nor the open-trade reads. Decide this BEFORE
-        # any Redis I/O (saves a GET + MGET per extra blocked key/candle).
-        if getattr(cfg, "ENABLE_SINGLE_ACTIVE_SHADOW", True) and not _is_ew:
-            mine = self._shadow_registered_this_run.get(pair)
-            if mine is not None and mine[0] == int(entry_ts) and ratio <= mine[1]:
-                await self.log_candidate_event(
-                    pair, alert_key, direction, entry_ts, "same_candle_weaker",
-                    {"stronger_key": mine[2], "entry_price": entry_price,
-                     "score": confluence_score, "total": confluence_total,
-                     "votes_on": sorted(k for k, v in (confluence_votes or {}).items() if v),
-                     "snap": candidate_snapshot(context, ts=entry_ts)})
-                return "skipped_active"
-
-        # Live cooldown (Recorded trades only). It no longer blocks shadowing;
-        # it is only stored as a flag on the row.
-        _cd_hit = None if _is_ew else await self.in_trade_cooldown(pair, entry_ts)
-        cooldown_active = _cd_hit is not None
-        _ra = await self.get_active_trade(pair, elliott=None)
-        recorded_active = _ra is not None
-
         if getattr(cfg, "ENABLE_SINGLE_ACTIVE_SHADOW", True) and not _is_ew:
             mine = self._shadow_registered_this_run.get(pair)
             if mine is not None and mine[0] == int(entry_ts):
+                if ratio <= mine[1]:
+                    await self.log_candidate_event(
+                        pair, alert_key, direction, entry_ts, "same_candle_weaker",
+                        {"stronger_key": mine[2], "entry_price": entry_price,
+                         "score": confluence_score, "total": confluence_total,
+                         "votes_on": sorted(k for k, v in (confluence_votes or {}).items() if v),
+                         "snap": candidate_snapshot(context, ts=entry_ts)})
+                    return "skipped_active"
                 replace_key = mine[2]              # this key is stronger: it takes over
             else:
                 active = await self.get_active_shadow_trade(pair)
@@ -3343,30 +3326,21 @@ class RedisStateStore:
                 return None  # opposite direction: cooldown does not apply
         return hit_ts if int(entry_ts) <= hit_ts + n * 900 else None
 
-    _COOLDOWN_SET_LUA = """
-    local cur = redis.call("GET", KEYS[1])
-    if cur then
-        local sep = string.find(cur, ":", 1, true)
-        local cur_ts = tonumber(sep and string.sub(cur, 1, sep - 1) or cur)
-        if cur_ts and cur_ts >= tonumber(ARGV[2]) then
-            return 0
-        end
-    end
-    redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[3])
-    return 1
-    """
-
     async def _start_trade_cooldown(self, pair: str, hit_ts: int, logger_pair: logging.Logger, source: str = "Recorded", direction: str = "") -> None:
         if self.degraded or not self._redis:
             return
         key = self._cooldown_key(pair, source)
         ttl = int((int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) + 4) * 900)
-        value = f"{int(hit_ts)}:{direction}" if direction else str(int(hit_ts))
         try:
+            raw = await asyncio.wait_for(_rc(self._redis).get(key), timeout=2.0)
+            if raw is not None:
+                if isinstance(raw, bytes):
+                    raw = raw.decode()
+                if int(str(raw).partition(":")[0]) >= int(hit_ts):
+                    return  # never move the cooldown backwards
+            value = f"{int(hit_ts)}:{direction}" if direction else str(int(hit_ts))
             await asyncio.wait_for(
-                cast(Awaitable[Any], _rc(self._redis).eval(
-                    self._COOLDOWN_SET_LUA, 1, key, value, str(int(hit_ts)), str(ttl),
-                )), timeout=2.0,
+                _rc(self._redis).set(key, value, ex=ttl), timeout=2.0
             )
         except Exception as e:
             logger_pair.warning(f"[{pair}] Could not start trade cooldown: {e}")
@@ -4480,15 +4454,8 @@ class RedisStateStore:
             # All validation complete. Only now queue Redis commands.
             async with self._redis.pipeline() as pipe:
                 touched_hashes: Set[str] = set()
-                # One HSET (mapping) per state hash instead of one HSET per
-                # field: N field writes on the same pair collapse to ONE
-                # command. Last-write-wins on a repeated field is preserved
-                # (dict assignment overwrites, same as sequential HSETs).
-                updates_by_hash: Dict[str, Dict[str, str]] = {}
                 for hash_key, field, data in validated_updates:
-                    updates_by_hash.setdefault(hash_key, {})[field] = data
-                for hash_key, mapping in updates_by_hash.items():
-                    pipe.hset(hash_key, mapping=mapping)
+                    pipe.hset(hash_key, field, data)
                     touched_hashes.add(hash_key)
                 hash_deletes: Dict[str, List[str]] = {}
                 for hash_key, field in validated_deletes:
@@ -4500,9 +4467,11 @@ class RedisStateStore:
                     for hash_key in touched_hashes:
                         pipe.expire(hash_key, self.expiry_seconds)
 
-                # One HSET per touched-with-updates hash + one HDEL per
-                # touched-with-deletes hash + one EXPIRE per touched hash.
-                expected_total = len(updates_by_hash) + len(hash_deletes)
+                # Expected result count is derived from the actual queued
+                # commands, NOT from len(validated_deletes): N fields on the
+                # same pair state hash collapse into ONE HDEL, and every
+                # touched hash gets exactly one EXPIRE.
+                expected_total = len(validated_updates) + len(hash_deletes)
                 if self.expiry_seconds > 0:
                     expected_total += len(touched_hashes)
 
@@ -4521,7 +4490,7 @@ class RedisStateStore:
                     "atomic_batch_update: pipeline returned %d results, expected %d "
                     "(hset=%d hdel_grouped=%d expire=%d) — treating as FAILURE",
                     len(results), expected_total,
-                    len(updates_by_hash), len(hash_deletes),
+                    len(validated_updates), len(hash_deletes),
                     len(touched_hashes) if self.expiry_seconds > 0 else 0,
                 )
                 return False
@@ -4562,16 +4531,12 @@ class RedisStateStore:
             return None
         try:
             _rcl = _rc(self._redis)
-            # Interleave watermark and state keys so ONE MGET fetches both per alert_key.
-            keys: List[str] = []
-            for ak in alert_keys:
-                keys.append(f"{RedisKeyPrefix.CUSUM_WATERMARK}{ak}")
-                keys.append(f"{RedisKeyPrefix.CUSUM_STATE}{ak}")
-            vals = await asyncio.wait_for(_rcl.mget(keys), timeout=5.0)
-            if vals is None or len(vals) != 2 * len(alert_keys):
+            wm_vals, st_vals = await asyncio.wait_for(asyncio.gather(
+                _rcl.mget([f"{RedisKeyPrefix.CUSUM_WATERMARK}{ak}" for ak in alert_keys]),
+                _rcl.mget([f"{RedisKeyPrefix.CUSUM_STATE}{ak}" for ak in alert_keys]),
+            ), timeout=5.0)
+            if len(wm_vals) != len(alert_keys) or len(st_vals) != len(alert_keys):
                 raise RedisError("MGET returned an incomplete response")
-            wm_vals = vals[0::2]
-            st_vals = vals[1::2]
         except Exception as e:
             logger.warning(f"CUSUM bulk load failed: {e}")
             return None

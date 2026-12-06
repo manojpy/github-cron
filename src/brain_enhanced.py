@@ -39,7 +39,6 @@ from repair_ledger import (
     repair_success_rates,
     ledger_stats,
     load_ledger_entries,
-    mark_plan_applied_with_toggles,
 )
 from alerts import escape_markdown_v2
 import brain_recommend_full as _full_recs
@@ -447,7 +446,6 @@ class BrainEngineV2(BrainCore):
         self._recent_rows_cache = None
         self._layered_rows_cache = None
         self._elliott_rows_cache = None
-        self._threshold_history_cycle = None
         result = await self._generate_recommendations_full()
         self._recs_cache = result
 
@@ -1500,22 +1498,13 @@ class BrainEngineV2(BrainCore):
             if applied:
                 # ── Ledger: mark all repairs in this plan as applied ──
                 plan_ts = plan.get("generated_at", int(time.time()))
-                _tg_rows = None
-                if applied_toggles:
-                    try:
-                        _tg_rows, _ = await self._get_rows()
-                    except Exception:
-                        _tg_rows = None
                 try:
-                    marked, _tg_n = await mark_plan_applied_with_toggles(
+                    marked = await mark_plan_applied(
                         self.sdb, plan_ts,
                         repair_ids=applied_repair_ids if "repair_ids" in plan else None,
-                        toggles=applied_toggles, real_rows=_tg_rows,
                     )
                     if marked:
                         logger_run.info(f" Repair ledger: marked {marked} repair(s) applied")
-                    if _tg_n:
-                        logger_run.info(f" Repair ledger: recorded {_tg_n} alert toggle(s) for measurement")
                 except Exception as e:
                     logger_run.debug(f"Repair ledger apply-mark failed (non-fatal): {e}")
                 # Alert disables / reinstates carry no repair id, so record them

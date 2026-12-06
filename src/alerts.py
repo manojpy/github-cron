@@ -1672,9 +1672,9 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
     if _fw_held:
         _fw_ids = {id(p) for p in _fw_held}
         ordered = [p for p in ordered if id(p) not in _fw_ids]
-
         for p in _fw_held:
-            await sdb.batch_release_recent_alerts(p.pair_name, p.dedup_keys)
+            for dk in p.dedup_keys:
+                await sdb.release_recent_alert(p.pair_name, dk)
             if p.record_shadow is not None:
                 try:
                     await p.record_shadow("verdict_firewall")
@@ -1704,9 +1704,9 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
         _kept_ids = {id(p) for p in _kept}
         _capped = [p for p in ordered if id(p) not in _kept_ids]
         ordered = [p for p in ordered if id(p) in _kept_ids]
-
         for p in _capped:
-            await sdb.batch_release_recent_alerts(p.pair_name, p.dedup_keys)
+            for dk in p.dedup_keys:
+                await sdb.release_recent_alert(p.pair_name, dk)
             if p.record_shadow is not None:
                 try:
                     await p.record_shadow("run_cap")
@@ -1735,7 +1735,9 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
                     dropped_pairs.append(p.pair_name)
                     dropped_payloads.append(p)
                     # Release dedup claims for dropped payloads
-                    await sdb.batch_release_recent_alerts(p.pair_name, p.dedup_keys)
+                    for dk in p.dedup_keys:
+                        await sdb.release_recent_alert(p.pair_name, dk)
+
             ordered = kept
             logger_run.warning(
                 f"Combined dispatch truncated to fit global limit "
@@ -1933,7 +1935,8 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
             ):
                 await sdb.set_last_processed_candle_ts(p.pair_name, p.ts)
             else:
-                await sdb.batch_release_recent_alerts(p.pair_name, p.dedup_keys)
+                for dk in p.dedup_keys:
+                    await sdb.release_recent_alert(p.pair_name, dk)
                 DEDUP_STATS["released"] += 1
                 logger_run.warning(
                     f"Individual send failed for {p.pair_name} — dedup claims "
@@ -4437,9 +4440,9 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             if coalesced_dedup_key:
                 await sdb.release_recent_alert(pair_name, coalesced_dedup_key)
             else:
-                await sdb.batch_release_recent_alerts(
-                    pair_name, [ak for _, _, ak in alerts_to_send]
-                )
+                for _, _, alert_key in alerts_to_send:
+                    await sdb.release_recent_alert(pair_name, alert_key)
+
         new_alert_activations = []
         for _, _, alert_key in alerts_to_send:
             new_alert_activations.append(
@@ -4895,33 +4898,20 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             f"processed — will retry next run"
                         )
                     else:
-                        # Capture the owed side effects BEFORE parking the message,
-                        # so a DLQ replay records the trade and activates state just
-                        # like a successful send would. The combined-fallback path
-                        # already does this; the immediate path was missing it.
-                        _owed: List[Dict[str, Any]] = []
-                        if cfg.ENABLE_WIN_RATE_FILTER and _record_win_rates is not None:
-                            try:
-                                await _record_win_rates(_owed)   # sink mode: builds rows, writes nothing
-                            except Exception as e:
-                                logger_pair.warning(f"[{pair_name}] could not capture outcome rows for DLQ: {e}")
-                                _owed = []
                         if await queue_failed_alert(
                             sdb, pair_name, msg, ts_curr,
                             [coalesced_dedup_key] if coalesced_dedup_key
                             else [ak for _, _, ak in alerts_to_send],
                             "single_path", logger_pair,
-                            state_changes=list(new_alert_activations),
-                            outcomes=_owed,
                         ):
                             await sdb.set_last_processed_candle_ts(pair_name, ts_curr)
                         else:
                             await _release_dedup_claims()
-                            logger_pair.error(
-                                f"Alert send failed | {pair_name} | "
-                                f"Outcome NOT recorded, state NOT activated, budget consumed | "
-                                f"Dedup claim retained to prevent duplicate Telegram delivery"
-                            )
+                        logger_pair.error(
+                            f"Alert send failed | {pair_name} | "
+                            f"Outcome NOT recorded, state NOT activated, budget consumed | "
+                            f"Dedup claim retained to prevent duplicate Telegram delivery"
+                        )
                 else:
                     all_state_changes.extend(new_alert_activations)
                     logger_pair.info(f"[DRY RUN] Would send: {msg[:100]}...")
@@ -4935,6 +4925,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 )
         if all_state_changes:
             await sdb.atomic_batch_update(all_state_changes)
+
         failed_conditions = [
             name for name, val in [
                 ("buy_common", buy_common),
