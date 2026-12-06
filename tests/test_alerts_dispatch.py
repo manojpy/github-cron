@@ -1556,6 +1556,7 @@ def _put(sdb, prefix, pair, key, ts, direction, **extra):
 def _candidates(sdb, pair):
     asyncio.run(sdb.flush_candidate_events())
     return [json.loads(x) for x in sdb._redis.d.get(f"{state.RedisKeyPrefix.CANDIDATE_EVENTS}{pair}", [])]
+
 class _TgCapture:
     def __init__(self):
         self.sent = []
