@@ -1492,6 +1492,9 @@ class _MiniRedis:
         if name == "hgetall":
             return dict(d.get(a[0], {}))
         if name == "hset":
+            if k.get("mapping"):
+                d.setdefault(a[0], {}).update(k["mapping"])
+                return len(k["mapping"])
             d.setdefault(a[0], {})[a[1]] = a[2]
             return 1
         if name == "hdel":
