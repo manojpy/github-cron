@@ -523,15 +523,18 @@ jobs:
             echo "error_msg=No bot log — run failed before the bot started" >> $GITHUB_OUTPUT
             exit 0
           fi
-          if grep -q "RUN COMPLETE" "$LOG_FILE"; then
+          # Success needs BOTH the marker and a clean exit of the bot step: RUN COMPLETE is printed
+          # before the lock release / session close, so a crash there would otherwise read as Success.
+          if [ "${{ steps.bot_run.outcome }}" = "success" ] && grep -q "RUN COMPLETE" "$LOG_FILE"; then
             STATUS="Success"
             # Read the figures from the RUN COMPLETE line only: the startup banner
             # also prints "Pairs: 30 | ...", which used to be picked up as "pairs scanned".
             SUMMARY_LINE=$(grep "RUN COMPLETE" "$LOG_FILE" | tail -1)
             DURATION=$(grep -oP "Duration:\s*\K[\d.]+(?=s)" <<< "$SUMMARY_LINE" | head -1 || echo "N/A")
             ALERTS=$(grep -oP "Alerts:\s*\K\d+" <<< "$SUMMARY_LINE" | head -1 || echo "0")
-            ELLIOTT=$(grep -oP "\(\+\K\d+(?= Elliott\))" <<< "$SUMMARY_LINE" | head -1 || echo "0")
-            ALERTS=$(( ${ALERTS:-0} + ${ELLIOTT:-0} ))
+            # The line reads "Alerts: N (+a Elliott +b SMC +c EMA21)": add every delivered family.
+            EXTRA=$(grep -oP "\+\K\d+(?= (Elliott|SMC|EMA21)\b)" <<< "$SUMMARY_LINE" | awk '{s+=$1} END{print s+0}')
+            ALERTS=$(( ${ALERTS:-0} + ${EXTRA:-0} ))
             PAIRS=$(grep -oP "Pairs:\s*\K[\d/]+" <<< "$SUMMARY_LINE" | head -1 || echo "N/A")
             MEMORY=$(grep -oP "Memory:\s*\K\d+MB" <<< "$SUMMARY_LINE" | head -1 || echo "N/A")
             REDIS_STATUS=$(grep -oP "Redis:\s*\K\w+" <<< "$SUMMARY_LINE" | head -1 || echo "UNKNOWN")
