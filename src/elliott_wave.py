@@ -98,7 +98,9 @@ class ElliottParams:
     primary_family: str = "wave3"       # wins ties when several families qualify on one pair/candle
     htf_min_hours: int = 24
     htf_ema_len: int = 21
-
+    early_trigger: bool = False         # Wave 3 may fire on the FIRST REVERSAL CANDLE (see _eval_wave3_early)
+    early_max_delay: int = 5            # candles after the Wave 2 low within which the early trigger may fire
+    early_extra_score: float = 5.0      # an early setup must beat min_score by this much (weaker trigger, clearer elsewhere)
 
 @dataclass(frozen=True)
 class Pivot:
@@ -690,18 +692,28 @@ def analyze(pair: str, ts: np.ndarray, open_: np.ndarray, high: np.ndarray, low:
                     ev = None
                 if ev is not None:
                     events.append(ev)
+        wave3_built = False
         if not tp or tp[-1].kind != -1:
             reject(f"{direction}", "last_pivot_not_a_low")
-            continue
-        for fam, fn in evaluators:
+        else:
+            for fam, fn in evaluators:
+                try:
+                    res = fn(ctx)
+                except (IndexError, ValueError, ZeroDivisionError, FloatingPointError):
+                    reject(f"{fam}_{direction}", "evaluation_error")
+                    continue
+                if isinstance(res, str):
+                    reject(f"{fam}_{direction}", res)
+                elif res is not None:
+                    setups.append(res)
+                    wave3_built = wave3_built or fam == "wave3"
+        if P.early_trigger and P.enable_wave3 and tp and not wave3_built:
+            # The normal Wave 3 path did not produce a setup: try the first-reversal-candle trigger.
             try:
-                res = fn(ctx)
+                res = _eval_wave3_early(ctx)
             except (IndexError, ValueError, ZeroDivisionError, FloatingPointError):
-                reject(f"{fam}_{direction}", "evaluation_error")
-                continue
-            if isinstance(res, str):
-                reject(f"{fam}_{direction}", res)
-            elif res is not None:
+                res = None
+            if res is not None:
                 setups.append(res)
 
     rank = {"eligible": 0, "watch": 1, "rejected": 2}
@@ -776,7 +788,7 @@ def _finish(ctx: _Ctx, family: str, pts: Sequence[Pivot], names: Sequence[str], 
             stop_t: float, invalidation_t: float, targets_t: Sequence[float],
             structure: ComponentScore, fib: ComponentScore, bos: ComponentScore,
             prev_leg: Tuple[int, int], now_leg: Tuple[int, int], extra: Dict[str, Any],
-            age: int, rr_target: int = 0) -> WaveSetup:
+            age: int, rr_target: int = 0, min_score_add: float = 0.0) -> WaveSetup:
     P, s, e = ctx.P, ctx.s, ctx.e
     entry_t = float(ctx.Ct[e])
     entry_dist = (entry_t - trigger) / ctx.atr_e
@@ -801,7 +813,7 @@ def _finish(ctx: _Ctx, family: str, pts: Sequence[Pivot], names: Sequence[str], 
         reason = "reward_risk"
     if reason:
         status = "rejected"
-    elif score >= P.min_score:
+    elif score >= P.min_score + min_score_add:
         status = "eligible"
     elif score >= P.watch_score:
         status, reason = "watch", "score_watch"
@@ -960,6 +972,82 @@ def _eval_wave3(ctx: _Ctx) -> Any:
                    score_structure("wave3", m), score_fibonacci("wave3", m), bos,
                    (p1.idx, p2.idx), (p2.idx + 1, e), extra, age)
 
+
+def _eval_wave3_early(ctx: _Ctx) -> Optional[WaveSetup]:
+    """Wave 3 start triggered by the FIRST REVERSAL CANDLE.
+
+    The normal path needs the Wave 2 low to be `pivot_len` candles old and then a close above
+    the last minor swing high, so it cannot fire earlier than about 3-4 candles after the low.
+    This path fires when a candle CLOSES above the high of the first bullish candle after the low
+    (buy; mirrored for sell, because every array here is already in "higher is with the trade" space).
+
+    Everything else is unchanged: same structure rules, same Fibonacci / momentum / volume / HTF
+    scoring, same legacy gate, anti-chase distance, reward/risk and stop. Deliberate differences:
+      * the Wave 2 low need not be a confirmed pivot: it is the lowest low since the Wave 1 high, it
+        must be at least `min_swing_atr` ATR below it, and no later candle may undercut it;
+      * the signal candle must be 2..`early_max_delay` candles after that low;
+      * an early setup must beat `min_score` by `early_extra_score` (a weaker trigger must be
+        clearer on the other pillars);
+      * the structure id is the SAME as the confirmed path's, so when the pivot later confirms, the
+        same structure is a duplicate and is never alerted twice.
+    Returns None whenever it does not apply (it never records reject reasons)."""
+    tp, e, P = ctx.tp, ctx.e, ctx.P
+    if len(tp) >= 3 and [p.kind for p in tp[-3:]] == [-1, 1, -1]:
+        p0, p1, p2 = tp[-3:]                               # Wave 2 low already confirmed
+    elif len(tp) >= 2 and [p.kind for p in tp[-2:]] == [-1, 1]:
+        p0, p1 = tp[-2:]                                   # Wave 2 low not confirmed yet
+        first = p1.idx + 1
+        if first >= e:
+            return None
+        li = first + int(np.argmin(ctx.Lt[first:e + 1]))
+        a_l = float(ctx.atr[li])
+        if not (math.isfinite(a_l) and a_l > 0):
+            return None
+        if p1.price - float(ctx.Lt[li]) < P.min_swing_atr * a_l:
+            return None
+        p2 = Pivot(li, float(ctx.Lt[li]), -1, li + P.pivot_len)
+    else:
+        return None
+    d = e - p2.idx
+    if d < 2 or d > P.early_max_delay:
+        return None
+    w1 = p1.price - p0.price
+    if w1 <= 0 or check_impulse_rules([p0.price, p1.price, p2.price], True):
+        return None
+    if float(np.min(ctx.Lt[p2.idx + 1:e + 1])) < p2.price:
+        return None                                        # the low was undercut: Wave 2 still extending
+    up = np.flatnonzero(ctx.Ct[p2.idx + 1:e] > ctx.Ot[p2.idx + 1:e])
+    if not len(up):
+        return None                                        # no reversal candle yet
+    r = p2.idx + 1 + int(up[0])                            # the first reversal candle
+    trig = float(ctx.Ht[r])
+    if not (ctx.Ct[e] > trig and ctx.Ct[e] > ctx.Ot[e]):
+        return None
+    m = {"w1_atr": w1 / ctx.atr_e, "retr2": (p1.price - p2.price) / w1,
+         "dur1": p1.idx - p0.idx, "dur2": p2.idx - p1.idx, "real_trigger": False}
+    beyond = bool(ctx.Ct[e] > p1.price)
+    bos = ComponentScore("market_structure", 12.0 + (8.0 if beyond else 3.0), 20.0,
+                         "first reversal candle high broken" + (", swing high broken" if beyond
+                                                              else ", swing high not yet"),
+                         {"beyond_swing": beyond, "decisive": False})
+    extra = {
+        "count_text": "1-2 complete, 3 starting (early)",
+        "elliott_wave1_length_atr": round(m["w1_atr"], 2),
+        "elliott_wave2_retracement": round(m["retr2"], 3),
+        "elliott_wave3_extension": None, "elliott_wave4_retracement": None,
+        "elliott_wave5_extension": None,
+        "elliott_trigger_is_pivot": False,
+        "elliott_trigger_mode": "early",
+        "elliott_early_delay_bars": int(d),
+        "elliott_early_pivot_confirmed": bool(d >= P.pivot_len),
+        "elliott_reversal_candle_ts": int(ctx.ts[r]),
+    }
+    return _finish(ctx, "wave3", [p0, p1, p2], ["W0", "W1", "W2"], trig,
+                   p2.price - P.stop_buffer_atr * ctx.atr_e, p0.price,
+                   [p2.price + 1.618 * w1, p2.price + 2.618 * w1],
+                   score_structure("wave3", m), score_fibonacci("wave3", m), bos,
+                   (p1.idx, p2.idx), (p2.idx + 1, e), extra, max(0, e - p2.confirm_idx),
+                   min_score_add=float(P.early_extra_score))
 
 def _eval_wave5(ctx: _Ctx) -> Any:
     tp, e, P = ctx.tp, ctx.e, ctx.P

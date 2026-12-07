@@ -1672,9 +1672,9 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
     if _fw_held:
         _fw_ids = {id(p) for p in _fw_held}
         ordered = [p for p in ordered if id(p) not in _fw_ids]
+        # Releases are independent deletes: send them together (one round trip, not one per key).
+        await asyncio.gather(*(sdb.release_recent_alert(p.pair_name, dk) for p in _fw_held for dk in p.dedup_keys))
         for p in _fw_held:
-            for dk in p.dedup_keys:
-                await sdb.release_recent_alert(p.pair_name, dk)
             if p.record_shadow is not None:
                 try:
                     await p.record_shadow("verdict_firewall")
@@ -1704,9 +1704,8 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
         _kept_ids = {id(p) for p in _kept}
         _capped = [p for p in ordered if id(p) not in _kept_ids]
         ordered = [p for p in ordered if id(p) in _kept_ids]
+        await asyncio.gather(*(sdb.release_recent_alert(p.pair_name, dk) for p in _capped for dk in p.dedup_keys))
         for p in _capped:
-            for dk in p.dedup_keys:
-                await sdb.release_recent_alert(p.pair_name, dk)
             if p.record_shadow is not None:
                 try:
                     await p.record_shadow("run_cap")
@@ -1734,10 +1733,12 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
                 else:
                     dropped_pairs.append(p.pair_name)
                     dropped_payloads.append(p)
-                    # Release dedup claims for dropped payloads
-                    for dk in p.dedup_keys:
-                        await sdb.release_recent_alert(p.pair_name, dk)
 
+            # Release dedup claims for dropped payloads (independent deletes, sent together)
+            if dropped_payloads:
+                await asyncio.gather(*(
+                    sdb.release_recent_alert(p.pair_name, dk) for p in dropped_payloads for dk in p.dedup_keys
+                ))
             ordered = kept
             logger_run.warning(
                 f"Combined dispatch truncated to fit global limit "
@@ -4898,11 +4899,22 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             f"processed — will retry next run"
                         )
                     else:
+                        # The DLQ now owns delivery. Capture what normally follows a confirmed send
+                        # (outcome rows + ACTIVE markers) and park it WITH the message, as the combined
+                        # path does, so a replayed alert is recorded and tracked like any other one.
+                        _owed: List[Dict[str, Any]] = []
+                        if cfg.ENABLE_WIN_RATE_FILTER:
+                            try:
+                                await _record_win_rates(_owed)   # sink mode: builds the rows, writes nothing
+                            except Exception as _owe:
+                                logger_pair.warning(f"[{pair_name}] could not capture outcome rows for DLQ: {_owe}")
+                                _owed = []
                         if await queue_failed_alert(
                             sdb, pair_name, msg, ts_curr,
                             [coalesced_dedup_key] if coalesced_dedup_key
                             else [ak for _, _, ak in alerts_to_send],
                             "single_path", logger_pair,
+                            state_changes=list(new_alert_activations), outcomes=_owed,
                         ):
                             await sdb.set_last_processed_candle_ts(pair_name, ts_curr)
                         else:

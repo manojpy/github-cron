@@ -838,12 +838,28 @@ async def _record_shadows(sdb, items, log, stats, ttl) -> List[str]:
     cap_flags = await _claim_resolved(sdb, cap_names, _pending_ttl(), stats) if cap_on else []
     releases: List[str] = []
     seen_cap: set = set()
+    # A cap-blocked signal repeats a setup whose shadow row is still open (on 5 Dec, 678 such events
+    # came from 219 pair/key combinations, up to 23 repeats each) and grades like that row. Log ONE
+    # candidate row per pair/key per outcome horizon (smcr: claim); the others are only counted.
+    rep_flags: Dict[str, Optional[bool]] = {}
+    rep_done: set = set()
+    if cap_on and not bool(getattr(cfg, "SMC_FAMILY_OPEN_LOG_ALL", False)):
+        _rep = sorted({_n for _i, _n in enumerate(cap_names)
+                       if cap_flags[_i] is not True or cap_names.index(_n) != _i})
+        if _rep:
+            _rf = await _claim_resolved(sdb, [_n.replace("smco:", "smcr:", 1) for _n in _rep],
+                                        _pending_ttl(), stats)
+            rep_flags = dict(zip(_rep, _rf))
     for pos, (pair, s, m, disp, dl) in enumerate(owned):
         if cap_on:
             got = cap_flags[pos]
             nm = cap_names[pos]
             if got is not True or nm in seen_cap:
                 stats["family_capped"] += 1
+                if not bool(getattr(cfg, "SMC_FAMILY_OPEN_LOG_ALL", False)):
+                    if rep_flags.get(nm) is not True or nm in rep_done:
+                        continue      # a repeat: counted above, not logged again within this horizon
+                    rep_done.add(nm)  # the one row this pair/key gets per horizon
                 # candidate-only: logged, not graded again while the earlier row is open
                 try:
                     await sdb.log_candidate_event(

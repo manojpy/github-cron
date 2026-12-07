@@ -2278,7 +2278,10 @@ async def run_once() -> Optional[bool]:
                 if _delta:
                     _top = sorted(_delta.items(), key=lambda kv: -kv[1])[:8]
                     logger_run.info("🗄️ Valkey by command (server-wide): " + ", ".join(f"{c}={n}" for c, n in _top))
-                _cb = await sdb.get_valkey_client_breakdown() if sdb else {}
+                # CLIENT INFO + CLIENT LIST cost 2 commands and have said "foreign: none" on every run;
+                # one look every 8th 15-minute slot (2 hours) keeps the watch without paying each run.
+                _cb = (await sdb.get_valkey_client_breakdown()
+                       if sdb and (int(time.time()) // 900) % 8 == 0 else {})
                 if _cb:
                     logger_run.info(
                         f"🗄️ Valkey clients: own tot-cmds={_cb['own']} | {_cb['total_conns']} conn(s) | "

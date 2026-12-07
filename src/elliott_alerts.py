@@ -103,6 +103,9 @@ def params_from_cfg() -> ElliottParams:
         enable_abc=bool(cfg.ELLIOTT_WAVE_ENABLE_ABC),
         enable_exhaustion=bool(cfg.ELLIOTT_WAVE_ENABLE_EXHAUSTION_EVENTS),
         primary_family=str(cfg.ELLIOTT_WAVE_PRIMARY_ENTRY),
+        early_trigger=bool(cfg.ELLIOTT_WAVE_EARLY_TRIGGER),
+        early_max_delay=int(cfg.ELLIOTT_WAVE_EARLY_MAX_DELAY),
+        early_extra_score=float(cfg.ELLIOTT_WAVE_EARLY_EXTRA_SCORE),
     )
 
 
