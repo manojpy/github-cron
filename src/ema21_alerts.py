@@ -350,6 +350,13 @@ def scan_pair(pair: str, pd_15m: Any, pd_5m: Any, reference_time: int) -> PairSc
                 res.events.append((side, "filtered_cloud" if ok_c is False else "filtered_cloud_unavailable",
                                    int(ts[last]), s.qual))
                 continue
+            if cfg.ENABLE_GAUSSIAN_45M_COMMON_FILTER:
+                snap45 = LEGACY_COMMON_SNAPSHOT.get(pair)
+                ok45 = (bool(snap45.get(f"gaussian45_ok_{side}", False))
+                        if snap45 and snap45.get("ts") == int(ts[last]) else False)
+                if not ok45:
+                    res.events.append((side, "filtered_gaussian45", int(ts[last]), s.qual))
+                    continue
             px5: Optional[float] = None
             rma_v: Optional[float] = None
             if cfg.EMA21_RETEST_RMA200_FILTER:

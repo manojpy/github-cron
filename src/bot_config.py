@@ -252,6 +252,9 @@ class BotConfig(BaseModel):
     GAUSSIAN_TREND_MULTIPLIER: float = Field(default=0.8, ge=0.1, le=20.0, description="ATR width when efficiency is high (Pine: Adaptive Trend Multiplier)")
     GAUSSIAN_CHOP_MULTIPLIER: float = Field(default=2.5, ge=0.1, le=20.0, description="ATR width when efficiency is low (Pine: Adaptive Chop Multiplier)")
     GAUSSIAN_EFFICIENCY_SMOOTH: int = Field(default=5, ge=1, le=200, description="EMA length applied to the Efficiency Ratio (Pine: Efficiency Smoothing)")
+    ENABLE_GAUSSIAN_45M_COMMON_FILTER: bool = Field(default=False, description="When True, every buy alert additionally requires the last fully CLOSED 45m candle's close to be ABOVE the 45m Gaussian Filter Trend line, and every sell alert requires it to be BELOW the line — the line colour (trend_dir) is ignored. 45m candles are aggregated from closed 15m candles (3 per bar; the forming 45m bar is never used). Same GAUSSIAN_* parameters as the 15m Gaussian. Applies to buy/sell_trend_common and buy/sell_trend_common_relaxed (all legacy alert families, the early-reversal trend memory, Elliott via the legacy snapshot, and the EMA21 retest filter). SMC smc_* alerts are NOT affected. Fails closed (blocks) when the 45m line is not ready.")
+    GAUSSIAN_45M_MIN_BARS: int = Field(default=70, ge=20, le=480, description="Minimum number of completed 45m bars required before the 45m Gaussian common filter produces a verdict; below this it fails closed (same convention as the SMC 4H Gaussian context)")
+    GAUSSIAN_45M_MAX_BARS: int = Field(default=300, ge=80, le=480, description="Maximum number of completed 45m bars fed to the 45m Gaussian, newest first (FETCH_LIMIT_15M=1500 holds at most 500 completed 45m bars)")
     ICHIMOKU_TK_CONVERSION_PERIODS: int = Field(default=23, ge=1, le=300, description="Tenkan (conversion) length used for TK guard + cross alerts, independent of cloud conversion length")
     ICHIMOKU_TK_BASE_PERIODS: int = Field(default=65, ge=1, le=400, description="Kijun (base) length used for TK guard + cross alerts, independent of cloud base length")
     ENABLE_BIAS_HEADER: bool = Field(default=True, description="Add the pair-universe bias bar (share of pairs in Uptrend / Downtrend / Neutral: any 2 of 3 of 1h SuperTrend pair 5/2.15 + 7/1.85, 15m Ichimoku cloud + future cloud colour, 15m Gaussian line colour; cosmetic only, does not gate alerts) to every outgoing Telegram message")
@@ -1076,6 +1079,11 @@ class BotConfig(BaseModel):
             warnings.append(
                 "ENABLE_ICHIMOKU_COMMON_FILTER is True but ICHIMOKU_CLOUD_ENABLED is False — "
                 "the Ichimoku common filter will have no effect"
+            )
+        if self.ENABLE_GAUSSIAN_45M_COMMON_FILTER and self.GAUSSIAN_45M_MIN_BARS > self.GAUSSIAN_45M_MAX_BARS:
+            errors.append(
+                f"GAUSSIAN_45M_MIN_BARS ({self.GAUSSIAN_45M_MIN_BARS}) must be <= "
+                f"GAUSSIAN_45M_MAX_BARS ({self.GAUSSIAN_45M_MAX_BARS})"
             )
         if not self.ENABLE_WIN_RATE_FILTER and (self.ENABLE_BRAIN or self.ENABLE_SINGLE_ACTIVE_TRADE or self.ENABLE_CALIBRATION_GATE):
             warnings.append(

@@ -6,7 +6,7 @@ from collections import OrderedDict
 from typing import Dict, Any, Optional, Tuple, List, cast
 import numpy as np
 import aot_bridge
-from bot_config import cfg, logger, Constants, CprNotReadyError, BotConfig, PAIR_ID
+from bot_config import cfg, logger, Constants, CprNotReadyError, BotConfig, PAIR_ID, normalize_timestamp, normalize_timestamp_array
 
 from aot_bridge import (
     sanitize_array_numba, ema_loop_alpha, kalman_loop, ema_loop_pine,
@@ -665,6 +665,140 @@ def calculate_gaussian_trend_numpy(
             'valid': np.zeros(default_len, dtype=bool),
         }
 
+# ── 45m Gaussian common filter: per-15m maps of the last CLOSED 45m Gaussian line ──
+_GAUSSIAN_45M_CACHE_MAXSIZE = 64
+_gaussian_45m_cache: "OrderedDict[tuple, Tuple[np.ndarray, np.ndarray, np.ndarray]]" = OrderedDict()
+_GAUSSIAN_45M_CACHE_MISS = object()
+
+
+def calculate_gaussian_45m_maps_numpy(
+    data_15m: Dict[str, np.ndarray], reference_time: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(line, close, valid) maps aligned to the 15m array, for the 45m Gaussian
+    common filter. Entry k describes the last fully CLOSED 45m bar at the moment
+    15m candle k closes (bar_end <= ts[k] + 900); the forming 45m bar is never
+    used, and a missing/gapped bar fails closed (valid=False).
+
+    45m bars are aggregated from closed 15m candles (3 per bar, exact 900 s
+    spacing, valid OHLC). Only the most recent run of CONSECUTIVE complete bars
+    feeds the Gaussian — a gap shortens history, never bridges it (same rule as
+    smc_context.aggregate). The line colour (trend_dir) is intentionally NOT
+    part of the output: the filter compares close vs line only.
+
+    Per-process LRU memo (same pattern as _pctl_rank_cache): within one run the
+    gate, the early-reversal memory helper and any retry read the same arrays.
+    Deterministic from the fetched candles, so no Redis cache is needed.
+    """
+    n = len(data_15m["close"])
+    nan_map = np.full(n, np.nan, dtype=np.float64)
+    invalid = np.zeros(n, dtype=bool)
+    try:
+        ts_all = normalize_timestamp_array(np.asarray(data_15m["timestamp"], dtype=np.int64))
+        ref = normalize_timestamp(reference_time)
+        closed = np.flatnonzero(ts_all + 900 <= ref)
+        if closed.size == 0:
+            return nan_map, nan_map.copy(), invalid
+        end = int(closed[-1])
+        ts = ts_all[: end + 1]
+        o = np.asarray(data_15m["open"][: end + 1], dtype=np.float64)
+        h = np.asarray(data_15m["high"][: end + 1], dtype=np.float64)
+        l = np.asarray(data_15m["low"][: end + 1], dtype=np.float64)
+        c = np.asarray(data_15m["close"][: end + 1], dtype=np.float64)
+
+        params = (
+            cfg.GAUSSIAN_PRESET, cfg.GAUSSIAN_SOURCE, int(cfg.GAUSSIAN_LENGTH),
+            int(cfg.GAUSSIAN_POLES), int(cfg.GAUSSIAN_ATR_LENGTH),
+            float(cfg.GAUSSIAN_FIXED_MULTIPLIER), bool(cfg.GAUSSIAN_ADAPTIVE_WIDTH),
+            int(cfg.GAUSSIAN_EFFICIENCY_LENGTH), float(cfg.GAUSSIAN_TREND_MULTIPLIER),
+            float(cfg.GAUSSIAN_CHOP_MULTIPLIER), int(cfg.GAUSSIAN_EFFICIENCY_SMOOTH),
+            int(cfg.GAUSSIAN_45M_MIN_BARS), int(cfg.GAUSSIAN_45M_MAX_BARS),
+        )
+        cache_key = (hash(ts.tobytes()), hash(c.tobytes()), end, n, params)
+        cached = _gaussian_45m_cache.get(cache_key, _GAUSSIAN_45M_CACHE_MISS)
+        if cached is not _GAUSSIAN_45M_CACHE_MISS:
+            _gaussian_45m_cache.move_to_end(cache_key)
+            return cast(Tuple[np.ndarray, np.ndarray, np.ndarray], cached)
+
+        result = (nan_map, nan_map.copy(), invalid)
+        k = 3                      # 3 x 15m = 45m
+        tf_sec = 2700
+        max_bars = int(cfg.GAUSSIAN_45M_MAX_BARS)
+        if len(ts) >= k and not np.any(np.diff(ts) <= 0):
+            bid = ts // tf_sec
+            uniq, first, counts = np.unique(bid, return_index=True, return_counts=True)
+            # The LAST bucket may simply still be developing (its close time lies
+            # after the last closed 15m close) — drop it, do not treat it as a gap.
+            last_j = len(uniq) - 1
+            if (int(uniq[last_j]) + 1) * tf_sec > int(ts[-1]) + 900:
+                last_j -= 1
+            complete: List[bool] = []
+            for f, cnt in zip(first, counts):
+                if cnt != k:
+                    complete.append(False)
+                    continue
+                seg = ts[f: f + k]
+                complete.append(bool(seg[-1] - seg[0] == (k - 1) * 900))
+            sel: List[int] = []
+            for j in range(last_j, -1, -1):
+                if not complete[j]:
+                    break
+                if sel and uniq[j] != uniq[sel[-1]] - 1:
+                    break
+                sel.append(j)
+                if len(sel) >= max_bars:
+                    break
+            if sel and len(sel) >= int(cfg.GAUSSIAN_45M_MIN_BARS):
+                sel.reverse()
+                rows: List[Tuple[int, float, float, float, float]] = []
+                bad = False
+                for j in sel:
+                    f = int(first[j])
+                    sl = slice(f, f + k)
+                    bo, bh, bl, bc = o[f], float(np.max(h[sl])), float(np.min(l[sl])), c[f + k - 1]
+                    if not all(np.isfinite(x) and x > 0 for x in (bo, bh, bl, bc)) or not (bl <= bo <= bh and bl <= bc <= bh):
+                        bad = True
+                        break
+                    rows.append((int(ts[f]), float(bo), bh, bl, float(bc)))
+                if not bad and rows:
+                    a = np.array(rows, dtype=np.float64)
+                    b_ts = a[:, 0].astype(np.int64)
+                    b_h, b_l, b_c = a[:, 2], a[:, 3], a[:, 4]
+                    if cfg.GAUSSIAN_SOURCE == 'hl2':
+                        src45 = (b_h + b_l) / 2.0
+                    elif cfg.GAUSSIAN_SOURCE == 'hlc3':
+                        src45 = (b_h + b_l + b_c) / 3.0
+                    else:
+                        src45 = b_c
+                    g = calculate_gaussian_trend_numpy(
+                        b_h, b_l, b_c, src45,
+                        cfg.GAUSSIAN_PRESET, cfg.GAUSSIAN_LENGTH, cfg.GAUSSIAN_POLES,
+                        cfg.GAUSSIAN_ATR_LENGTH, cfg.GAUSSIAN_FIXED_MULTIPLIER,
+                        cfg.GAUSSIAN_ADAPTIVE_WIDTH, cfg.GAUSSIAN_EFFICIENCY_LENGTH,
+                        cfg.GAUSSIAN_TREND_MULTIPLIER, cfg.GAUSSIAN_CHOP_MULTIPLIER,
+                        cfg.GAUSSIAN_EFFICIENCY_SMOOTH,
+                    )
+                    line45, close45, valid45 = g['trend_line'], b_c, g['valid']
+                    # Map each 15m candle to the last 45m bar CLOSED at its close time.
+                    idx = np.searchsorted(b_ts, ts_all - 1800, side="right") - 1
+                    ok = idx >= 0
+                    idx_c = np.clip(idx, 0, len(b_ts) - 1)
+                    expected_bucket = (ts_all + 900) // tf_sec - 1
+                    fresh = ok & ((b_ts[idx_c] // tf_sec) == expected_bucket)
+                    line_map = np.where(fresh, line45[idx_c], np.nan)
+                    close_map = np.where(fresh, close45[idx_c], np.nan)
+                    valid_map = fresh & valid45[idx_c]
+                    valid_map[end + 1:] = False      # never serve the forming 15m candle
+                    line_map[end + 1:] = np.nan
+                    close_map[end + 1:] = np.nan
+                    result = (line_map, close_map, valid_map)
+        _gaussian_45m_cache[cache_key] = result
+        if len(_gaussian_45m_cache) > _GAUSSIAN_45M_CACHE_MAXSIZE:
+            _gaussian_45m_cache.popitem(last=False)
+        return result
+    except Exception as e:
+        logger.error(f"45m Gaussian maps failed: {e}", exc_info=True)
+        return nan_map, nan_map.copy(), invalid
+
 def calculate_rsi_guard_numpy(close: np.ndarray, rsi_len: int, kalman_len: int, ema_len: int) -> Tuple[np.ndarray, np.ndarray]:
     try:
         if close is None or len(close) < rsi_len + kalman_len + ema_len:
@@ -887,6 +1021,17 @@ def calculate_gate_indicators_numpy(data_15m: Dict[str, np.ndarray], data_5m: Di
             results['gaussian_trend_dir_15'] = np.zeros(n_15m, dtype=np.int32)
             results['gaussian_valid_15'] = np.zeros(n_15m, dtype=bool)
             results['gaussian_line_15'] = np.full(n_15m, np.nan, dtype=np.float64)
+
+        # ── 45m Gaussian common filter maps (togglable; last CLOSED 45m bar, colour ignored) ──
+        if cfg.ENABLE_GAUSSIAN_45M_COMMON_FILTER:
+            (_g45_line, _g45_close, _g45_valid) = calculate_gaussian_45m_maps_numpy(data_15m, reference_time)
+            results['gaussian45_line_15'] = _g45_line
+            results['gaussian45_close_15'] = _g45_close
+            results['gaussian45_valid_15'] = _g45_valid
+        else:
+            results['gaussian45_line_15'] = np.full(n_15m, np.nan, dtype=np.float64)
+            results['gaussian45_close_15'] = np.full(n_15m, np.nan, dtype=np.float64)
+            results['gaussian45_valid_15'] = np.zeros(n_15m, dtype=bool)
 
         # ── Ichimoku cloud (cloud-cross alerts + alternate bias header) ──
         # Same BIAS_ICHIMOKU_* periods as the alternate bias header in macd_unified.py.

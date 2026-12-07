@@ -327,10 +327,26 @@ def _relaxed_trend_memory(gi: Dict[str, Any], d15: Any, d5: Any, i15: int, is_bu
             fg = gi.get("ichimoku_future_green" if is_buy else "ichimoku_future_red")
             if fg is None or k >= len(fg):
                 continue
+
             if is_buy:
                 if not (c15 > cu and bool(fg[k])):
                     continue
             elif not (c15 < cl and bool(fg[k])):
+                continue
+        # 45m Gaussian common filter (same cached maps as the live gate; fail-closed)
+        if cfg.ENABLE_GAUSSIAN_45M_COMMON_FILTER:
+            g45l, g45c, g45v = (gi.get("gaussian45_line_15"), gi.get("gaussian45_close_15"),
+                                gi.get("gaussian45_valid_15"))
+            if (g45l is None or g45c is None or g45v is None
+                    or k >= len(g45v) or not bool(g45v[k])):
+                continue
+            l45, c45 = float(g45l[k]), float(g45c[k])
+            if not (np.isfinite(l45) and np.isfinite(c45)):
+                continue
+            if is_buy:
+                if not (c45 > l45):
+                    continue
+            elif not (c45 < l45):
                 continue
         return True
     return False
@@ -1261,17 +1277,54 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             ichimoku_filter_ok_buy = True
             ichimoku_filter_ok_sell = True
 
+        # ── 45m Gaussian common filter (togglable) ──────────────────────────
+        # Last fully CLOSED 45m candle (aggregated from 15m): buy needs its
+        # close ABOVE the 45m Gaussian line, sell BELOW it. Line colour is
+        # ignored. Fail-closed when enabled but the 45m line is not ready.
+        gaussian45_filter_ok_buy: Optional[bool] = None
+        gaussian45_filter_ok_sell: Optional[bool] = None
+
+        if cfg.ENABLE_GAUSSIAN_45M_COMMON_FILTER:
+            _g45_line_arr = gate_indicators.get("gaussian45_line_15")
+            _g45_close_arr = gate_indicators.get("gaussian45_close_15")
+            _g45_valid_arr = gate_indicators.get("gaussian45_valid_15")
+            if (
+                _g45_line_arr is not None
+                and _g45_close_arr is not None
+                and _g45_valid_arr is not None
+                and i15 < len(_g45_valid_arr)
+                and bool(_g45_valid_arr[i15])
+            ):
+                _g45_line = float(_g45_line_arr[i15])
+                _g45_close = float(_g45_close_arr[i15])
+                gaussian45_filter_ok_buy = bool(_g45_close > _g45_line)
+                gaussian45_filter_ok_sell = bool(_g45_close < _g45_line)
+            else:
+                gaussian45_filter_ok_buy = False
+                gaussian45_filter_ok_sell = False
+                if cfg.DEBUG_MODE:
+                    logger_pair.debug(
+                        f"[{pair_name}] 45m Gaussian common filter blocked "
+                        f"(45m line/close not ready at i15={i15})"
+                    )
+        else:
+            # Filter disabled → do not constrain
+            gaussian45_filter_ok_buy = True
+            gaussian45_filter_ok_sell = True
+
         buy_trend_common = (
             base_buy_trend
             and volatility_filter_ok and effective_cpr_ok
             and trend_gate_ok_buy
             and bool(ichimoku_filter_ok_buy)
+            and bool(gaussian45_filter_ok_buy)
         )
         sell_trend_common = (
             base_sell_trend
             and volatility_filter_ok and effective_cpr_ok
             and trend_gate_ok_sell
             and bool(ichimoku_filter_ok_sell)
+            and bool(gaussian45_filter_ok_sell)
         )
         buy_common  = buy_trend_common and is_valid_for_buy
         sell_common = sell_trend_common and is_valid_for_sell
@@ -1280,12 +1333,14 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             and effective_cpr_ok
             and trend_gate_ok_buy
             and bool(ichimoku_filter_ok_buy)
+            and bool(gaussian45_filter_ok_buy)
         )
         sell_trend_common_relaxed = (
             base_sell_trend
             and effective_cpr_ok
             and trend_gate_ok_sell
             and bool(ichimoku_filter_ok_sell)
+            and bool(gaussian45_filter_ok_sell)
         )
         LEGACY_COMMON_SNAPSHOT[pair_name] = {
             "i15": int(i15), "ts": int(ts_curr),
@@ -1295,6 +1350,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             "base_buy_trend": bool(base_buy_trend), "base_sell_trend": bool(base_sell_trend),
             "trend_gate_ok_buy": bool(trend_gate_ok_buy), "trend_gate_ok_sell": bool(trend_gate_ok_sell),
             "ichimoku_ok_buy": bool(ichimoku_filter_ok_buy), "ichimoku_ok_sell": bool(ichimoku_filter_ok_sell),
+            "gaussian45_ok_buy": bool(gaussian45_filter_ok_buy), "gaussian45_ok_sell": bool(gaussian45_filter_ok_sell),
             "cpr_ok": bool(effective_cpr_ok),
             # (Cirrus, Dynamic Flow, Gaussian, RMA) votes per side, for the Elliott alert's cloud line
             "clouds_buy": (cirrus_ok_buy, dynamic_flow_ok_buy, gaussian_gate_ok_buy, rma_cloud_ok_buy),
@@ -1344,6 +1400,9 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
                         f"lower={ichimoku_cloud_lower[i15]:.4f} "
                         f"green={ichimoku_future_green} red={ichimoku_future_red})"
                     )
+            if cfg.ENABLE_GAUSSIAN_45M_COMMON_FILTER:
+                if not gaussian45_filter_ok_buy and not gaussian45_filter_ok_sell:
+                    reasons.append("gaussian45_filter=False")
             if not volatility_filter_ok:
                 reasons.append(
                     f"market_filter=False (adx={adx_val:.1f}, "

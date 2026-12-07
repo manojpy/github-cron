@@ -145,8 +145,9 @@ def _first_failure(snap: Dict[str, Any], side: str) -> str:
         return "trend_gate"
     if not snap.get("cpr_ok", False):
         return "cpr"
+    if not snap.get(f"gaussian45_ok_{side}", True):
+        return "gaussian45"
     return "relaxed_common"
-
 
 def legacy_gate(pair: str, pd_15m: Any, i: int
                 ) -> Tuple[Optional[Dict[str, Optional[str]]], Dict[str, Dict[str, Any]]]:
@@ -184,6 +185,7 @@ def legacy_gate(pair: str, pd_15m: Any, i: int
             "trend": bool(snap[f"base_{side}_trend"]),
             "trend_gate": bool(snap[f"trend_gate_ok_{side}"]),
             "cpr": bool(snap["cpr_ok"]),
+            "gaussian45": bool(snap.get(f"gaussian45_ok_{side}", True)),
             "wick_ratio": round(ratio, 4),
             "reversal_candle": reversal,
             "wick_ok": wick_ok,
