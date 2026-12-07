@@ -45,14 +45,17 @@ def _lean_connect_kwargs() -> Dict[str, Any]:
     redis-py upgrade can never turn this into a connection failure."""
     kw: Dict[str, Any] = {}
     try:
+        # Looked up at runtime (importlib), not with `from redis... import`, so mypy does not
+        # need stubs for these redis-py submodules.
+        import importlib
         import inspect
-        from redis.asyncio.connection import AbstractConnection
-        params = inspect.signature(AbstractConnection.__init__).parameters
+        _conn_mod = importlib.import_module("redis.asyncio.connection")
+        params = inspect.signature(_conn_mod.AbstractConnection.__init__).parameters
         if "driver_info" in params:
             kw["driver_info"] = None            # explicit None disables CLIENT SETINFO
         if "maint_notifications_config" in params:
-            from redis.maint_notifications import MaintNotificationsConfig
-            kw["maint_notifications_config"] = MaintNotificationsConfig(enabled=False)
+            _mn_mod = importlib.import_module("redis.maint_notifications")
+            kw["maint_notifications_config"] = _mn_mod.MaintNotificationsConfig(enabled=False)
     except Exception:
         return {}
     return kw
