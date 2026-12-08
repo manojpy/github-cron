@@ -9,8 +9,10 @@ from typing import Dict, Any, Optional, Tuple, Union
 import numpy as np
 
 from bot_config import cfg, Constants, PAIR_ID, normalize_timestamp, normalize_timestamp_array, format_ist_time, CONFLUENCE_WEIGHTS
-
-from fetcher import PriceData, get_last_closed_index_from_array, validate_candle_for_alerts
+from fetcher import (
+    PriceData, detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array,
+    validate_candle_for_alerts,
+)
 from state import RedisStateStore, _blanket_reset_pair
 from indicators import (
     calculate_gate_indicators_numpy, get_atr_percentile, get_adx_percentile,
@@ -21,11 +23,98 @@ from indicators import (
 )
 
 # Per-run, per-pair record of the legacy "relaxed common" gate, written by _eval_gate
-# (read-only for everyone else). The Elliott Wave module reads it so that it respects
-# the same trend / Ichimoku-cloud / CPR / wick conditions as the legacy alerts without
-# re-running the gate. Pure bookkeeping: nothing in the legacy decision path reads it.
+# (read-only for everyone else). The Elliott, EMA21 / line-retest and SMC modules read it, through
+# legacy_common_wick_check() below, so that they respect the same trend / Ichimoku-cloud / CPR /
+# 45m Gaussian / wick conditions as the legacy alerts without re-running the gate.
+# Pure bookkeeping: nothing in the legacy decision path reads it.
 LEGACY_COMMON_SNAPSHOT: Dict[str, Dict[str, Any]] = {}
 
+
+def _first_gate_failure(snap: Dict[str, Any], side: str) -> str:
+    """Name the first legacy condition that failed, Ichimoku first (the one most
+    often asked about), for the reason string and the Brain."""
+    if not snap.get(f"ichimoku_ok_{side}", False):
+        return "ichimoku"
+    if not snap.get(f"base_{side}_trend", False):
+        return "trend"
+    if not snap.get(f"trend_gate_ok_{side}", False):
+        return "trend_gate"
+    if not snap.get("cpr_ok", False):
+        return "cpr"
+    if not snap.get(f"gaussian45_ok_{side}", True):
+        return "gaussian45"
+    return "relaxed_common"
+
+def legacy_common_wick_check(
+    pair: str, pd_15m: Any, i: int,
+    reversal: Optional[Tuple[bool, bool]] = None,
+    allow_early: bool = False,
+) -> Dict[str, Tuple[bool, str, Dict[str, Any]]]:
+    """The ONE definition of "passes the legacy common conditions" for every module that sits
+    outside the legacy alert pipeline (Elliott, EMA21 and the line retests, SMC).
+
+    Per side:   ok  <=>  buy_trend_common_relaxed  AND  (buy wick ratio <= MIN_WICK_RATIO
+                         OR a bullish reversal candle)            (sell mirrored)
+    buy_trend_common_relaxed already contains the base trend, the cloud + oscillator groups, CPR,
+    the Ichimoku common filter and the 45m Gaussian filter (when ENABLE_GAUSSIAN_45M_COMMON_FILTER
+    is on, the snapshot folds it in; when it is off the snapshot value is True).
+
+    allow_early=True also accepts the legacy early-reversal verdict that alerts.py publishes into
+    the snapshot (`early_buy` / `early_sell`: a CONFIRMED pullback continuation inside a trend whose
+    relaxed gate held within EARLY_REVERSAL_TREND_MEMORY_BARS candles). That path still needs the
+    wick-or-reversal test AND the 45m Gaussian filter of the current candle.
+
+    Fails closed: a missing snapshot, or one written for another candle, vetoes both sides with
+    reason "gate_unavailable". `reversal` = (bullish, bearish) when the caller already ran the
+    detector for candle i; None = detected here. Returns {side: (ok, reason, detail)}; reason is
+    "" when ok, else the first failing component."""
+    snap = LEGACY_COMMON_SNAPSHOT.get(pair)
+    if not snap or snap.get("i15") != int(i) or snap.get("ts") != int(pd_15m.ts[i]):
+        return {"buy": (False, "gate_unavailable", {"state": "unavailable"}),
+                "sell": (False, "gate_unavailable", {"state": "unavailable"})}
+    if reversal is None:
+        rev_bull, rev_bear, _name, _leg = detect_reversal_candle_pattern_with_context(pd_15m, int(i))
+        reversal = (bool(rev_bull), bool(rev_bear))
+    out: Dict[str, Tuple[bool, str, Dict[str, Any]]] = {}
+    for side, rev in (("buy", bool(reversal[0])), ("sell", bool(reversal[1]))):
+        ratio = float(snap[f"{side}_wick_ratio"])
+        relaxed = bool(snap[f"{side}_relaxed"])
+        g45 = bool(snap.get(f"gaussian45_ok_{side}", True))
+        wick_ok = bool(ratio <= Constants.MIN_WICK_RATIO or rev)
+        via, reason = "relaxed", ""
+        if relaxed:
+            if not wick_ok:
+                reason = "wick"
+        elif allow_early and bool(snap.get(f"early_{side}", False)):
+            via = "early"
+            if not g45:
+                reason = "gaussian45"
+            elif not wick_ok:
+                reason = "wick"
+        else:
+            reason = _first_gate_failure(snap, side)
+        out[side] = (reason == "", reason, {
+            "state": "pass" if reason == "" else "veto",
+            "via": via,
+            "common_relaxed": relaxed,
+            "ichimoku": bool(snap[f"ichimoku_ok_{side}"]),
+            "trend": bool(snap[f"base_{side}_trend"]),
+            "trend_gate": bool(snap[f"trend_gate_ok_{side}"]),
+            "cpr": bool(snap["cpr_ok"]),
+            "gaussian45": g45,
+            "wick_ratio": round(ratio, 4),
+            "reversal_candle": rev,
+            "wick_ok": wick_ok,
+        })
+    return out
+
+
+def passes_legacy_common_wick(
+    pair: str, side: str, pd_15m: Any, i: int,
+    reversal: Optional[Tuple[bool, bool]] = None, allow_early: bool = False,
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Single-side form of legacy_common_wick_check(): (ok, reason, detail)."""
+    return legacy_common_wick_check(pair, pd_15m, i, reversal, allow_early)["buy" if side == "buy" else "sell"]
 
 @dataclass(slots=True)
 class IndicatorCache:

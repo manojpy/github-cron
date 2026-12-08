@@ -67,15 +67,13 @@ from alerts import (
     DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
     escape_markdown_v2, format_cloud_votes, queue_failed_alert,
 )
-from bot_config import Constants, cfg, format_ist_time, json_dumps, json_loads, logger
+from bot_config import cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
 from elliott_wave import (
     Analysis, ElliottParams, FEATURE_VERSION, WaveEvent, WaveSetup, analyze, family_rank,
 )
-from fetcher import (
-    detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array,
-)
-from gates import LEGACY_COMMON_SNAPSHOT
+from fetcher import get_last_closed_index_from_array
+from gates import LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check
 from state import RedisKeyPrefix, RedisStateStore, _execute_pipeline, _rc, candidate_snapshot
 
 __all__ = ["params_from_cfg", "scan_pair", "legacy_gate", "run_elliott_scan",
@@ -119,7 +117,6 @@ def alert_key_of(s: WaveSetup) -> str:
 def deliver_enabled(family: str) -> bool:
     return bool(getattr(cfg, f"ELLIOTT_WAVE_DELIVER_{family.upper()}", True))
 
-
 def _jsonable(x: Any) -> Any:
     """numpy scalars / tuples / NaN -> plain JSON-safe values."""
     if isinstance(x, dict):
@@ -132,66 +129,25 @@ def _jsonable(x: Any) -> Any:
         return None
     return x
 
-
 # ── the legacy common-relaxed + wick gate ────────────────────────────────
-def _first_failure(snap: Dict[str, Any], side: str) -> str:
-    """Name the first legacy condition that failed, Ichimoku first (the one most
-    often asked about), for the reason string and the Brain."""
-    if not snap.get(f"ichimoku_ok_{side}", False):
-        return "ichimoku"
-    if not snap.get(f"base_{side}_trend", False):
-        return "trend"
-    if not snap.get(f"trend_gate_ok_{side}", False):
-        return "trend_gate"
-    if not snap.get("cpr_ok", False):
-        return "cpr"
-    if not snap.get(f"gaussian45_ok_{side}", True):
-        return "gaussian45"
-    return "relaxed_common"
-
+# The check itself is gates.legacy_common_wick_check(), shared with the EMA21 / line retests and
+# SMC so the three modules cannot drift. This wrapper only keeps the veto / detail shape the
+# Elliott analysis expects.
 def legacy_gate(pair: str, pd_15m: Any, i: int
                 ) -> Tuple[Optional[Dict[str, Optional[str]]], Dict[str, Dict[str, Any]]]:
     """Per-direction veto reason (None = passes) plus a detail record per direction.
 
     pass  <=>  buy_trend_common_relaxed AND (buy_wick_ratio <= MIN_WICK_RATIO OR
                bullish reversal candle)          -- i.e. buy_common_relaxed_wick
-    (sell mirrored). Returns (None, {}) when the gate is switched off."""
+    (sell mirrored). The 45m Gaussian filter is part of buy/sell_trend_common_relaxed and is
+    named as the reason ("gaussian45") when it is the first failing component.
+    Returns (None, {}) when the gate is switched off."""
     if not cfg.ELLIOTT_WAVE_RESPECT_LEGACY_GATE:
         return None, {}
-    snap = LEGACY_COMMON_SNAPSHOT.get(pair)
-    ts_i = int(pd_15m.ts[i])
-    if not snap or snap.get("i15") != i or snap.get("ts") != ts_i:
-        gone = {"state": "unavailable"}
-        return ({"buy": "gate_unavailable", "sell": "gate_unavailable"},
-                {"buy": dict(gone), "sell": dict(gone)})
-
-    rev_bull, rev_bear, _name, _leg = detect_reversal_candle_pattern_with_context(pd_15m, i)
-    veto: Dict[str, Optional[str]] = {}
-    detail: Dict[str, Dict[str, Any]] = {}
-    for side, reversal in (("buy", bool(rev_bull)), ("sell", bool(rev_bear))):
-        ratio = float(snap[f"{side}_wick_ratio"])
-        relaxed = bool(snap[f"{side}_relaxed"])
-        wick_ok = bool(ratio <= Constants.MIN_WICK_RATIO or reversal)
-        reason: Optional[str] = None
-        if not relaxed:
-            reason = _first_failure(snap, side)
-        elif not wick_ok:
-            reason = "wick"
-        veto[side] = reason
-        detail[side] = {
-            "state": "pass" if reason is None else "veto",
-            "common_relaxed": relaxed,
-            "ichimoku": bool(snap[f"ichimoku_ok_{side}"]),
-            "trend": bool(snap[f"base_{side}_trend"]),
-            "trend_gate": bool(snap[f"trend_gate_ok_{side}"]),
-            "cpr": bool(snap["cpr_ok"]),
-            "gaussian45": bool(snap.get(f"gaussian45_ok_{side}", True)),
-            "wick_ratio": round(ratio, 4),
-            "reversal_candle": reversal,
-            "wick_ok": wick_ok,
-        }
+    res = legacy_common_wick_check(pair, pd_15m, int(i))
+    veto: Dict[str, Optional[str]] = {side: (None if ok else why) for side, (ok, why, _d) in res.items()}
+    detail: Dict[str, Dict[str, Any]] = {side: det for side, (_ok, _why, det) in res.items()}
     return veto, detail
-
 
 # ── per-pair scan (CPU only, no I/O) ─────────────────────────────────────
 def scan_pair(pair: str, pd_15m: Any, reference_time: int,

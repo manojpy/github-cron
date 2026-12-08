@@ -31,6 +31,7 @@ from alert_registry import is_smc_key
 
 EXP_LEVELS = ("B", "C", "D", "E", "F")
 EMA21_FAMILY = "ema21_retest"
+LINE_FAMILIES = ("ema21_retest", "vwap_retest", "flow_retest", "cirrus_retest")
 EMA21_FUNNEL_KEY = "ema21_funnel"      # Redis hash written by ema21_alerts.py (same name)
 
 def wilson(wins: int, n: int, z: float = 1.96) -> Tuple[float, float]:
@@ -117,6 +118,9 @@ def _ema21_block(frows: List[Dict[str, Any]], min_n: int) -> Dict[str, Any]:
     return {
         "all": _path_summ(frows),
         "by_direction": _slice(lambda r: str(r.get("direction") or "?").lower()),
+        "by_line": _slice(lambda r: _e(r).get("line") or "ema21"),
+        "by_gate": _slice(lambda r: "legacy gate passed" if not _e(r).get("blocked")
+                          else str(_e(r).get("blocked"))),
         "by_qualification": _slice(lambda r: _e(r).get("qual") or "unknown"),
         "by_direction_and_qualification": _slice(
             lambda r: f"{str(r.get('direction') or '?').lower()}/{_e(r).get('qual') or 'unknown'}"),
@@ -139,29 +143,32 @@ def load_funnel(redis_url: str) -> Dict[str, int]:
         print(f"(funnel unavailable: {exc!r})", file=sys.stderr)
         return {}
 
-
 def render_funnel(f: Dict[str, int]) -> str:
     if not f:
-        return "21 EMA funnel: no counters found."
+        return "Line-retest funnel: no counters found."
 
     def _r(a: int, b: int) -> str:
         return f"{100.0 * a / b:.1f}%" if b else "n/a"
 
-    L = ["21 EMA funnel (cumulative; each stage candle counted once):"]
-    for side in ("buy", "sell"):
-        g = lambda k: int(f.get(f"{side}:{k}", 0))   # noqa: E731
-        cross, retest, brk, sig = g("cross"), g("retest"), g("breakout"), g("signal")
-        L.append(f"  {side.upper()}: setups(crossovers)={cross}  qualified_retests={retest} "
-                 f"[pattern={g('retest:pattern')} wick={g('retest:wick')} both={g('retest:both')}]  "
-                 f"breakouts={brk}  signals={sig}")
-        L.append(f"        filtered: cloud={g('filtered_cloud')} (no snapshot={g('filtered_cloud_unavailable')}) "
-                 f"rma200={g('filtered_rma200')} (no 5m={g('filtered_rma200_unavailable')})")
-        L.append(f"        ended without breakout: expired={g('expired')} invalidated={g('invalidated')} "
-                 f"no_retest={g('no_retest')}")
-        L.append(f"        retest/crossover={_r(retest, cross)}  breakout/retest={_r(brk, retest)}  "
-                 f"signal/breakout={_r(sig, brk)}")
+    L = ["Line-retest funnel (cumulative; each stage candle counted once):"]
+    for line, label in (("ema21", "21 EMA"), ("vwap", "VWAP"), ("flow", "Dynamic Flow"), ("cirrus", "Cirrus")):
+        for side in ("buy", "sell"):
+            def g(k: str, _l: str = line, _s: str = side) -> int:
+                return int(f.get(f"{_s}:{k}" if _l == "ema21" else f"{_l}:{_s}:{k}", 0))
+            cross, retest, brk, sig = g("cross"), g("retest"), g("breakout"), g("signal")
+            if not (cross or retest or brk or sig):
+                continue
+            L.append(f"  {label} {side.upper()}: crossovers={cross}  retests={retest}  breakouts={brk} "
+                     f"[pattern={g('breakout:pattern')} wick={g('breakout:wick')} both={g('breakout:both')}]  "
+                     f"signals={sig}")
+            L.append(f"        filtered: legacy_gate={g('filtered_legacy_gate')} cloud={g('filtered_cloud')} "
+                     f"(no snapshot={g('filtered_cloud_unavailable')}) rma200={g('filtered_rma200')} "
+                     f"(no 5m={g('filtered_rma200_unavailable')})")
+            L.append(f"        ended without breakout: expired={g('expired')} invalidated={g('invalidated')} "
+                     f"no_retest={g('no_retest')}")
+            L.append(f"        retest/crossover={_r(retest, cross)}  breakout/retest={_r(brk, retest)}  "
+                     f"signal/breakout={_r(sig, brk)}")
     return "\n".join(L)
-
 
 def load_smc_rows(data_dir: str, days: int) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     rows, stats = load_archived_outcomes(
@@ -195,7 +202,7 @@ def build_report(rows: List[Dict[str, Any]], min_n: int = 15) -> Dict[str, Any]:
             hidden = sum(1 for v in groups.values() if len(v) < min_n)
             ordered = sorted(kept.items(), key=lambda kv: int(kv[1]["n"]), reverse=True)
             slices[lvl] = {"slices": dict(ordered), "hidden_below_min_n": hidden}
-        if fam == EMA21_FAMILY:
+        if fam in LINE_FAMILIES:
             # the 4H/1H experiment labels do not apply to this alert: show its own slices instead
             slices = {lvl: {"slices": {}, "hidden_below_min_n": 0} for lvl in EXP_LEVELS}
             entry["ema21"] = _ema21_block(frows, min_n)
@@ -236,8 +243,8 @@ def render(rep: Dict[str, Any]) -> str:
             L.append("  -- 21 EMA retest slices (expectancy = mean direction-adjusted move; MFE/MAE = mean excursion)")
             if em["all"]["n"]:
                 L.append(f"     {'all':<44} {_fmt2(em['all'])}")
-            for sk in ("by_direction", "by_qualification", "by_direction_and_qualification", "by_breakout",
-                       "by_retest_candle", "by_pattern", "by_delivery"):
+            for sk in ("by_direction", "by_line", "by_gate", "by_qualification", "by_direction_and_qualification",
+                       "by_breakout", "by_retest_candle", "by_pattern", "by_delivery"):
                 blk = em[sk]
                 if not blk["slices"]:
                     continue

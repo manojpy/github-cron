@@ -20,7 +20,7 @@ from bot_config import (
     Constants, TRACE_ID, PAIR_ID, cfg, logger, logger_main,
     format_ist_time, MEMORY_CHECK_INTERVAL_PAIRS, validate_runtime_config,
     json_dumps, json_loads, JSON_BACKEND, shutdown_event, __version__, BtcMacroContext,
-    ClusterContext, BiasContext, normalize_timestamp_array,
+    ClusterContext, BiasContext,
 )
 from fetcher import (
     SessionManager, DataFetcher, PriceData, parse_candles_to_numpy,
@@ -30,7 +30,7 @@ from indicators import (
     get_utc_date_key, should_reset_daily_state, warmup_if_needed,
     _normalize_samples, _prune_stale_samples, _oi_funding_gate_reason,
     calculate_gaussian_trend_numpy, calculate_ichimoku_numpy,
-    aggregate_ohlc_hourly_numpy, calculate_supertrend_numpy,
+    calculate_gaussian_45m_maps_numpy,
 )
 from state import (
     _blanket_reset_pair, _clear_all_redis_states, _redis_key_inventory, build_products_map_from_cfg,
@@ -54,7 +54,7 @@ from alerts import (
 from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key
 from elliott_alerts import run_elliott_scan
 from smc_alerts import run_smc_scan, superseded_legacy_keys
-from ema21_alerts import run_ema21_scan
+from ema21_alerts import enabled_lines as ema21_enabled_lines, run_ema21_scan
 
 _pair_eval_counter = 0
 STALE_NOTICE_COOLDOWN_SEC = 7200   # repeat a stale-candle Telegram notice at most every 2h
@@ -525,15 +525,13 @@ async def _compute_directional_cluster(prepared_tasks: List[Tuple[str, str, Dict
         buy_pct=buy_count / total, sell_pct=sell_count / total,
     ), gate_cache
 
-# Minimum 1h bars before the bias SuperTrend is trusted (ATR 5/7 is settled long before this).
-_BIAS_ST_MIN_HOURS = 30
-
 async def compute_bias_context(prepared_tasks: List[Tuple[str, str, Dict[str, Any]]], reference_time: int, parsed_cache: Optional[Dict[str, Any]] = None) -> Optional[BiasContext]:
     """Pair-universe directional-bias pre-pass. Cosmetic only: feeds the bias line
     appended to every outgoing alert this run (cfg.ENABLE_BIAS_HEADER); never gates
     or filters an alert. See BiasContext docstring for the per-pair rule
-    (any 2 of 3: 1h SuperTrend pair, 15m Ichimoku cloud + future
-    cloud colour, 15m Gaussian line colour)."""
+    (any 2 of 3: last closed 45m close vs the 45m Gaussian line, 15m Ichimoku cloud
+    + future cloud colour, 15m Gaussian line colour). The 45m vote is computed here
+    whatever ENABLE_GAUSSIAN_45M_COMMON_FILTER says."""
     parsed_cache = parsed_cache or {}
     up = down = neutral = 0
     counted = 0
@@ -549,21 +547,14 @@ async def compute_bias_context(prepared_tasks: List[Tuple[str, str, Dict[str, An
                 continue
             price = float(pd_15m.close[i15])
 
-            # ── 1) 1h SuperTrend pair (built from the 15m candles up to the last closed one) ──
-            ts_15m = normalize_timestamp_array(pd_15m.ts)[: i15 + 1]
-            h1_high, h1_low, h1_close, h1_complete = aggregate_ohlc_hourly_numpy(
-                ts_15m, pd_15m.high[: i15 + 1], pd_15m.low[: i15 + 1], pd_15m.close[: i15 + 1],
-            )
-            if not h1_complete and not cfg.BIAS_SUPERTREND_INCLUDE_FORMING_HOUR:
-                h1_high, h1_low, h1_close = h1_high[:-1], h1_low[:-1], h1_close[:-1]
-            if h1_close.size < _BIAS_ST_MIN_HOURS:
+            # ── 1) 45m Gaussian line: close of the last fully CLOSED 45m bar vs the line (colour ignored) ──
+            # Computed here whatever ENABLE_GAUSSIAN_45M_COMMON_FILTER says (the gate only fills these maps
+            # when that filter is on). Same function and same arrays as the gate, so a run that has both
+            # reads the per-process memo, not a second calculation.
+            g45_line, g45_close, g45_valid = calculate_gaussian_45m_maps_numpy(pd_15m.as_dict(), reference_time)
+            if not bool(g45_valid[i15]):
                 continue
-            st_a = float(calculate_supertrend_numpy(
-                h1_high, h1_low, h1_close,
-                cfg.BIAS_SUPERTREND_1_PERIOD, cfg.BIAS_SUPERTREND_1_FACTOR)[-1])
-            st_b = float(calculate_supertrend_numpy(
-                h1_high, h1_low, h1_close,
-                cfg.BIAS_SUPERTREND_2_PERIOD, cfg.BIAS_SUPERTREND_2_FACTOR)[-1])
+            line45, close45 = float(g45_line[i15]), float(g45_close[i15])
 
             # ── 2) 15m Ichimoku cloud + future cloud colour ──
             ichi = calculate_ichimoku_numpy(
@@ -590,26 +581,26 @@ async def compute_bias_context(prepared_tasks: List[Tuple[str, str, Dict[str, An
                 cfg.GAUSSIAN_EFFICIENCY_SMOOTH,
             )
 
-            # Missing price / SuperTrend / cloud -> the pair is skipped (not counted), never guessed.
-            if (not np.isfinite(price) or not np.isfinite(st_a) or not np.isfinite(st_b)
+            # Missing price / 45m Gaussian / cloud -> the pair is skipped (not counted), never guessed.
+            if (not np.isfinite(price) or not np.isfinite(line45) or not np.isfinite(close45)
                     or not np.isfinite(cloud_top) or not np.isfinite(cloud_bottom)):
                 continue
+
             # A Gaussian line with no direction yet is neither green nor red (no vote).
             g_dir = int(gauss['trend_dir'][i15]) if bool(gauss['valid'][i15]) else 0
 
-            # Each vote is up, down, or neither (close between the two SuperTrends,
+            # Each vote is up, down, or neither (45m close exactly on the line,
             # close inside the cloud / future cloud against the close, Gaussian flat).
             up_votes = (
-                int(price > st_a and price > st_b)
+                int(close45 > line45)
                 + int(price > cloud_top and bool(ichi['future_green'][i15]))
                 + int(g_dir == 1)
             )
             down_votes = (
-                int(price < st_a and price < st_b)
+                int(close45 < line45)
                 + int(price < cloud_bottom and bool(ichi['future_red'][i15]))
                 + int(g_dir == -1)
             )
-
             counted += 1
             if up_votes >= 2:
                 up += 1
@@ -1643,7 +1634,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     # the legacy gate stored for this candle, so it must run after the legacy evaluation. Shadow-only
     # unless EMA21_RETEST_DELIVER is on. Switch off with EMA21_RETEST_ENABLED=false.
     _ema21_stats: Dict[str, int] = {}
-    if cfg.EMA21_RETEST_ENABLED:
+    if ema21_enabled_lines():
         _ema21_stats = await run_ema21_scan(
             parsed_cache, [t[0] for t in prepared_tasks], reference_time,
             state_db, telegram_queue, logger_main,

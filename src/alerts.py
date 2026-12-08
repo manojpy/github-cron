@@ -62,7 +62,7 @@ from fetcher import (
 )
 from state import RedisStateStore, TokenBucket, _rc, candidate_snapshot
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_lines, baseline_proof_ok
-from gates import GateResult, IndicatorCache
+from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT
 import threshold_engine as engine
 
 from indicators import (
@@ -2540,7 +2540,12 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 logger_pair.warning(f"[{pair_name}] early-reversal state failed: {_er_err}", exc_info=cfg.DEBUG_MODE)
         buy_early_wick = bool(buy_early_ok and wick_or_pattern_buy)
         sell_early_wick = bool(sell_early_ok and wick_or_pattern_sell)
-
+        # Publish the early-reversal verdict for the modules that read the legacy snapshot
+        # (gates.legacy_common_wick_check). Same candle only; pure bookkeeping.
+        _snap_er = LEGACY_COMMON_SNAPSHOT.get(pair_name)
+        if _snap_er is not None and _snap_er.get("i15") == i15:
+            _snap_er["early_buy"] = bool(buy_early_ok)
+            _snap_er["early_sell"] = bool(sell_early_ok)
         hist_curr = hist_rma[i15]
         hist_m1 = hist_rma[i15 - 1] if i15 >= 1 else 0.0
         hist_m2 = hist_rma[i15 - 2] if i15 >= 2 else 0.0

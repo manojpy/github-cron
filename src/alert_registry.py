@@ -67,6 +67,9 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("cirrus_cross_", "Confluence"),
     ("elliott_", "Elliott Wave"),
     ("ema21_retest_", "21 EMA Retest"),
+    ("vwap_retest_", "VWAP Retest"),
+    ("flow_retest_", "Dynamic Flow Retest"),
+    ("cirrus_retest_", "Cirrus Retest"),
     ("smc_ob_reversal_", "SMC OB Reversal"),
     ("smc_eq_cross_", "SMC EQ Cross"),
     ("smc_choch_internal_", "SMC CHoCH Internal"),
@@ -227,7 +230,7 @@ def _build() -> Dict[str, AlertSpec]:
 
 REGISTRY: Dict[str, AlertSpec] = _build()
 
-# ── Elliott Wave keys ────────────────────────────────────────────────────
+# ── Elliott Wave keys ───���────────────────────────────────────────────────
 # Deliberately NOT part of REGISTRY / ALERT_KEYS / BUY_ALERT_KEYS / SELL_ALERT_KEYS /
 # ALERT_DEFINITIONS: those drive the legacy per-pair evaluation, state reset and
 # validation loops, and Elliott alerts are evaluated by their own module
@@ -302,6 +305,12 @@ _SMC_ROWS: List[Tuple[str, str, str, str]] = [
 _EMA21_ROWS: List[Tuple[str, str, str, str]] = [
     ("ema21_retest_buy", BUY, "21 EMA Retest", "EMA21_RETEST_BUY_ENABLED"),
     ("ema21_retest_sell", SELL, "21 EMA Retest", "EMA21_RETEST_SELL_ENABLED"),
+    ("vwap_retest_buy", BUY, "VWAP Retest", "VWAP_RETEST_ENABLED"),
+    ("vwap_retest_sell", SELL, "VWAP Retest", "VWAP_RETEST_ENABLED"),
+    ("flow_retest_buy", BUY, "Dynamic Flow Retest", "DYNAMIC_FLOW_RETEST_ENABLED"),
+    ("flow_retest_sell", SELL, "Dynamic Flow Retest", "DYNAMIC_FLOW_RETEST_ENABLED"),
+    ("cirrus_retest_buy", BUY, "Cirrus Retest", "CIRRUS_RETEST_ENABLED"),
+    ("cirrus_retest_sell", SELL, "Cirrus Retest", "CIRRUS_RETEST_ENABLED"),
 ]
 SMC_REGISTRY: Dict[str, AlertSpec] = {
     k: AlertSpec(key=k, family=fam, display_name=pretty_alert(k), direction=d,

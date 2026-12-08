@@ -43,6 +43,7 @@ from alerts import (
 )
 from bot_config import cfg, format_ist_time, json_dumps, logger
 from fetcher import PriceData, detect_reversal_candle_pattern, get_last_closed_index_from_array
+from gates import passes_legacy_common_wick
 from indicators import (
     _pine_swings, calculate_adx_core, calculate_atr_rma, calculate_gaussian_trend_numpy,
     calculate_pine_order_blocks, calculate_rsi_core, calculate_smc_structure, ema_loop_pine,
@@ -60,7 +61,7 @@ INTERVAL_MIN = 15
 SMC_FEATURE_VERSION = "smc3"
 _FAMILY_TITLE = {
     "ob": "Order Block", "eq": "Equilibrium", "choch_internal": "CHoCH internal",
-    "choch_swing": "CHoCH swing", "choch_fvg": "CHoCH + FVG rejection",
+    "choch_swing": "CHoCH swing", "choch_fvg": "CHOCH FVG BOUNCE",
     "choch_immediate": "CHoCH immediate reversal",
     "sweep": "Liquidity sweep", "reversal": "Reversal candle",
     "div_rsi": "RSI divergence (early)", "div_rsi_strong": "RSI divergence (confirmed)",
@@ -264,6 +265,19 @@ def superseded_legacy_keys() -> set:
             continue
         out.add(spec.key)
     return out
+
+def legacy_gate_for(parsed_cache: Dict[str, Tuple[Any, Any, Any]], pair: str, s: SmcSignal
+                    ) -> Tuple[bool, str, Dict[str, Any]]:
+    """(ok, reason, detail) of the shared legacy common + wick + 45m Gaussian gate for the candle
+    this signal fired on. Fails closed when the candle or its snapshot is not there."""
+    pd_15m = (parsed_cache.get(pair) or (None, None, None))[0]
+    if pd_15m is None or len(pd_15m) == 0:
+        return False, "gate_unavailable", {"state": "unavailable"}
+    idx = int(np.searchsorted(pd_15m.ts, int(s.ts)))
+    if idx >= len(pd_15m) or int(pd_15m.ts[idx]) != int(s.ts):
+        return False, "gate_unavailable", {"state": "unavailable"}
+    return passes_legacy_common_wick(pair, "buy" if s.direction == "buy" else "sell", pd_15m, idx,
+                                     allow_early=bool(cfg.SMC_LEGACY_GATE_ALLOW_EARLY))
 
 
 def scan_pair(pair: str, pd_15m: Any, reference_time: int, params: SmcParams
@@ -689,8 +703,14 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
     deliverable: List[Tuple[str, SmcSignal, Dict[str, Any]]] = []
     for pair, s, m in cands:
         eid = _eid(pair, s)
+        gate_ok, gate_why = True, ""
+        if s.deliverable and cfg.SMC_RESPECT_LEGACY_GATE:
+            gate_ok, gate_why, gate_det = legacy_gate_for(parsed_cache, pair, s)
+            m["legacy_gate"] = {"ok": bool(gate_ok), "reason": gate_why or None, **gate_det}
         if not s.deliverable:
             why_not[eid] = "shadow_only_subsequent" if s.touch == "subsequent" else "shadow_only"
+        elif not gate_ok:
+            why_not[eid] = f"legacy_gate:{gate_why}"
         elif not deliver_enabled(s.family):
             why_not[eid] = "delivery_off_family"
         elif not can_send:
