@@ -230,7 +230,7 @@ def _build() -> Dict[str, AlertSpec]:
 
 REGISTRY: Dict[str, AlertSpec] = _build()
 
-# ── Elliott Wave keys ───���────────────────────────────────────────────────
+# ── Elliott Wave keys ───────────────────────────────────────────────────
 # Deliberately NOT part of REGISTRY / ALERT_KEYS / BUY_ALERT_KEYS / SELL_ALERT_KEYS /
 # ALERT_DEFINITIONS: those drive the legacy per-pair evaluation, state reset and
 # validation loops, and Elliott alerts are evaluated by their own module
