@@ -39,7 +39,8 @@ import numpy as np
 import smc_context as cx
 from alert_registry import get_spec, is_elliott_key, is_smc_key
 from alerts import (
-    DIVIDER, _format_bias_header, _format_price, escape_markdown_v2, queue_failed_alert,
+    DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
+    queue_failed_alert,
 )
 from bot_config import cfg, format_ist_time, json_dumps, logger
 from fetcher import PriceData, detect_reversal_candle_pattern, get_last_closed_index_from_array
@@ -470,13 +471,14 @@ async def _claim_resolved(sdb: RedisStateStore, names: List[str], ttl: int,
 
 # ── shadow rows ───────────────────────────────────────────────────────────
 def _row_context(pair: str, s: SmcSignal, disp: str, meta: Dict[str, Any],
-                 delivered: bool) -> Dict[str, Any]:
+                 delivered: bool, recorded: bool = False) -> Dict[str, Any]:
     ctx: Dict[str, Any] = {
         "feature_version": SMC_FEATURE_VERSION,
         "smc": True,
         "smc_family": s.family,
         "smc_disposition": disp,
         "smc_delivered": bool(delivered),
+        "smc_recorded": bool(recorded),
         "smc_tier": s.tier,
         "smc_scope": s.scope,
         "smc_touch": s.touch,
@@ -536,6 +538,68 @@ async def _write_rows(sdb: RedisStateStore, rows: List[Tuple[str, str, int]]) ->
         logger.warning(f"SMC pending-row pipeline failed ({len(rows)} row(s)): {exc!r}")
         return False
 
+# ── Recorded rows (SMC_WRITE_RECORDED_TRADES) ─────────────────────────────
+def recording_on() -> bool:
+    """Recorded rows are written only when asked for AND the store would accept them
+    (record_pending_outcome returns without writing when ENABLE_WIN_RATE_FILTER is off)."""
+    return bool(cfg.SMC_WRITE_RECORDED_TRADES and cfg.ENABLE_WIN_RATE_FILTER)
+
+
+async def one_trade_verdicts(sdb: RedisStateStore, items: List[Tuple[str, str, str, str, int]],
+                             log: logging.Logger) -> Dict[str, Tuple[str, Optional[Dict[str, Any]]]]:
+    """eid -> ('RECORDED' | 'IGNORED' | 'COOLDOWN', detail) for signals about to be sent.
+    items = (eid, pair, alert_key, direction, ts) in delivery order. Empty when recording is off.
+    One trade per pair across sources: the store's verdict first, then the batch rule (the first
+    RECORDED signal of a pair takes its slot; a later one in the same run is IGNORED). Fails open."""
+    out: Dict[str, Tuple[str, Optional[Dict[str, Any]]]] = {}
+    if not recording_on():
+        return out
+    taken: Dict[str, Dict[str, Any]] = {}
+    for eid, pair, key, direction, ts in items:
+        if pair in taken:
+            out[eid] = ("IGNORED", dict(taken[pair]))
+            continue
+        try:
+            state, detail = await sdb.pair_record_state(pair, int(ts), direction)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(f"[{pair}] one-trade check failed (recording normally): {exc!r}")
+            state, detail = "RECORDED", None
+        out[eid] = (state, detail)
+        if state == "RECORDED":
+            taken[pair] = {"pair": pair, "alert_key": key, "direction": direction, "entry_ts": int(ts)}
+    return out
+
+
+async def write_recorded(sdb: RedisStateStore, kws: List[Dict[str, Any]], log: logging.Logger) -> List[int]:
+    """Write Recorded rows (RedisStateStore.record_pending_outcome). Returns the indexes whose
+    write FAILED. The write is a plain SET on a deterministic key, so a retry is idempotent."""
+    failed: List[int] = []
+    for i, kw in enumerate(kws):
+        try:
+            ok = await sdb.record_pending_outcome(**kw)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.error(f"[{kw.get('pair')}] Recorded row raised: {exc!r}")
+            ok = False
+        if not ok:
+            failed.append(i)
+    return failed
+
+
+def _recorded_kwargs(pair: str, s: SmcSignal, meta: Dict[str, Any]) -> Dict[str, Any]:
+    """record_pending_outcome kwargs. The tier rank (0-3 of 3.0) sits in the score fields because
+    the store drops a row without them; it is NOT a confluence score, and every legacy reader
+    skips SMC keys."""
+    return {
+        "pair": pair, "alert_key": s.key, "direction": s.direction,
+        "entry_ts": int(s.ts), "entry_price": float(s.price),
+        "confluence_score": float(TIER_RANK.get(s.tier, 0)), "confluence_total": 3.0,
+        "context": _row_context(pair, s, "delivered", meta, True, recorded=True),
+    }
+
 
 # ── message ───────────────────────────────────────────────────────────────
 def _px(x: float) -> str:
@@ -545,8 +609,8 @@ def _px(x: float) -> str:
 def _hm(ts: int) -> str:
     return format_ist_time(int(ts), "%H:%M IST")
 
-
-def _signal_block(pair: str, s: SmcSignal, meta: Dict[str, Any], now: int) -> str:
+def _signal_block(pair: str, s: SmcSignal, meta: Dict[str, Any], now: int,
+                  record_line: Optional[str] = None) -> str:
     """One alert block: the trigger and its price-action reason first, context lines last
     (informational, never a recommendation)."""
     e = escape_markdown_v2
@@ -580,6 +644,8 @@ def _signal_block(pair: str, s: SmcSignal, meta: Dict[str, Any], now: int) -> st
         lines.append(e(f"🧠 Structure: {s.scope.capitalize()} {dirword}"))
     lines.append(e(f"Event {_hm(s.event_ts)} · confirmed {_hm(s.ts)}"))
     lines.append(e(f"ID {s.key} · {s.setup_id}"))
+    if record_line:
+        lines.append(e(record_line))
     ctx_lines = cx.telegram_lines(meta) if (cfg.SMC_CTX_TELEGRAM and meta.get("version")) else []
     if ctx_lines:
         lines.append(e("📊 " + ctx_lines[0]))
@@ -588,12 +654,13 @@ def _signal_block(pair: str, s: SmcSignal, meta: Dict[str, Any], now: int) -> st
         lines.append(e("📊 Trend indicators: context only"))
     return "\n".join(lines)
 
-
 def format_smc_message(items: List[Tuple[str, SmcSignal, Dict[str, Any]]],
-                       bias_context: Optional[Any] = None, now: Optional[int] = None) -> str:
+                       bias_context: Optional[Any] = None, now: Optional[int] = None,
+                       record_lines: Optional[Dict[str, str]] = None) -> str:
     e = escape_markdown_v2
     now = int(time.time()) if now is None else int(now)
-    body = "\n\n".join(_signal_block(p, s, m, now) for p, s, m in items)
+    record_lines = record_lines or {}
+    body = "\n\n".join(_signal_block(p, s, m, now, record_lines.get(_eid(p, s))) for p, s, m in items)
     ts = max(int(s.ts) for _, s, _ in items)
     foot = (f"📆  {e(format_ist_time(ts, '%d-%m-%Y'))}{' ' * 24}"
             f"⏰ {e(format_ist_time(ts, '%H:%M IST'))}")
@@ -604,12 +671,11 @@ def format_smc_message(items: List[Tuple[str, SmcSignal, Dict[str, Any]]],
     return f"{body}\n" + "\n".join(tail)
 
 
-# ── run-level entry point ─────────────────────────────────────────────────
+# ─ run-level entry point ─────────────────────────────────────────────────
 def _new_stats() -> Dict[str, int]:
     return {"pairs": 0, "signals": 0, "delivered": 0, "shadowed": 0, "duplicates": 0,
             "late": 0, "over_cap": 0, "pair_capped": 0, "family_capped": 0,
-            "short_history": 0, "errors": 0, "smt_skipped": 0}
-
+            "short_history": 0, "errors": 0, "smt_skipped": 0, "recorded": 0, "record_blocked": 0}
 
 async def run_smc_scan(
     parsed_cache: Dict[str, Tuple[Any, Any, Any]],
@@ -704,7 +770,7 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
     for pair, s, m in cands:
         eid = _eid(pair, s)
         gate_ok, gate_why = True, ""
-        if s.deliverable and cfg.SMC_RESPECT_LEGACY_GATE:
+        if s.deliverable:
             gate_ok, gate_why, gate_det = legacy_gate_for(parsed_cache, pair, s)
             m["legacy_gate"] = {"ok": bool(gate_ok), "reason": gate_why or None, **gate_det}
         if not s.deliverable:
@@ -769,9 +835,11 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
         stats["over_cap"] += 1
 
     delivered_ids: set = set()
+    recorded_ids: set = set()
+    disp_over: Dict[str, str] = {}
     if selected:
-        delivered_ids = await _deliver(selected, reference_time, sdb, tg, log, stats,
-                                       why_not, releases, bias_context)
+        delivered_ids, recorded_ids, disp_over = await _deliver(
+            selected, reference_time, sdb, tg, log, stats, why_not, releases, bias_context)
 
     # ── shadow rows: every non-duplicate signal, once per identity ──
     to_shadow: List[Tuple[str, SmcSignal, Dict[str, Any], str, bool]] = []
@@ -779,8 +847,10 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
         eid = _eid(pair, s)
         if eid in duplicates and eid not in delivered_ids:
             continue
+        if eid in recorded_ids:
+            continue                      # has a Recorded row: not shadowed as well
         if eid in delivered_ids:
-            to_shadow.append((pair, s, m, "delivered", True))
+            to_shadow.append((pair, s, m, disp_over.get(eid, "delivered"), True))
         else:
             to_shadow.append((pair, s, m, why_not.get(eid, "not_delivered"), False))
     if to_shadow and cfg.ENABLE_BRAIN:
@@ -805,18 +875,26 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
     if stats["signals"] or stats["errors"]:
         log.info(
             f"🧩 SMC: signals={stats['signals']} delivered={stats['delivered']} "
+            f"recorded={stats['recorded']} not_recorded={stats['record_blocked']} "
             f"shadowed={stats['shadowed']} duplicates={stats['duplicates']} late={stats['late']} "
             f"over_cap={stats['over_cap']} pair_capped={stats['pair_capped']} "
             f"family_capped={stats['family_capped']} errors={stats['errors']}")
     return stats
 
-
 async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, releases,
-                   bias_context) -> set:
-    """ONE Telegram message for the selected signals. A failed send is parked in the DLQ
-    (no outcome rows are owed: SMC rows are written by the shadow step, claim-guarded); if
-    even that fails the delivery claims are released so the next run can retry."""
-    message = format_smc_message(selected, bias_context)
+                   bias_context) -> Tuple[set, set, Dict[str, str]]:
+    """ONE Telegram message for the selected signals, then (SMC_WRITE_RECORDED_TRADES) a Recorded
+    row for each signal the one-trade rule allows. Returns (delivered ids, ids that have a
+    Recorded row or owe one through the DLQ, reason for each delivered-but-not-recorded id).
+    A failed send is parked in the DLQ together with the rows it owes; if even that fails the
+    delivery claims are released so the next run can retry."""
+    rec_state = await one_trade_verdicts(
+        sdb, [(_eid(p, s), p, s.key, s.direction, int(s.ts)) for p, s, _m in selected], log)
+    recordable = [(p, s, m) for p, s, m in selected
+                  if rec_state.get(_eid(p, s), ("", None))[0] == "RECORDED"]
+    record_lines = {eid: _record_status_line(*st) for eid, st in rec_state.items()}
+    message = format_smc_message(selected, bias_context, record_lines=record_lines)
+    kws = [_recorded_kwargs(p, s, m) for p, s, m in recordable]
     sent = False
     try:
         sent = bool(await tg.send(message))
@@ -825,21 +903,36 @@ async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, relea
     except Exception as exc:
         log.error(f"SMC Telegram send raised: {exc!r}")
     ids = {_eid(p, s) for p, s, _m in selected}
+    disp_over: Dict[str, str] = {}
+    for eid, (state, _det) in rec_state.items():
+        if state != "RECORDED":
+            disp_over[eid] = f"delivered_not_recorded:{state.lower()}"
+            stats["record_blocked"] += 1
     if sent:
         stats["delivered"] += len(selected)
-        return ids
+        failed = await write_recorded(sdb, kws, log)
+        recorded: set = set()
+        for i, (p, s, _m) in enumerate(recordable):
+            if i in failed:
+                disp_over[_eid(p, s)] = "delivered_record_failed"
+                stats["errors"] += 1
+                log.error(f"[{p}] SMC alert sent but its Recorded row could not be written: {s.key} @ {int(s.ts)}")
+            else:
+                recorded.add(_eid(p, s))
+                stats["recorded"] += 1
+        return ids, recorded, disp_over
     queued = await queue_failed_alert(sdb, "SMC", message, int(reference_time), [], "smc", log,
-                                      outcomes=[])
+                                      outcomes=kws)
     if queued:
         for eid in ids:
             why_not[eid] = "send_failed_queued"
-        return ids                       # delivery is owed and replayed; the claims stay
+        # delivery is owed and replayed (with the Recorded rows it owes); the claims stay
+        return ids, {_eid(p, s) for p, s, _m in recordable}, disp_over
     for p, s, _m in selected:
         releases.append(f"smcd:{_eid(p, s)}")
         why_not[_eid(p, s)] = "send_failed"
     stats["errors"] += 1
-    return set()
-
+    return set(), set(), {}
 
 async def _record_shadows(sdb, items, log, stats, ttl) -> List[str]:
     """Claim (smcs:) then write one SHADOW_PENDING row per identity, with a per-family open

@@ -52,7 +52,8 @@ from alert_registry import (
     registry_problems as _registry_problems,
     resolve_alert_config_path as _registry_resolve_config_path,
     is_elliott_key,
-)
+    is_smc_key,
+) 
 from fetcher import (
     PriceData, DataFetcher, SessionManager, compute_backoff, validate_indicator_values,
     CandleSnapshot, cross_check_15m_against_5m,
@@ -901,6 +902,8 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"gaussian_cross_sell","title":"〰️🔴 Gaussian Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price lost Gaussian line'}","requires":["gaussian_cross"]},
     {"key":"cirrus_cross_buy","title":"☁️🟢 Cirrus Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('cirrus_cross_reason') or 'Close crossed above the top Cirrus line'}","requires":["cirrus_cross"]},
     {"key":"cirrus_cross_sell","title":"☁️🔴 Cirrus Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('cirrus_cross_reason') or 'Close crossed below the bottom Cirrus line'}","requires":["cirrus_cross"]},
+    {"key":"pullback_confirm_buy","title":"↩️🟢 Pullback Trigger BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle high broken'}","requires":[]},
+    {"key":"pullback_confirm_sell","title":"↩️🔴 Pullback Trigger SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle low broken'}","requires":[]},
     {"key":"equilibrium_cross_up","title":"⚖️🟢 Equilibrium Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Equilibrium {ctx.get('equilibrium_curr',0) or 0:.2f} | PPO {ppo.get('curr',0):.2f} RSI {rsi.get('curr',0):.1f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":[]},
     {"key":"equilibrium_cross_down","title":"⚖️🔴 Equilibrium Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Equilibrium {ctx.get('equilibrium_curr',0) or 0:.2f} | PPO {ppo.get('curr',0):.2f} RSI {rsi.get('curr',0):.1f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":[]},
 ]
@@ -1078,6 +1081,12 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
 
     # ── Cirrus Cloud line crossover ──
     for k, ok_key in ((AlertKey.CIRRUS_CROSS_BUY, "cirrus_cross_buy"), (AlertKey.CIRRUS_CROSS_SELL, "cirrus_cross_sell")):
+        rk = ALERT_KEYS.get(k)
+        if rk and conditional_states.get(rk, False) and not context.get(ok_key):
+            resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
+
+    # ── Pullback trigger confirmation ──
+    for k, ok_key in ((AlertKey.PULLBACK_CONFIRM_BUY, "pullback_confirm_buy"), (AlertKey.PULLBACK_CONFIRM_SELL, "pullback_confirm_sell")):
         rk = ALERT_KEYS.get(k)
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
@@ -1396,7 +1405,8 @@ async def send_trade_close_notices(sdb: RedisStateStore, telegram_queue: Telegra
     lines = ["🎯 Trade updates"]
     for e in events[:30]:
         side = "BUY" if e["direction"] == "buy" else "SELL"
-        src_txt = f"{e['source']} · Elliott" if e.get("elliott") else str(e["source"])
+        src_txt = (f"{e['source']} · Elliott" if e.get("elliott")
+                   else f"{e['source']} · SMC" if e.get("smc") else str(e["source"]))
         if e["reason"] == "horizon":
             _pct = e.get("pct")
             _pct_txt = f", {_pct:+.2f}% at close" if isinstance(_pct, (int, float)) else ""
@@ -1510,9 +1520,9 @@ async def send_open_trades_notice(
         # Same confluence suffix as the live alerts: " - (22.5/29) 78%".
         # Rows without a stored total show no suffix rather than "(0)".
         _tot = t.get("confluence_total") or 0.0
-        score_str = _fmt_score(t.get("confluence_score"), _tot) if _tot > 0 else ""
-        src_str = " · Elliott" if is_elliott_key(str(t["alert_key"])) else ""
-
+        _is_smc_row = is_smc_key(str(t["alert_key"]))
+        score_str = _fmt_score(t.get("confluence_score"), _tot) if (_tot > 0 and not _is_smc_row) else ""
+        src_str = " · Elliott" if is_elliott_key(str(t["alert_key"])) else " · SMC" if _is_smc_row else ""
         lines.append(f"{icon} {t['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Trade open since {format_ist_time(t['entry_ts'], '%H:%M')} IST{src_str}")
         lines.append(DIVIDER)
@@ -1615,10 +1625,11 @@ async def send_shadow_alert_notice(
         else:
             price_str = f"${price:.4f}"
         _tot = e.get("total") or 0.0
-        score_str = _fmt_score(e.get("score"), _tot) if _tot > 0 else ""
+        _is_smc_row = is_smc_key(str(e["alert_key"]))
+        score_str = _fmt_score(e.get("score"), _tot) if (_tot > 0 and not _is_smc_row) else ""
         raw = str(e.get("reason") or "")
         why = _SHADOW_REASON_TEXT.get(raw) or raw.replace("rejected:", "rejected - ").replace("_", " ") or "shadow-tracked"
-        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else ""
+        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else " �� SMC" if _is_smc_row else ""
         lines.append(f"{icon} {e['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Why: {why}{src_str} · {format_ist_time(int(e['entry_ts']), '%H:%M')} IST candle")
         lines.append(DIVIDER)
@@ -2285,6 +2296,77 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
         queued += 1
     return queued
 
+async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger) -> int:
+    """Prompt heads-up on the close of a pullback TRIGGER candle (see _pullback_trigger_at).
+    Not an entry and never recorded: it names the level whose break (within PBT_CONFIRM_BARS
+    candles, with the legacy common gate and the wick-or-reversal test) produces the real
+    pullback_confirm_* alert, and the level that voids it. Same queue, claim and open-trade rules
+    as the WATCH; flush_pullback_watch() sends the entries together after the real alerts."""
+    if not cfg.PBT_SEND_TRIGGER or cfg.DRY_RUN_MODE:
+        return 0
+    if not sdb or sdb.degraded:
+        return 0
+    if not (context.get("pbt_trigger_buy") or context.get("pbt_trigger_sell")):
+        return 0
+    if cfg.ENABLE_SINGLE_ACTIVE_TRADE and cfg.ENABLE_WIN_RATE_FILTER:
+        _open = await sdb.get_active_trade(gr.pair_name)
+        if _open:
+            for _s in ("buy", "sell"):
+                if context.get(f"pbt_trigger_{_s}"):
+                    await _log_watch_suppressed(sdb, gr.pair_name, context, _open, int(gr.ts_curr), logger_pair, side=_s)
+            return 0
+    queued = 0
+    for side in ("buy", "sell"):
+        info = context.get(f"pbt_trigger_{side}")
+        if not info:
+            continue
+        if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
+            break      # no claim taken, so the trigger is offered again next run (while it is still the newest candle)
+        level, stop = info.get("level"), info.get("stop_level")
+        if (isinstance(level, bool) or isinstance(stop, bool)
+                or not isinstance(level, (int, float)) or not isinstance(stop, (int, float))
+                or not np.isfinite(level) or not np.isfinite(stop) or level <= 0 or stop <= 0):
+            logger_pair.warning(f"[{gr.pair_name}] pullback {side.upper()} trigger not sent: bad levels {level!r}/{stop!r}")
+            continue
+        dedup_key = f"pbtrig_{side}_{info.get('ts')}"
+        claim = await sdb.claim_recent_alert(
+            gr.pair_name, dedup_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC),
+        )
+        if claim is not True:
+            continue
+        is_buy = side == "buy"
+        word = "BUY" if is_buy else "SELL"
+        trend = "uptrend" if is_buy else "downtrend"
+        if info.get("kind") == "negates_prev":
+            shape = ("closed above the previous red candle's high" if is_buy
+                     else "closed below the previous green candle's low")
+        else:
+            shape = "is a strong " + ("bullish" if is_buy else "bearish") + " reversal candle"
+        n = int(cfg.PBT_CONFIRM_BARS)
+        by_high = str(cfg.PBT_BREAK_BY) == "high"
+        lines = [
+            f"↩️ {gr.pair_name} — {word} PULLBACK TRIGGER (heads-up, not an entry yet)",
+            f"Deep pullback in the {trend} ({info.get('retrace', 0) * 100:.0f}% of the last leg, {info.get('depth_atr', 0):.1f} ATR); the trigger candle {shape}.",
+            f"Entry only if one of the next {n} candle{'s' if n > 1 else ''} " + (
+                f"{'trades above' if by_high else 'closes above'} {_fmt_level(level)}" if is_buy
+                else f"{'trades below' if by_high else 'closes below'} {_fmt_level(level)}")
+            + " and passes the common-relaxed gate with a strong / low-wick candle.",
+            f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(stop)}. Price {_format_price(gr.close_curr)}",
+        ]
+        if cfg.ENABLE_WIN_RATE_FILTER:
+            _cd_hit = await sdb.in_trade_cooldown(gr.pair_name, int(gr.ts_curr), direction=side)
+            if _cd_hit is not None:
+                lines.append(
+                    "⏸ Cooldown — recording paused until the "
+                    f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
+        lines.append(f"⏰ {format_ist_time(gr.ts_curr, '%d-%m-%Y %H:%M IST')}")
+        _PULLBACK_WATCH_QUEUE.append(
+            (gr.pair_name, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines),
+             side, int(gr.ts_curr))
+        )
+        queued += 1
+    return queued
+
 async def _log_watch_suppressed(sdb: RedisStateStore, pair: str, context: Dict[str, Any],
                                 open_trade: Dict[str, Any], ts: int, logger_pair: logging.Logger,
                                 side: Optional[str] = None) -> None:
@@ -2657,6 +2739,21 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             elif cirrus_cross_sell:
                 cirrus_cross_reason = f"Close crossed below the bottom Cirrus line (cloud red, {cfg.CIRRUS_CROSS_TF})"
 
+        pullback_confirm_buy, pullback_confirm_sell = False, False
+        pullback_confirm_reason = None
+        if cfg.ENABLE_PULLBACK_CONFIRM_ALERT:
+            pullback_confirm_buy = bool(buy_common_relaxed_wick and gr.pbt_confirm_buy)
+            pullback_confirm_sell = bool(sell_common_relaxed_wick and gr.pbt_confirm_sell)
+            _pbc = gr.pbt_confirm_buy if pullback_confirm_buy else gr.pbt_confirm_sell if pullback_confirm_sell else None
+            if _pbc:
+                _pbc_buy = bool(_pbc.get("is_buy"))
+                pullback_confirm_reason = (
+                    f"Trigger candle {format_ist_time(_pbc['ts'], '%H:%M')} "
+                    f"({'closed above the previous red candle high' if _pbc.get('kind') == 'negates_prev' and _pbc_buy else 'closed below the previous green candle low' if _pbc.get('kind') == 'negates_prev' else 'strong reversal candle'}) "
+                    f"after a {_pbc.get('retrace', 0) * 100:.0f}% / {_pbc.get('depth_atr', 0):.1f} ATR pullback; "
+                    f"its {'high' if _pbc_buy else 'low'} {_fmt_level(_pbc['level'])} broken {_pbc.get('bars_after')} candle(s) later "
+                    f"(void beyond {_fmt_level(_pbc['stop_level'])})")
+
         fib_reversal_buy, fib_reversal_sell = False, False
         fib_reversal_reason = None
         fib_reversal_votes_buy = fib_reversal_votes_sell = None
@@ -2783,6 +2880,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             "gaussian_cross_reason": gaussian_cross_reason,
             "cirrus_cross_buy": cirrus_cross_buy, "cirrus_cross_sell": cirrus_cross_sell,
             "cirrus_cross_reason": cirrus_cross_reason,
+            "pullback_confirm_buy": pullback_confirm_buy, "pullback_confirm_sell": pullback_confirm_sell,
+            "pullback_confirm_reason": pullback_confirm_reason,
+            "pbt_trigger_buy": gr.pbt_trigger_buy, "pbt_trigger_sell": gr.pbt_trigger_sell,
         }
         context["pullback_state_buy"] = context["pullback_state_sell"] = "none"
         context["pullback_info_buy"] = context["pullback_info_sell"] = {}
@@ -2842,7 +2942,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 skip = True
             elif "tl_retest" in requires and not cfg.ENABLE_TL_RETEST_ALERT:
                 skip = True
-            elif "vwap" in requires and not vwap_available:
+            elif "vwap" in requires and not (vwap_available and cfg.ENABLE_VWAP_CROSS_ALERT):
                 skip = True
             elif "ppo_alerts" in requires and not cfg.ENABLE_PPO_ALERTS:
                 skip = True
@@ -2882,7 +2982,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         _CROSS_HANDLERS: Dict[str, Dict[str, Any]] = {
             "vwap": {
                 "keys": {"vwap_up", "vwap_down"},
-                "enabled": vwap_available,
+                "enabled": vwap_available and cfg.ENABLE_VWAP_CROSS_ALERT,
                 "validator": validate_vwap_cross,
                 "ctx_args": ("close_prev", "close_curr", "vwap_prev", "vwap_curr"),
             },
@@ -2936,8 +3036,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 momentum_cross_exception = (alert_key == "momentum_cross_buy" and momentum_cross_buy)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_buy" and gaussian_cross_buy)
                 cirrus_cross_exception = (alert_key == "cirrus_cross_buy" and cirrus_cross_buy)
+                pullback_confirm_exception = (alert_key == "pullback_confirm_buy" and pullback_confirm_buy)
                 fib_reversal_exception = (alert_key == "fib_reversal_buy" and fib_reversal_buy)
-                if not (is_valid_for_buy or reversal_bullish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or fib_reversal_exception):
+                if not (is_valid_for_buy or reversal_bullish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or pullback_confirm_exception or fib_reversal_exception):
                     if cfg.DEBUG_MODE:
                         logger_pair.debug(f"Skipping {alert_key}: not valid for buy (wick/body fail, no reversal pattern)")
                     continue
@@ -2955,8 +3056,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 momentum_cross_exception = (alert_key == "momentum_cross_sell" and momentum_cross_sell)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_sell" and gaussian_cross_sell)
                 cirrus_cross_exception = (alert_key == "cirrus_cross_sell" and cirrus_cross_sell)
+                pullback_confirm_exception = (alert_key == "pullback_confirm_sell" and pullback_confirm_sell)
                 fib_reversal_exception = (alert_key == "fib_reversal_sell" and fib_reversal_sell)
-                if not (is_valid_for_sell or reversal_bearish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or fib_reversal_exception):
+                if not (is_valid_for_sell or reversal_bearish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or pullback_confirm_exception or fib_reversal_exception):
                     if cfg.DEBUG_MODE:
                         logger_pair.debug(f"Skipping {alert_key}: not valid for sell (wick/body fail, no reversal pattern)")
                     continue
@@ -5049,8 +5151,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             f"(adx_ok={adx_ok} [{adx_val:.1f} vs {adx_adaptive_threshold:.1f}], "
                             f"rvol_ok={rvol_ok})"
                         )
-       
-            if cfg.ENABLE_VWAP and vwap_available:
+    
+            if cfg.ENABLE_VWAP and cfg.ENABLE_VWAP_CROSS_ALERT and vwap_available:
                 if close_prev <= vwap_prev and close_curr > vwap_curr and not buy_common:
                     if not base_buy_trend:
                         reasons.append("VWAP up-cross blocked: base_buy_trend=False")

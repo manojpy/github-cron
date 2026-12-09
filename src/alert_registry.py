@@ -65,6 +65,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("momentum_cross_", "Confluence"),
     ("gaussian_cross_", "Confluence"),
     ("cirrus_cross_", "Confluence"),
+    ("pullback_confirm_", "Pullback Trigger"),
     ("elliott_", "Elliott Wave"),
     ("ema21_retest_", "21 EMA Retest"),
     ("vwap_retest_", "VWAP Retest"),
@@ -144,8 +145,8 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("rsi_ema5_up", BUY, "Trend continuation", "ENABLE_RSI_ALERTS"),
     ("rsi_ema5_down", SELL, "Trend continuation", "ENABLE_RSI_ALERTS"),
 
-    ("vwap_up", BUY, "VWAP", "ENABLE_VWAP"),
-    ("vwap_down", SELL, "VWAP", "ENABLE_VWAP"),
+    ("vwap_up", BUY, "VWAP", "ENABLE_VWAP_CROSS_ALERT"),
+    ("vwap_down", SELL, "VWAP", "ENABLE_VWAP_CROSS_ALERT"),
 
     ("cloud_cross_up", BUY, "Pattern", "ENABLE_CLOUD_CROSS_ALERT"),
     ("cloud_cross_down", SELL, "Pattern", "ENABLE_CLOUD_CROSS_ALERT"),
@@ -203,6 +204,9 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
 
     ("cirrus_cross_buy", BUY, "Confluence", "ENABLE_CIRRUS_CROSS_ALERT"),
     ("cirrus_cross_sell", SELL, "Confluence", "ENABLE_CIRRUS_CROSS_ALERT"),
+
+    ("pullback_confirm_buy", BUY, "Pullback Trigger", "ENABLE_PULLBACK_CONFIRM_ALERT"),
+    ("pullback_confirm_sell", SELL, "Pullback Trigger", "ENABLE_PULLBACK_CONFIRM_ALERT"),
 
     ("equilibrium_cross_up", BUY, "Pattern", "ENABLE_EQUILIBRIUM_CROSS"),
     ("equilibrium_cross_down", SELL, "Pattern", "ENABLE_EQUILIBRIUM_CROSS"),

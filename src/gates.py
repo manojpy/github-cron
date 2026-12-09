@@ -20,6 +20,7 @@ from indicators import (
     get_adaptive_cpr_threshold, _order_block_gate_reason,
     _oi_funding_gate_reason, get_adaptive_adx_threshold_smoothed, _get_smoothed_pctl,
     _choch_gate_reason, _trendline_events, calculate_smc_equilibrium,
+    _pullback_trigger_scan,
 )
 
 # Per-run, per-pair record of the legacy "relaxed common" gate, written by _eval_gate
@@ -276,6 +277,12 @@ class GateResult:
     # -- EARLY_REVERSAL_MODE: relaxed trend gate was ON within EARLY_REVERSAL_TREND_MEMORY_BARS candles --
     early_trend_buy: bool = False
     early_trend_sell: bool = False
+    # -- Pullback trigger (PBT_*): fresh = this candle is a trigger candle; confirm = a trigger 1..PBT_CONFIRM_BARS
+    #    candles ago whose level this candle breaks. Dict (levels, kind, retrace) or None. --
+    pbt_trigger_buy: Optional[Dict[str, Any]] = None
+    pbt_trigger_sell: Optional[Dict[str, Any]] = None
+    pbt_confirm_buy: Optional[Dict[str, Any]] = None
+    pbt_confirm_sell: Optional[Dict[str, Any]] = None
 
     # -- Auto Trendline events (tl_break / tl_bounce / tl_retest, buy & sell) --
     tl_events: Optional[Dict[str, bool]] = None
@@ -1466,7 +1473,38 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
                     logger_pair.warning(
                         f"[{pair_name}] early-reversal helper out of sync with the live relaxed "
                         f"{'buy' if _dg_buy else 'sell'} gate (helper stale or 5m partner missing)")
-        reversal_candidate = (
+        pbt_trigger_buy = pbt_trigger_sell = pbt_confirm_buy = pbt_confirm_sell = None
+        if (cfg.ENABLE_PULLBACK_CONFIRM_ALERT or cfg.PBT_SEND_TRIGGER) and atr_short_arr is not None:
+            try:
+                _pbt_mem = int(cfg.EARLY_REVERSAL_TREND_MEMORY_BARS)
+
+                def _pbt_rev(_k: int) -> Tuple[bool, bool]:
+                    _b, _s, _n, _l = detect_reversal_candle_pattern_with_context(data_15m, int(_k))
+                    return bool(_b), bool(_s)
+
+                for _pbt_buy in (True, False):
+                    _opp_now = sell_trend_common_relaxed if _pbt_buy else buy_trend_common_relaxed
+                    _own_now = buy_trend_common_relaxed if _pbt_buy else sell_trend_common_relaxed
+
+                    def _pbt_trend(_k: int, _b: bool = _pbt_buy, _opp: bool = bool(_opp_now), _own: bool = bool(_own_now)) -> bool:
+                        if int(_k) == i15:
+                            return bool(not _opp and (_own or _relaxed_trend_memory(
+                                gate_indicators, data_15m, data_5m, i15, _b, _pbt_mem)))
+                        return bool(_relaxed_trend_memory(gate_indicators, data_15m, data_5m, int(_k), _b, _pbt_mem))
+
+                    _fresh, _conf = _pullback_trigger_scan(
+                        data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
+                        atr_short_arr, i15, _pbt_buy, cfg, _pbt_trend, _pbt_rev,
+                        want_fresh=bool(cfg.PBT_SEND_TRIGGER))
+                    if _pbt_buy:
+                        pbt_trigger_buy, pbt_confirm_buy = _fresh, _conf
+                    else:
+                        pbt_trigger_sell, pbt_confirm_sell = _fresh, _conf
+            except Exception as _pbt_err:
+                logger_pair.warning(f"[{pair_name}] pullback trigger scan failed: {_pbt_err}", exc_info=cfg.DEBUG_MODE)
+                pbt_trigger_buy = pbt_trigger_sell = pbt_confirm_buy = pbt_confirm_sell = None
+        _pbt_any = bool(pbt_trigger_buy or pbt_trigger_sell or pbt_confirm_buy or pbt_confirm_sell)
+        reversal_candidate = _pbt_any or (
             (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
              or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT or cfg.ENABLE_FIB_REVERSAL_ALERT
              or cfg.ENABLE_MOMENTUM_CROSS_ALERT or cfg.ENABLE_GAUSSIAN_CROSS_ALERT
@@ -1640,6 +1678,8 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             buy_trend_common_relaxed=buy_trend_common_relaxed, sell_trend_common_relaxed=sell_trend_common_relaxed,
             data_15m=data_15m, close_prev_invalid=close_prev_invalid,
             early_trend_buy=early_trend_buy, early_trend_sell=early_trend_sell,
+            pbt_trigger_buy=pbt_trigger_buy, pbt_trigger_sell=pbt_trigger_sell,
+            pbt_confirm_buy=pbt_confirm_buy, pbt_confirm_sell=pbt_confirm_sell,
             oi_funding_ok_buy=oi_funding_ok_buy, oi_funding_ok_sell=oi_funding_ok_sell,
             oi_funding_reason=oi_funding_reason,
             ob_gate_ok_buy=ob_gate_ok_buy, ob_gate_ok_sell=ob_gate_ok_sell,

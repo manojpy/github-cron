@@ -3,7 +3,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from collections import OrderedDict
-from typing import Dict, Any, Optional, Tuple, List, cast
+from typing import Callable, Dict, Any, Optional, Tuple, List, cast
 import numpy as np
 import aot_bridge
 from bot_config import cfg, logger, Constants, CprNotReadyError, BotConfig, PAIR_ID, normalize_timestamp, normalize_timestamp_array
@@ -2603,6 +2603,129 @@ def _pullback_continuation_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c:
     if exhausted:
         return "exhaustion", info
     return "pullback", info
+
+def _pullback_trigger_at(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
+    atr: np.ndarray, k: int, is_buy: bool, cfg_obj: BotConfig,
+    rev_fn: Optional[Callable[[int], Tuple[bool, bool]]] = None) -> Optional[Dict[str, Any]]:
+    """Stateless: is CLOSED 15m candle k the TRIGGER candle of a deep pullback? (None = no)
+
+    BUY (SELL is the mirror, handled by flipping the arrays):
+      1. a trend leg (impulse) followed by a deep retracement: at least PBT_MIN_RETRACE of the leg
+         (0.382 = the first Fibonacci level) and PBT_MIN_DEPTH_ATR ATRs deep, but not past
+         PULLBACK_MAX_RETRACE and never through the start of the leg;
+      2. the pullback low is candle k itself or at most PBT_MAX_BARS_FROM_LOW candles before it;
+      3. candle k is green and EITHER closes above the high of the previous RED candle (it negates
+         it) OR is a strong bullish reversal candle (rev_fn, the legacy pattern detector).
+    The caller decides whether the trend is still "the main trend". Uses closed candles <= k only,
+    so the verdict for candle k never changes when later candles arrive.
+    Returned dict: level = the trigger candle's high (BUY) / low (SELL), the price a later candle
+    has to break; stop_level = its opposite extreme (a close beyond it voids the setup)."""
+    lb = int(cfg_obj.PULLBACK_LOOKBACK_CANDLES)
+    if k < 3 or k >= len(c) or k - lb < 0:
+        return None
+    if is_buy:
+        oo, hh, ll, cc = o, h, l, c
+    else:
+        oo, hh, ll, cc = -o, -l, -h, -c
+    a = atr[k]
+    if not np.isfinite(a) or a <= 0:
+        return None
+    if not (np.isfinite(oo[k]) and np.isfinite(cc[k]) and np.isfinite(hh[k]) and np.isfinite(ll[k])
+            and np.isfinite(oo[k - 1]) and np.isfinite(cc[k - 1]) and np.isfinite(hh[k - 1])):
+        return None
+    if not cc[k] > oo[k]:
+        return None
+    negates_prev = bool(cc[k - 1] < oo[k - 1] and cc[k] > hh[k - 1])
+    lo_idx = k - lb
+    win_h = hh[lo_idx:k]
+    if len(win_h) < 3 or not np.all(np.isfinite(win_h)):
+        return None
+    ih = lo_idx + int(len(win_h) - 1 - np.argmax(win_h[::-1]))          # impulse top
+    seg_l = ll[ih + 1:k + 1]
+    if len(seg_l) == 0 or not np.all(np.isfinite(seg_l)):
+        return None
+    il = ih + 1 + int(len(seg_l) - 1 - np.argmin(seg_l[::-1]))          # pullback low
+    min_bars = int(cfg_obj.PULLBACK_MIN_BARS)
+    if k - ih < min_bars or il - ih < min_bars or k - il > int(cfg_obj.PBT_MAX_BARS_FROM_LOW):
+        return None
+    top, low = float(hh[ih]), float(ll[il])
+    imp_lo = max(0, ih - int(cfg_obj.PULLBACK_IMPULSE_LOOKBACK_CANDLES))
+    imp_l = ll[imp_lo:ih + 1]
+    if len(imp_l) == 0 or not np.all(np.isfinite(imp_l)):
+        return None
+    start = float(np.min(imp_l))
+    impulse, depth = top - start, top - low
+    if impulse <= 0 or low <= start:
+        return None
+    if impulse < float(cfg_obj.PULLBACK_MIN_IMPULSE_ATR) * a or depth < float(cfg_obj.PBT_MIN_DEPTH_ATR) * a:
+        return None
+    retrace = depth / impulse
+    if retrace < float(cfg_obj.PBT_MIN_RETRACE) or retrace > float(cfg_obj.PULLBACK_MAX_RETRACE):
+        return None
+    kind = "negates_prev" if negates_prev else ""
+    if not kind and rev_fn is not None:
+        rev_bull, rev_bear = rev_fn(k)
+        if bool(rev_bull if is_buy else rev_bear):
+            kind = "reversal_candle"
+    if not kind:
+        return None
+    sign = 1.0 if is_buy else -1.0
+    return {
+        "is_buy": bool(is_buy), "idx": int(k), "ts": int(ts[k]), "kind": kind,
+        "level": float(sign * hh[k]), "stop_level": float(sign * ll[k]),
+        "depth_atr": round(float(depth / a), 2), "retrace": round(float(retrace), 3),
+        "pullback_low": float(sign * low), "impulse_top": float(sign * top),
+        "invalidation": float(sign * start),
+    }
+
+def _pullback_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
+    atr: np.ndarray, i15: int, is_buy: bool, cfg_obj: BotConfig,
+    trend_fn: Callable[[int], bool],
+    rev_fn: Optional[Callable[[int], Tuple[bool, bool]]] = None,
+    want_fresh: bool = True) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Returns (fresh, confirmed) for the candle i15 that has just closed.
+
+    fresh      the trigger info when i15 itself is a trigger candle in the main trend
+               (trend_fn(i15) True): this is the prompt "pullback trigger" notice;
+    confirmed  the trigger info (+ "bars_after") when a trigger candle t, 1..PBT_CONFIRM_BARS
+               candles before i15, qualified at its own close (trend_fn(t) True), no candle
+               after it closed beyond its stop_level, and candle i15 is green (red for SELL) and
+               breaks the trigger level: its CLOSE above the trigger high (PBT_BREAK_BY = close) or
+               its HIGH above it (PBT_BREAK_BY = high). The legacy common gate and the wick /
+               reversal test are applied by the caller on candle i15.
+    Stateless, so every cron run reaches the same verdict for the same closed candles."""
+    if is_buy:
+        oo, hh, ll, cc = o, h, l, c
+    else:
+        oo, hh, ll, cc = -o, -l, -h, -c
+    fresh: Optional[Dict[str, Any]] = None
+    if want_fresh and trend_fn(i15):
+        fresh = _pullback_trigger_at(o, h, l, c, ts, atr, i15, is_buy, cfg_obj, rev_fn)
+    confirmed: Optional[Dict[str, Any]] = None
+    if not (np.isfinite(cc[i15]) and np.isfinite(oo[i15]) and np.isfinite(hh[i15])) or not cc[i15] > oo[i15]:
+        return fresh, None
+    by_high = str(cfg_obj.PBT_BREAK_BY) == "high"
+    for back in range(1, int(cfg_obj.PBT_CONFIRM_BARS) + 1):
+        t = i15 - back
+        if t < 3:
+            break
+        if not trend_fn(t):
+            continue
+        trig = _pullback_trigger_at(o, h, l, c, ts, atr, t, is_buy, cfg_obj, rev_fn)
+        if trig is None:
+            continue
+        trig_hi, trig_lo = float(hh[t]), float(ll[t])
+        between = cc[t + 1:i15]
+        if len(between) and (not np.all(np.isfinite(between)) or float(np.min(between)) < trig_lo):
+            continue                                   # a close beyond the trigger candle's far end voids it
+        if cc[i15] < trig_lo:
+            continue
+        broke = (hh[i15] > trig_hi) if by_high else (cc[i15] > trig_hi)
+        if broke:
+            confirmed = dict(trig)
+            confirmed["bars_after"] = int(back)
+            break
+    return fresh, confirmed
 
 def _exhaustion_risk(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
     atr: np.ndarray, ppohist: np.ndarray, rsi: np.ndarray, i15: int,

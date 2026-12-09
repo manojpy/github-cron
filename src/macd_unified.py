@@ -48,10 +48,10 @@ from feedback import load_open_positions, poll_feedback, release_closed_auto_pos
 from alerts import (
     TelegramQueue, _eval_alerts, _apply_and_dispatch_alerts, escape_markdown_v2,
     DEDUP_STATS, reset_dedup_stats, DLQ_STATS, reset_dlq_stats, replay_telegram_dlq, format_dedup_summary,
-    send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, flush_pullback_watch,
+send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, flush_pullback_watch,
     send_shadow_alert_notice,
 )
-from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key
+from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key, is_smc_key
 from elliott_alerts import run_elliott_scan
 from smc_alerts import run_smc_scan, superseded_legacy_keys
 from ema21_alerts import enabled_lines as ema21_enabled_lines, run_ema21_scan
@@ -198,6 +198,9 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
          or cfg.ENABLE_TRENDLINE_ALERTS)
         and (gr.buy_trend_common_relaxed or gr.sell_trend_common_relaxed
              or gr.early_trend_buy or gr.early_trend_sell)
+    ) or bool(
+        (gr.pbt_confirm_buy and gr.buy_trend_common_relaxed)
+        or (gr.pbt_confirm_sell and gr.sell_trend_common_relaxed)
     )
     gate_passed = gr.buy_common or gr.sell_common or reversal_eligible
     buy_side = gr.buy_common or gr.buy_trend_common or gr.buy_trend_common_relaxed
@@ -372,6 +375,8 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
         )
         if cfg.ENABLE_PULLBACK_CONTINUATION:
             await send_pullback_watch(context, gr, sdb, telegram_queue, logger_pair)
+        if cfg.PBT_SEND_TRIGGER:
+            await send_pullback_trigger(context, gr, sdb, telegram_queue, logger_pair)
         return await _apply_and_dispatch_alerts(
             gr, context, conditional_states, raw_alerts, sdb, telegram_queue, fetcher, symbol,
             correlation_id, logger_pair, alerts_sent_ref, alerts_sent_lock, max_alerts_per_run,
@@ -1410,9 +1415,11 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             recent = await asyncio.to_thread(
                 load_recent_outcomes, hours=cfg.KILL_SWITCH_LOOKBACK_HOURS
             )
-            # Elliott runs on its own switch and is quarantined from the legacy
-            # kill switch, so its losses can never pause the MACD alerts.
-            recent = [r for r in recent if not is_elliott_key(str(r.get("alert_key") or ""))]
+            # Elliott and SMC/EMA21 run on their own switches and are quarantined from the
+            # legacy kill switch, so their losses can never pause the MACD alerts.
+            recent = [r for r in recent
+                      if not is_elliott_key(str(r.get("alert_key") or ""))
+                      and not is_smc_key(str(r.get("alert_key") or ""))]
             ks_state = engine.KillSwitch(
                 max_consecutive_losses=cfg.KILL_SWITCH_MAX_CONSECUTIVE_LOSSES,
                 max_drawdown_pct=cfg.KILL_SWITCH_MAX_DRAWDOWN_PCT,
@@ -1988,7 +1995,7 @@ async def run_once() -> Optional[bool]:
                                 all_delete_keys.append(f"{pair}:{redis_key}")
     
                 if cfg.ENABLE_VWAP:
-                    vwap_alerts = keys_for(config_flag="ENABLE_VWAP")
+                    vwap_alerts = keys_for(config_flag="ENABLE_VWAP_CROSS_ALERT")
                     for pair in pairs_to_process:
                         for alert_key in vwap_alerts:
                             redis_key = ALERT_KEYS.get(alert_key)

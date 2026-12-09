@@ -161,9 +161,7 @@ def render_funnel(f: Dict[str, int]) -> str:
             L.append(f"  {label} {side.upper()}: crossovers={cross}  retests={retest}  breakouts={brk} "
                      f"[pattern={g('breakout:pattern')} wick={g('breakout:wick')} both={g('breakout:both')}]  "
                      f"signals={sig}")
-            L.append(f"        filtered: legacy_gate={g('filtered_legacy_gate')} cloud={g('filtered_cloud')} "
-                     f"(no snapshot={g('filtered_cloud_unavailable')}) rma200={g('filtered_rma200')} "
-                     f"(no 5m={g('filtered_rma200_unavailable')})")
+            L.append(f"        filtered: legacy_gate={g('filtered_legacy_gate')}")
             L.append(f"        ended without breakout: expired={g('expired')} invalidated={g('invalidated')} "
                      f"no_retest={g('no_retest')}")
             L.append(f"        retest/crossover={_r(retest, cross)}  breakout/retest={_r(brk, retest)}  "
@@ -173,8 +171,14 @@ def render_funnel(f: Dict[str, int]) -> str:
 def load_smc_rows(data_dir: str, days: int) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     rows, stats = load_archived_outcomes(
         data_dir, window_days=days, shadow=True, return_stats=True, include_smc=True)
+    # Recorded SMC / EMA21 rows (SMC_WRITE_RECORDED_TRADES) live in the real-outcome archive.
+    real, real_stats = load_archived_outcomes(
+        data_dir, window_days=days, shadow=False, return_stats=True, include_smc=True)
+    rows = list(rows) + list(real)
+    for k, v in (real_stats or {}).items():
+        if isinstance(v, int):
+            stats[k] = stats.get(k, 0) + v
     return [r for r in rows if is_smc_key(str(r.get("alert_key") or ""))], stats
-
 
 def build_report(rows: List[Dict[str, Any]], min_n: int = 15) -> Dict[str, Any]:
     by_family: Dict[str, List[Dict[str, Any]]] = defaultdict(list)

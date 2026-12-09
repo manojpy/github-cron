@@ -20,7 +20,7 @@ One trade per pair, across sources (ONE_TRADE_ACROSS_SOURCES, default on):
     ELLIOTT_WAVE_MAX_ALERTS_PER_PAIR inside ELLIOTT_WAVE_PAIR_WINDOW_HOURS.
 
 Elliott setups must pass the SAME common conditions as the MACD alerts, per
-direction (ELLIOTT_WAVE_RESPECT_LEGACY_GATE): buy_trend_common_relaxed /
+direction: buy_trend_common_relaxed /
 sell_trend_common_relaxed (trend, trend gate, CPR, Ichimoku cloud when that
 filter is on) AND the wick-or-reversal-candle test, i.e. exactly
 buy_common_relaxed_wick / sell_common_relaxed_wick. The relaxed values are read
@@ -140,10 +140,7 @@ def legacy_gate(pair: str, pd_15m: Any, i: int
     pass  <=>  buy_trend_common_relaxed AND (buy_wick_ratio <= MIN_WICK_RATIO OR
                bullish reversal candle)          -- i.e. buy_common_relaxed_wick
     (sell mirrored). The 45m Gaussian filter is part of buy/sell_trend_common_relaxed and is
-    named as the reason ("gaussian45") when it is the first failing component.
-    Returns (None, {}) when the gate is switched off."""
-    if not cfg.ELLIOTT_WAVE_RESPECT_LEGACY_GATE:
-        return None, {}
+    named as the reason ("gaussian45") when it is the first failing component."""
     res = legacy_common_wick_check(pair, pd_15m, int(i))
     veto: Dict[str, Optional[str]] = {side: (None if ok else why) for side, (ok, why, _d) in res.items()}
     detail: Dict[str, Dict[str, Any]] = {side: det for side, (_ok, _why, det) in res.items()}

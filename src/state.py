@@ -3423,6 +3423,7 @@ class RedisStateStore:
             self._close_event_ids.add(ident)
             _ctx = d.get("context")
             is_ew = isinstance(_ctx, dict) and bool(_ctx.get("elliott_wave_family"))
+            is_smc_row = isinstance(_ctx, dict) and bool(_ctx.get("smc"))
             reason = str(d.get("closed_reason") or "")
             hit_ts = d.get("closed_candle_ts")
             logger_pair.info(
@@ -3443,6 +3444,7 @@ class RedisStateStore:
                     "pct": d.get("horizon_pct"),
                     "win": d.get("horizon_win"),
                     "elliott": is_ew,
+                    "smc": is_smc_row,
                 })
             # With ONE_TRADE_ACROSS_SOURCES (default) an Elliott close starts the same
             # re-entry cooldown as a MACD close; off = the old isolation.
@@ -3616,11 +3618,11 @@ class RedisStateStore:
                                 _co_stats = f"{RedisKeyPrefix.ALERT_STATS_CO}{pair}:{_ck}"
                                 write_pipe.hincrby(_co_stats, "wins" if win else "losses", 1)
                                 write_pipe.expire(_co_stats, stats_ttl)
-                        # Elliott rows keep their own running total so the legacy
+                        # Elliott and SMC rows keep their own running totals so the legacy
                         # Recorded / Shadowed win rates stay pure MACD.
                         totals_key = (
                             f"{RedisKeyPrefix.OUTCOME_TOTALS}"
-                            f"{'Elliott' if is_elliott_key(str(alert_key)) else 'Recorded'}"
+                            f"{'Elliott' if is_elliott_key(str(alert_key)) else 'SMC' if is_smc_key(str(alert_key)) else 'Recorded'}"
                         )
                         write_pipe.hincrby(totals_key, "wins" if win else "losses", 1)
                         if result.get("outcome_class") == "timeout":

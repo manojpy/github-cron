@@ -32,10 +32,8 @@ by the horizon). A new crossover starts a new setup.
 
 Common conditions: the alert candle is then judged by gates.passes_legacy_common_wick, the SAME
 check the MACD alerts and Elliott use (relaxed trend gate, CPR, Ichimoku common filter, the 45m
-Gaussian filter, and wick-or-reversal), when EMA21_RETEST_RESPECT_LEGACY_GATE is on. A signal
-that fails is NOT dropped: it is recorded as a shadow row with disposition "legacy_gate:<why>" and
-is not delivered. The optional cloud-vote and 5m RMA 200 filters (default off, the legacy gate
-already contains them) are handled the same way.
+Gaussian filter, and wick-or-reversal). A signal that fails is NOT dropped: it is recorded as a
+shadow row with disposition "legacy_gate:<why>" and is not delivered.
 
 Persistence: `evaluate_side` is a pure function of the closed candles, so every run replays the
 last few candles and gets the same setups. The alert fires only when the breakout candle is the
@@ -60,20 +58,22 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
-
 from alerts import (
-    DIVIDER, _format_bias_header, _format_price, escape_markdown_v2, format_cloud_votes,
+    DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
     queue_failed_alert,
 )
 from bot_config import Constants, cfg, format_ist_time, json_dumps, logger
 from config_base import normalize_timestamp_array
 from fetcher import detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array
-from gates import LEGACY_COMMON_SNAPSHOT, passes_legacy_common_wick
+from gates import passes_legacy_common_wick
 from indicators import (
-    calculate_cirrus_cloud_numpy, calculate_dynamic_flow_ribbon_numpy, calculate_rma_numpy,
+    calculate_cirrus_cloud_numpy, calculate_dynamic_flow_ribbon_numpy,
     calculate_vwap_numpy, ema_loop_pine,
 )
-from smc_alerts import _claim_resolved, _jsonable, _pending_ttl, _release_many, _write_rows
+from smc_alerts import (
+    _claim_resolved, _jsonable, _pending_ttl, _release_many, _write_rows, one_trade_verdicts,
+    write_recorded,
+)
 from smc_engine import contiguous_start
 from state import RedisKeyPrefix, RedisStateStore, _execute_pipeline, _rc
 
@@ -84,7 +84,7 @@ INTERVAL_MIN = 15
 EMA21_FEATURE_VERSION = "ema21_2"
 FUNNEL_KEY = "ema21_funnel"
 STAGES = ("cross", "retest", "breakout", "signal", "expired", "invalidated", "no_retest",
-          "filtered_legacy_gate", "filtered_cloud", "filtered_rma200")
+          "filtered_legacy_gate")
 
 # (qualification, reversal-pattern name, wick ratio) of a breakout candle; None = does not qualify
 QualFn = Callable[[int], Optional[Tuple[str, str, float]]]
@@ -267,9 +267,6 @@ class Ema21Signal:
     line: str = "ema21"
     blocked: str = ""            # "" = deliverable; otherwise the disposition written to the shadow row
     gate: Optional[Dict[str, Any]] = None
-    clouds: Optional[Tuple[Optional[bool], ...]] = None
-    rma200: Optional[float] = None
-    close_5m: Optional[float] = None
 
     @property
     def spec(self) -> LineSpec:
@@ -318,48 +315,6 @@ def _clean_start(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, sta
                 & (ll <= oo) & (ll <= cc) & (hh >= oo) & (hh >= cc))
     bad = np.flatnonzero(~good)
     return start if bad.size == 0 else start + int(bad[-1]) + 1
-
-
-def cloud_check(pair: str, ts: int, side: str) -> Tuple[Optional[bool], Optional[Tuple[Optional[bool], ...]]]:
-    """Cloud row of the alert candle for this side, from the legacy gate snapshot.
-    (None, None) = snapshot missing / from another candle (fail closed).
-    Votes are (Cirrus, Flow, Gaussian, RMA); only ENABLED clouds count and a vote that is not
-    exactly True does not agree. Needs min(EMA21_RETEST_CLOUD_MIN_VOTES, enabled) agreeing."""
-    snap = LEGACY_COMMON_SNAPSHOT.get(pair)
-    if not snap or snap.get("ts") != int(ts):
-        return None, None
-    votes = snap.get(f"clouds_{side}")
-    if not votes or len(votes) != 4:
-        return None, None
-    flags = (cfg.CIRRUS_CLOUD_ENABLED, cfg.DYNAMIC_FLOW_RIBBON_ENABLED,
-             cfg.GAUSSIAN_TREND_ENABLED, cfg.RMA_CLOUD_ENABLED)
-    enabled = [v for v, on in zip(votes, flags) if on]
-    if not enabled:
-        return True, tuple(votes)
-    need = min(int(cfg.EMA21_RETEST_CLOUD_MIN_VOTES), len(enabled))
-    return sum(1 for v in enabled if v is True) >= need, tuple(votes)
-
-
-def rma200_check(pd_5m: Any, ts15: int, side: str) -> Tuple[Optional[bool], Optional[float], Optional[float]]:
-    """Last 5m candle inside the alert candle (open = ts15 + 600) against the 5m RMA 200.
-    (None, ...) = 5m candle missing or RMA not ready (fail closed)."""
-    if pd_5m is None or len(pd_5m) == 0:
-        return None, None, None
-    try:
-        ts5 = normalize_timestamp_array(pd_5m.ts)
-        close5 = np.asarray(pd_5m.close, dtype=np.float64)
-        want = int(ts15) + 600
-        k = int(np.searchsorted(ts5, want))
-        if k >= len(ts5) or int(ts5[k]) != want:
-            return None, None, None
-        rma = calculate_rma_numpy(close5, int(cfg.RMA_200_PERIOD))
-        px, r = float(close5[k]), float(rma[k])
-    except Exception:
-        return None, None, None
-    if not (np.isfinite(px) and np.isfinite(r) and r > 0):
-        return None, None, None
-    return (px > r) if side == "buy" else (px < r), px, r
-
 
 # ── the lines ─────────────────────────────────────────────────────────────
 LineInputs = Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]
@@ -501,25 +456,10 @@ def scan_pair(pair: str, pd_15m: Any, pd_5m: Any, reference_time: int,
                 if s.outcome != "breakout" or s.end != last or s.retest is None:
                     continue
                 blocked = ""
-                gate_detail: Optional[Dict[str, Any]] = None
-                votes: Optional[Tuple[Optional[bool], ...]] = None
-                px5: Optional[float] = None
-                rma_v: Optional[float] = None
-                if cfg.EMA21_RETEST_RESPECT_LEGACY_GATE:
-                    ok_g, why, gate_detail = passes_legacy_common_wick(pair, side, pd_15m, i)
-                    if not ok_g:
-                        blocked = f"legacy_gate:{why}"
-                        res.events.append((name, side, "filtered_legacy_gate", int(ts[last]), s.qual))
-                if not blocked and cfg.EMA21_RETEST_CLOUD_FILTER:
-                    ok_c, votes = cloud_check(pair, int(ts[last]), side)
-                    if ok_c is not True:
-                        blocked = "filtered_cloud" if ok_c is False else "filtered_cloud_unavailable"
-                        res.events.append((name, side, blocked, int(ts[last]), s.qual))
-                if not blocked and cfg.EMA21_RETEST_RMA200_FILTER:
-                    ok_r, px5, rma_v = rma200_check(pd_5m, int(ts[last]), side)
-                    if ok_r is not True:
-                        blocked = "filtered_rma200" if ok_r is False else "filtered_rma200_unavailable"
-                        res.events.append((name, side, blocked, int(ts[last]), s.qual))
+                ok_g, why, gate_detail = passes_legacy_common_wick(pair, side, pd_15m, i)
+                if not ok_g:
+                    blocked = f"legacy_gate:{why}"
+                    res.events.append((name, side, "filtered_legacy_gate", int(ts[last]), s.qual))
                 r = s.retest
                 res.signals.append(Ema21Signal(
                     pair=pair, side=side, key=spec.keys[side], ts=int(ts[last]), price=float(c[last]),
@@ -531,8 +471,7 @@ def scan_pair(pair: str, pd_15m: Any, pd_5m: Any, reference_time: int,
                     cross_close=float(c[s.cross]), retest_close=float(c[r]),
                     retest_extreme=float(l[r] if buy else h[r]),
                     break_extreme=float(h[last] if buy else l[last]),
-                    line=name, blocked=blocked, gate=gate_detail,
-                    clouds=votes, rma200=rma_v, close_5m=px5))
+                    line=name, blocked=blocked, gate=gate_detail))
                 if not blocked:
                     res.events.append((name, side, "signal", int(ts[last]), s.qual))
     return res
@@ -556,8 +495,7 @@ def _qual_text(s: Ema21Signal) -> str:
         return f"{s.pattern} (reversal pattern)"
     return f"{which} {wick} ≤ {int(Constants.MIN_WICK_RATIO * 100)}%"
 
-
-def _signal_block(s: Ema21Signal, now: int) -> str:
+def _signal_block(s: Ema21Signal, now: int, record_line: Optional[str] = None) -> str:
     e = escape_markdown_v2
     buy = s.side == "buy"
     icon = "🟢" if buy else "🔴"
@@ -580,21 +518,20 @@ def _signal_block(s: Ema21Signal, now: int) -> str:
     if s.gate and s.gate.get("state") == "pass":
         lines.append(e("🛡 Common conditions ✓ (relaxed trend · wick/reversal"
                        + (" · 45m Gaussian ✓)" if s.gate.get("gaussian45") else ")")))
-    if cfg.EMA21_RETEST_CLOUD_FILTER and s.clouds is not None and len(s.clouds) == 4:
-        lines.append(e(format_cloud_votes(*s.clouds)))
-    if s.rma200 is not None and s.close_5m is not None:
-        lines.append(e(f"📍 5m RMA200 {_px(s.rma200)} · 5m close {_px(s.close_5m)} {side_word}"))
     lat = max(0, int(now) - (int(s.ts) + 900))
     lines.append(e(f"⏱️ {lat}s after candle close"))
     lines.append(e(f"ID {s.setup_id}"))
+    if record_line:
+        lines.append(e(record_line))
     return "\n".join(lines)
 
-
 def format_ema21_message(sigs: List[Ema21Signal], bias_context: Optional[Any] = None,
-                         now: Optional[int] = None) -> str:
+                         now: Optional[int] = None,
+                         record_lines: Optional[Dict[str, str]] = None) -> str:
     e = escape_markdown_v2
     now = int(time.time()) if now is None else int(now)
-    body = "\n\n".join(_signal_block(s, now) for s in sigs)
+    record_lines = record_lines or {}
+    body = "\n\n".join(_signal_block(s, now, record_lines.get(s.eid)) for s in sigs)
     ts = max(int(s.ts) for s in sigs)
     foot = (f"📆  {e(format_ist_time(ts, '%d-%m-%Y'))}{' ' * 24}"
             f"⏰ {e(format_ist_time(ts, '%H:%M IST'))}")
@@ -610,13 +547,14 @@ def format_ema21_message(sigs: List[Ema21Signal], bias_context: Optional[Any] = 
 
 
 # ── shadow rows ───────────────────────────────────────────────────────────
-def _row_context(s: Ema21Signal, disp: str, delivered: bool) -> Dict[str, Any]:
+def _row_context(s: Ema21Signal, disp: str, delivered: bool, recorded: bool = False) -> Dict[str, Any]:
     return _jsonable({
         "feature_version": EMA21_FEATURE_VERSION,
         "smc": True,                       # smc_report / readers treat it like an SMC research row
         "smc_family": s.spec.family,
         "smc_disposition": disp,
         "smc_delivered": bool(delivered),
+        "smc_recorded": bool(recorded),
         "smc_tier": "none",
         "smc_late": False,
         "smc_event_id": s.eid,
@@ -631,12 +569,7 @@ def _row_context(s: Ema21Signal, disp: str, delivered: bool) -> Dict[str, Any]:
             "candles_retest_to_break": s.candles_retest_to_break,
             "ema_cross": s.ema_cross, "ema_retest": s.ema_retest, "ema_break": s.ema_break,
             "retest_extreme": s.retest_extreme, "break_extreme": s.break_extreme,
-            "clouds": list(s.clouds) if s.clouds is not None else None,
-            "rma200": s.rma200, "close_5m": s.close_5m,
             "legacy_gate": s.gate, "blocked": s.blocked,
-            "legacy_gate_on": bool(cfg.EMA21_RETEST_RESPECT_LEGACY_GATE),
-            "cloud_filter": bool(cfg.EMA21_RETEST_CLOUD_FILTER),
-            "rma200_filter": bool(cfg.EMA21_RETEST_RMA200_FILTER),
             "window": int(cfg.EMA21_RETEST_WINDOW_CANDLES), "max_candles": int(cfg.EMA21_RETEST_MAX_CANDLES),
         },
         # this alert never reads the legacy cooldown / slot
@@ -658,13 +591,20 @@ def _shadow_entry(s: Ema21Signal, disp: str, delivered: bool) -> Tuple[str, str,
     })
     return key, payload, _pending_ttl()
 
+def _recorded_kwargs(s: Ema21Signal) -> Dict[str, Any]:
+    return {
+        "pair": s.pair, "alert_key": s.key, "direction": s.side,
+        "entry_ts": int(s.ts), "entry_price": float(s.price),
+        "confluence_score": 0.0, "confluence_total": 3.0,
+        "context": _row_context(s, "delivered", True, recorded=True),
+    }
 
 # ── run-level entry point ─────────────────────────────────────────────────
 def _new_stats() -> Dict[str, int]:
     return {"pairs": 0, "signals": 0, "delivered": 0, "shadowed": 0, "duplicates": 0,
             "crossovers": 0, "retests": 0, "breakouts": 0, "filtered": 0, "expired": 0,
-            "invalidated": 0, "no_retest": 0, "blocked": 0, "skipped": 0, "errors": 0}
-
+            "invalidated": 0, "no_retest": 0, "blocked": 0, "skipped": 0, "errors": 0,
+            "recorded": 0, "record_blocked": 0}
 
 async def run_ema21_scan(
     parsed_cache: Dict[str, Tuple[Any, Any, Any]],
@@ -768,19 +708,22 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
                 selected.append(s)
     for s in deliverable[cap:]:
         why_not[s.eid] = "over_cap"
-
     delivered_ids: set = set()
+    recorded_ids: set = set()
+    disp_over: Dict[str, str] = {}
     if selected:
-        delivered_ids = await _deliver(selected, reference_time, sdb, tg, log, stats, why_not,
-                                       releases, bias_context)
+        delivered_ids, recorded_ids, disp_over = await _deliver(
+            selected, reference_time, sdb, tg, log, stats, why_not, releases, bias_context)
 
     # ── shadow rows: every non-duplicate signal, once per setup identity ──
     to_shadow: List[Tuple[Ema21Signal, str, bool]] = []
     for s in cands:
         if s.eid in duplicates and s.eid not in delivered_ids:
             continue
+        if s.eid in recorded_ids:
+            continue                      # has a Recorded row: not shadowed as well
         if s.eid in delivered_ids:
-            to_shadow.append((s, why_not.get(s.eid, "delivered"), True))
+            to_shadow.append((s, disp_over.get(s.eid) or why_not.get(s.eid, "delivered"), True))
         else:
             to_shadow.append((s, why_not.get(s.eid, "not_delivered"), False))
     if to_shadow and cfg.ENABLE_BRAIN:
@@ -798,7 +741,8 @@ def _log_stats(log: logging.Logger, stats: Dict[str, int]) -> None:
             f"📈 EMA21: pairs={stats['pairs']} cross={stats['crossovers']} retest={stats['retests']} "
             f"breakout={stats['breakouts']} signals={stats['signals']} blocked={stats['blocked']} "
             f"filtered={stats['filtered']} expired={stats['expired']} invalidated={stats['invalidated']} "
-            f"no_retest={stats['no_retest']} delivered={stats['delivered']} shadowed={stats['shadowed']} "
+            f"no_retest={stats['no_retest']} delivered={stats['delivered']} recorded={stats['recorded']} "
+            f"not_recorded={stats['record_blocked']} shadowed={stats['shadowed']} "
             f"duplicates={stats['duplicates']} skipped={stats['skipped']} errors={stats['errors']}")
 
 
@@ -844,13 +788,19 @@ async def _count_funnel(sdb: RedisStateStore, funnel: List[Tuple[str, FunnelEven
     except Exception as exc:
         log.warning(f"EMA21 funnel counters not saved (non-fatal): {exc!r}")
 
-
 async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, releases,
-                   bias_context) -> set:
-    """ONE Telegram message for the selected signals. A failed send is parked in the DLQ
-    (no outcome rows are owed: rows come from the shadow step, claim-guarded); if even that
-    fails the delivery claims are released so the next run can retry."""
-    message = format_ema21_message(selected, bias_context)
+                   bias_context) -> Tuple[set, set, Dict[str, str]]:
+    """ONE Telegram message for the selected signals, then (SMC_WRITE_RECORDED_TRADES) a Recorded
+    row for each signal the one-trade rule allows. Returns (delivered ids, ids that have a
+    Recorded row or owe one through the DLQ, reason for each delivered-but-not-recorded id).
+    A failed send is parked in the DLQ with the rows it owes; if even that fails the delivery
+    claims are released so the next run can retry."""
+    rec_state = await one_trade_verdicts(
+        sdb, [(s.eid, s.pair, s.key, s.side, int(s.ts)) for s in selected], log)
+    recordable = [s for s in selected if rec_state.get(s.eid, ("", None))[0] == "RECORDED"]
+    record_lines = {eid: _record_status_line(*st) for eid, st in rec_state.items()}
+    message = format_ema21_message(selected, bias_context, record_lines=record_lines)
+    kws = [_recorded_kwargs(s) for s in recordable]
     sent = False
     try:
         sent = bool(await tg.send(message))
@@ -859,21 +809,35 @@ async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, relea
     except Exception as exc:
         log.error(f"EMA21 Telegram send raised: {exc!r}")
     ids = {s.eid for s in selected}
+    disp_over: Dict[str, str] = {}
+    for eid, (state, _det) in rec_state.items():
+        if state != "RECORDED":
+            disp_over[eid] = f"delivered_not_recorded:{state.lower()}"
+            stats["record_blocked"] += 1
     if sent:
         stats["delivered"] += len(selected)
-        return ids
+        failed = await write_recorded(sdb, kws, log)
+        recorded: set = set()
+        for i, s in enumerate(recordable):
+            if i in failed:
+                disp_over[s.eid] = "delivered_record_failed"
+                stats["errors"] += 1
+                log.error(f"[{s.pair}] EMA21 alert sent but its Recorded row could not be written: {s.key} @ {int(s.ts)}")
+            else:
+                recorded.add(s.eid)
+                stats["recorded"] += 1
+        return ids, recorded, disp_over
     queued = await queue_failed_alert(sdb, "EMA21", message, int(reference_time), [], "ema21", log,
-                                      outcomes=[])
+                                      outcomes=kws)
     if queued:
         for eid in ids:
             why_not[eid] = "send_failed_queued"
-        return ids
+        return ids, {s.eid for s in recordable}, disp_over
     for s in selected:
         releases.append(f"e21d:{s.eid}")
         why_not[s.eid] = "send_failed"
     stats["errors"] += 1
-    return set()
-
+    return set(), set(), {}
 
 async def _record_shadows(sdb, items, log, stats, ttl) -> List[str]:
     """Claim (e21s:) then write one SHADOW_PENDING row per setup identity. Returns claim names to
