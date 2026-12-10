@@ -1629,7 +1629,7 @@ async def send_shadow_alert_notice(
         score_str = _fmt_score(e.get("score"), _tot) if (_tot > 0 and not _is_smc_row) else ""
         raw = str(e.get("reason") or "")
         why = _SHADOW_REASON_TEXT.get(raw) or raw.replace("rejected:", "rejected - ").replace("_", " ") or "shadow-tracked"
-        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else " · SMC" if _is_smc_row else ""
+        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else " �� SMC" if _is_smc_row else ""
         lines.append(f"{icon} {e['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Why: {why}{src_str} · {format_ist_time(int(e['entry_ts']), '%H:%M')} IST candle")
         lines.append(DIVIDER)
@@ -2336,6 +2336,7 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
             continue
         is_buy = side == "buy"
         word = "BUY" if is_buy else "SELL"
+        dot = "🔵" if is_buy else "🟣"
         trend = "uptrend" if is_buy else "downtrend"
         if info.get("kind") == "negates_prev":
             shape = ("closed above the previous red candle's high" if is_buy
@@ -2345,7 +2346,7 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
         n = int(cfg.PBT_CONFIRM_BARS)
         by_high = str(cfg.PBT_BREAK_BY) == "high"
         lines = [
-            f"↩️ {gr.pair_name} — {word} PULLBACK TRIGGER (heads-up, not an entry yet)",
+            f"↩️{dot} {gr.pair_name} — {word} PULLBACK TRIGGER (heads-up, not an entry yet)",
             f"Deep pullback in the {trend} ({info.get('retrace', 0) * 100:.0f}% of the last leg, {info.get('depth_atr', 0):.1f} ATR); the trigger candle {shape}.",
             f"Entry only if one of the next {n} candle{'s' if n > 1 else ''} " + (
                 f"{'trades above' if by_high else 'closes above'} {_fmt_level(level)}" if is_buy
