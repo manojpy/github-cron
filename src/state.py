@@ -2839,6 +2839,75 @@ class RedisStateStore:
                 best = {k: mine[k] for k in ("pair", "alert_key", "direction", "entry_ts")}
         return best
 
+    async def open_recorded_directional(self, direction: str, exclude_pair: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+        """Open Recorded trades (every source except Elliott) pointing `direction`, keyed by pair.
+
+        Open = a pending-outcome row that is not marked closed, a trade recorded earlier in this
+        run, or a slot reserved earlier in this run (book_check_and_reserve). Uses the run-level
+        key pre-scan, then ONE pipelined GET batch. Fails open: any Redis problem returns {}."""
+        want = "buy" if str(direction).lower() in ("buy", "long") else "sell"
+        out: Dict[str, Dict[str, Any]] = {}
+        if self.degraded or not self._redis:
+            return out
+        try:
+            prescan = getattr(self, "_pending_outcome_keys_by_pair", None)
+            if prescan is None:
+                prefix = RedisKeyPrefix.OUTCOME_PENDING
+                prescan = {}
+                async for _k in _rc(self._redis).scan_iter(match=f"{prefix}*", count=2000):
+                    prescan.setdefault(str(_k)[len(prefix):].split(":")[0], []).append(_k)
+            flat = [(p, k) for p, ks in prescan.items() if p != exclude_pair for k in ks]
+            raws = await asyncio.wait_for(_rc(self._redis).mget([k for _, k in flat]), timeout=3.0) if flat else []
+            if raws is not None and len(raws) == len(flat):
+                for (p, k), raw in zip(flat, raws):
+                    if not raw:
+                        continue
+                    d = json_loads(raw)
+                    parts = str(k).split(":")
+                    if d.get("closed_ts") is not None or is_elliott_key(parts[-2] if len(parts) >= 2 else ""):
+                        continue
+                    if ("buy" if str(d.get("direction", "")).lower() in ("buy", "long") else "sell") != want:
+                        continue
+                    ets = int(d["entry_ts"])
+                    if p not in out or ets > out[p]["entry_ts"]:
+                        out[p] = {"pair": p, "alert_key": parts[-2] if len(parts) >= 2 else "", "direction": want, "entry_ts": ets}
+            for p, mine in self.__dict__.get("_recorded_this_run", {}).items():
+                if p != exclude_pair and p not in out and not mine.get("elliott") \
+                        and ("buy" if str(mine.get("direction", "")).lower() in ("buy", "long") else "sell") == want:
+                    out[p] = {k: mine[k] for k in ("pair", "alert_key", "direction", "entry_ts")}
+            for p, side in self.__dict__.get("_book_reserved", {}).items():
+                if p != exclude_pair and p not in out and side == want:
+                    out[p] = {"pair": p, "alert_key": "", "direction": want, "entry_ts": 0}
+        except Exception as e:
+            logger.warning(f"open_recorded_directional failed ({want}): {e}")
+            return {}
+        return out
+
+    async def book_check_and_reserve(self, pair: str, direction: str) -> Tuple[bool, int, int]:
+        """Directional book cap: (ok, open_same_direction_elsewhere, cap).
+
+        ok=False when MAX_NET_DIRECTIONAL_POSITIONS other pairs already hold an open Recorded trade
+        in this direction. ok=True reserves a slot for `pair` for the rest of this run (in memory),
+        so concurrent pairs cannot both take the last one. Off switch, cap < 1 or any error = ok."""
+        cap = int(getattr(cfg, "MAX_NET_DIRECTIONAL_POSITIONS", 0) or 0)
+        if not getattr(cfg, "ENABLE_DIRECTIONAL_BOOK_CAP", False) or cap < 1:
+            return True, 0, cap
+        side = "buy" if str(direction).lower() in ("buy", "long") else "sell"
+        try:
+            lock = self.__dict__.setdefault("_book_lock", asyncio.Lock())
+            async with lock:
+                reserved = self.__dict__.setdefault("_book_reserved", {})
+                if reserved.get(pair) == side:
+                    return True, 0, cap
+                n_open = len(await self.open_recorded_directional(side, exclude_pair=pair))
+                if n_open >= cap:
+                    return False, n_open, cap
+                reserved[pair] = side
+                return True, n_open, cap
+        except Exception as e:
+            logger.warning(f"[{pair}] book_check_and_reserve failed (fail open): {e}")
+            return True, 0, cap
+
     def note_recorded_this_run(self, pair: str, alert_key: str, direction: str, entry_ts: int) -> None:
         """Remember a Recorded trade written in this run (see get_active_trade). No I/O."""
         self.__dict__.setdefault("_recorded_this_run", {})[pair] = {
@@ -2846,7 +2915,7 @@ class RedisStateStore:
             "entry_ts": int(entry_ts), "elliott": is_elliott_key(alert_key),
         }
 
-    async def pair_record_state(self, pair: str, entry_ts: int, direction: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    async def pair_record_state(self, pair: str, entry_ts: int, direction: str, book_cap: bool = False) -> Tuple[str, Optional[Dict[str, Any]]]:
         """The one-trade-per-pair verdict for a NEW alert on `pair`:
         ('COOLDOWN', {hit_ts, until_ts}) | ('IGNORED', open_trade) | ('RECORDED', None).
         Same order and meaning as the MACD path in alerts.py; used by the Elliott module.
@@ -2862,6 +2931,12 @@ class RedisStateStore:
                 active = await self.get_active_trade(pair, elliott=None)
                 if active:
                     return "IGNORED", active
+            if book_cap:
+                _ok, _n_open, _cap = await self.book_check_and_reserve(pair, direction)
+                if not _ok:
+                    return "IGNORED", {"pair": pair, "alert_key": "", "direction": direction,
+                                       "entry_ts": int(entry_ts), "book_full": True,
+                                       "open_n": _n_open, "cap": _cap}
         except Exception as e:
             logger.warning(f"pair_record_state failed for {pair}: {e}")
         return "RECORDED", None

@@ -560,7 +560,7 @@ async def one_trade_verdicts(sdb: RedisStateStore, items: List[Tuple[str, str, s
             out[eid] = ("IGNORED", dict(taken[pair]))
             continue
         try:
-            state, detail = await sdb.pair_record_state(pair, int(ts), direction)
+            state, detail = await sdb.pair_record_state(pair, int(ts), direction, book_cap=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

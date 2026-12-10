@@ -63,13 +63,13 @@ from fetcher import (
 )
 from state import RedisStateStore, TokenBucket, _rc, candidate_snapshot
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_lines, baseline_proof_ok
-from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT
+from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check
 import threshold_engine as engine
 
 from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict, validate_vwap_cross,
     validate_cloud_cross, validate_conversion_cross, validate_equilibrium_cross,
-    _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk,
+    _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state,
 )
 from threshold_engine import hash_config_state
 from feature_store import FEATURE_SET_VERSION
@@ -561,6 +561,7 @@ async def _record_counterfactual_block(sdb: "RedisStateStore", pair_name: str, a
                     "effective_required": effective_required,
                     **rich_fields,
                     **exhaustion_trade_fields(context or {}, direction),
+                    **divergence_trade_fields(context or {}, direction, alert_key),
                 },
             )
     except Exception as e:
@@ -661,6 +662,10 @@ def _record_status_line(status: str, active: Optional[Dict[str, Any]]) -> str:
 
     # A malformed active-trade record must never raise here: this label is built
     # outside the safe message formatter, so an exception would drop the alert.
+    if status == "IGNORED" and active and active.get("book_full"):
+        side = "BUY" if str(active.get("direction", "")).lower() in ("buy", "long") else "SELL"
+        return (f"⏭ Ignored — directional book full ({active.get('open_n', '?')}/{active.get('cap', '?')} "
+                f"{side} trades already open), not recorded")
     if status == "IGNORED" and active:
         side = "buy" if str(active.get("direction", "")).lower() in ("buy", "long") else "sell"
         try:
@@ -681,7 +686,8 @@ def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int
     Never raises: any failure degrades to a plain header + setup line (verdict
     None) so an alert is never lost to a formatting bug."""
     try:
-        same = [i for i, k in enumerate(keys) if (k in BUY_ALERT_KEYS) == (direction == "buy")]
+        same = [i for i, k in enumerate(keys)
+                if (k in BUY_ALERT_KEYS or (k not in SELL_ALERT_KEYS and k.endswith("_buy"))) == (direction == "buy")]
         conflicting = len(same) < len(keys)
         def _ev(i: int) -> float:
             t = tq_by_key.get(keys[i]) or {}
@@ -1567,6 +1573,9 @@ _SHADOW_REASON_TEXT = {
     "trendline_shadow": "trendline (shadow mode)",
     "early_reversal": "early reversal (shadow mode)",
     "exhaustion_veto": "late-trend exhaustion",
+    "divergence_pullback_veto": "divergence-led pullback",
+    "pbt_confirm_gate": "pullback trigger broke, legacy gate refused",
+    "pbt_confirm_wick": "pullback trigger broke, wick/reversal test failed",
     "confluence_gate": "confluence gate",
 }
 
@@ -1629,7 +1638,7 @@ async def send_shadow_alert_notice(
         score_str = _fmt_score(e.get("score"), _tot) if (_tot > 0 and not _is_smc_row) else ""
         raw = str(e.get("reason") or "")
         why = _SHADOW_REASON_TEXT.get(raw) or raw.replace("rejected:", "rejected - ").replace("_", " ") or "shadow-tracked"
-        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else " �� SMC" if _is_smc_row else ""
+        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else " ���� SMC" if _is_smc_row else ""
         lines.append(f"{icon} {e['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Why: {why}{src_str} · {format_ist_time(int(e['entry_ts']), '%H:%M')} IST candle")
         lines.append(DIVIDER)
@@ -2201,6 +2210,71 @@ def exhaustion_message_line(context: Dict[str, Any], direction: str, keys: List[
     return (f"⏳ Late-trend risk {info['score']}/6 ({', '.join(info.get('reasons', []))}) | "
             f"{info['ext_atr']:.1f} ATR from EMA{cfg.EXHAUSTION_BASELINE_EMA}, {info['legs']} swing legs")
 
+_DIV_STATE: Dict[str, Tuple[int, Dict[str, Dict[str, Any]]]] = {}   # pair -> (candle ts, {"buy": info, "sell": info}); this run only
+
+def div_state_for(pair: str, ts: int, direction: str) -> Optional[Dict[str, Any]]:
+    """The divergence-led pullback info `_eval_alerts` computed for this pair and closed candle, or
+    None (rule off, pair not evaluated, older candle, data missing): the caller must not veto."""
+    if cfg.DIV_VETO_MODE == "off":
+        return None
+    hit = _DIV_STATE.get(pair)
+    if not hit or int(hit[0]) != int(ts):
+        return None
+    return (hit[1] or {}).get("buy" if str(direction).lower() == "buy" else "sell") or None
+
+def _div_applies(alert_key: str) -> bool:
+    """With-trend (continuation) alerts: everything except DIV_VETO_EXCLUDE_KEYS (the reversal family)."""
+    return alert_key not in cfg.DIV_VETO_EXCLUDE_KEYS
+
+def divergence_would_block(info: Optional[Dict[str, Any]], alert_key: str) -> bool:
+    """The rule's verdict for one alert, whatever the mode: state active and the alert is covered."""
+    return bool(info and info.get("status") == "ok" and info.get("veto") and _div_applies(alert_key))
+
+def divergence_vetoes(context: Dict[str, Any], alert_key: str) -> bool:
+    """True when the LIVE divergence veto must stop this alert. Off and shadow never block."""
+    if cfg.DIV_VETO_MODE != "live":
+        return False
+    side = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
+    return divergence_would_block(context.get(f"div_info_{side}"), alert_key)
+
+def divergence_fields_from_info(info: Optional[Dict[str, Any]], alert_key: str, pb_state: Optional[str] = None) -> Dict[str, Any]:
+    """Flat fields stored with a Recorded / Shadowed row (shared by the MACD and EMA21 paths).
+    div_would_block = 1 when the rule would stop this alert (it is only really stopped in live mode)."""
+    out: Dict[str, Any] = {}
+    if pb_state:
+        out["pb_state"] = str(pb_state)
+    if cfg.DIV_VETO_MODE == "off" or not info or info.get("status") != "ok":
+        return out
+    out["div_state"] = info.get("state", "none")
+    if info.get("release"):
+        out["div_release"] = info["release"]
+    if "votes" in info:
+        out.update({"div_ppo": info["ppo_div"], "div_rsi": info["rsi_div"], "div_age": info["j2_age"],
+                    "div_struct": info.get("struct_break", 0)})
+    out["div_would_block"] = int(divergence_would_block(info, alert_key))
+    return out
+
+def divergence_trade_fields(context: Dict[str, Any], direction: str, alert_key: str) -> Dict[str, Any]:
+    side = "buy" if str(direction).lower() == "buy" else "sell"
+    return divergence_fields_from_info(context.get(f"div_info_{side}"), alert_key, context.get(f"pullback_state_{side}"))
+
+def divergence_message_line(context: Dict[str, Any], direction: str, keys: List[str]) -> Optional[str]:
+    """Warning line on a DELIVERED alert that sits in an active or pending against-trend divergence
+    (shadow mode, or a pending structure break). A live-vetoed alert is never delivered."""
+    if cfg.DIV_VETO_MODE == "off" or not any(_div_applies(k) for k in keys):
+        return None
+    side = "buy" if direction == "buy" else "sell"
+    info = context.get(f"div_info_{side}") or {}
+    if info.get("status") != "ok" or info.get("state") not in ("active", "pending") \
+            or int(info.get("votes", 0)) < int(cfg.DIV_VETO_SHOW_MIN_VOTES):
+        return None
+    kind = "bearish" if side == "buy" else "bullish"
+    osc = "+".join(n for n, f in (("PPO", info.get("ppo_div")), ("RSI", info.get("rsi_div"))) if f)
+    tail = ("structure break pending" if info.get("state") == "pending"
+            else "not blocked (shadow)" if cfg.DIV_VETO_MODE == "shadow" else "not blocked")
+    return (f"↘ Divergence-led pullback risk: {kind} {osc} divergence {info.get('j2_age')} candles ago, "
+            f"no resumption yet — {tail}")
+
 def setup_message_line(setup_by_key: Dict[str, Optional[Dict[str, Any]]], keys: List[str]) -> Optional[str]:
     """One advisory line when an alert matches a published historical setup. Information only."""
     hit = next((setup_by_key[k] for k in keys if setup_by_key.get(k)), None)
@@ -2288,7 +2362,6 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
                 lines.append(
                     "⏸ Cooldown — recording paused until the "
                     f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
-        lines.append(f"⏰ {format_ist_time(gr.ts_curr, '%d-%m-%Y %H:%M IST')}")
         _PULLBACK_WATCH_QUEUE.append(
             (gr.pair_name, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines),
              side, int(gr.ts_curr))
@@ -2354,13 +2427,18 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
             + " and passes the common-relaxed gate with a strong / low-wick candle.",
             f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(stop)}. Price {_format_price(gr.close_curr)}",
         ]
+        _blk = (context.get("pbt_confirm_blocked") or {}).get(side)
+        if _blk:
+            _why_txt = ("the wick / reversal-candle test failed" if _blk.get("why") == "wick"
+                        else f"the common-relaxed gate failed ({_blk.get('why')})")
+            lines.insert(1, f"ℹ️ The previous trigger's level {_fmt_level(_blk['level'])} was broken on this candle, "
+                            f"but NO entry was taken: {_why_txt}.")
         if cfg.ENABLE_WIN_RATE_FILTER:
             _cd_hit = await sdb.in_trade_cooldown(gr.pair_name, int(gr.ts_curr), direction=side)
             if _cd_hit is not None:
                 lines.append(
                     "⏸ Cooldown — recording paused until the "
                     f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
-        lines.append(f"⏰ {format_ist_time(gr.ts_curr, '%d-%m-%Y %H:%M IST')}")
         _PULLBACK_WATCH_QUEUE.append(
             (gr.pair_name, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines),
              side, int(gr.ts_curr))
@@ -2386,7 +2464,8 @@ async def _log_watch_suppressed(sdb: RedisStateStore, pair: str, context: Dict[s
             {"open_direction": open_trade.get("direction"), "open_key": open_trade.get("alert_key"),
              "same_direction": bool(same), "snap": candidate_snapshot(context, ts=ts)})
 
-async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_run: logging.Logger, suppress: bool = False) -> int:
+async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_run: logging.Logger, suppress: bool = False,
+    bias_context: Optional[BiasContext] = None) -> int:
     """Send the queued WATCH entries as one (or, if long, a few) messages. A failed
     send or a suppressed flush (kill switch) releases the claims so nothing is lost
     silently. Never raises."""
@@ -2416,20 +2495,29 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
         items = kept
         if not items:
             return 0
+    bias_footer = ""
+    if cfg.ENABLE_BIAS_HEADER and bias_context is not None:
+        bias_footer = "\n" + _format_bias_header(bias_context)
     chunks: List[List[Tuple[str, str, str, str, int]]] = [[]]
     size = 0
     for it in items:
-        if chunks[-1] and size + len(it[2]) + 2 > 3800:
+        cost = len(it[2]) + len(DIVIDER) + 2
+        if chunks[-1] and size + cost > 3700:
             chunks.append([])
             size = 0
         chunks[-1].append(it)
-        size += len(it[2]) + 2
+        size += cost
     sent = 0
     for chunk in chunks:
         ok = False
         if not suppress:
             try:
-                ok = bool(await telegram_queue.send("\n\n".join(it[2] for it in chunk)))
+                _ts = max(int(it[4]) for it in chunk)
+                _datetime_line = (
+                    f"📆  {escape_markdown_v2(format_ist_time(_ts, '%d-%m-%Y'))}" + " " * 24
+                    + f"⏰ {escape_markdown_v2(format_ist_time(_ts, '%H:%M IST'))}")
+                _msg = "\n".join(it[2] + "\n" + DIVIDER for it in chunk) + bias_footer + "\n" + _datetime_line
+                ok = bool(await telegram_queue.send(_msg))
             except Exception as e:
                 logger_run.warning(f"pullback WATCH send failed: {e}")
         if ok:
@@ -2754,6 +2842,21 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     f"after a {_pbc.get('retrace', 0) * 100:.0f}% / {_pbc.get('depth_atr', 0):.1f} ATR pullback; "
                     f"its {'high' if _pbc_buy else 'low'} {_fmt_level(_pbc['level'])} broken {_pbc.get('bars_after')} candle(s) later "
                     f"(void beyond {_fmt_level(_pbc['stop_level'])})")
+        pullback_confirm_blocked: Dict[str, Dict[str, Any]] = {}
+        if cfg.ENABLE_PULLBACK_CONFIRM_ALERT:
+            for _pbs, _pbc_raw, _pbc_ok in (("buy", gr.pbt_confirm_buy, pullback_confirm_buy),
+                                            ("sell", gr.pbt_confirm_sell, pullback_confirm_sell)):
+                if not _pbc_raw or _pbc_ok:
+                    continue
+                _pb_why = "gate"
+                try:
+                    _pb_why = legacy_common_wick_check(pair_name, data_15m, i15)[_pbs][1] or "gate"
+                except Exception as _pbw_err:
+                    logger_pair.debug(f"[{pair_name}] pullback blocked-reason lookup failed: {_pbw_err}")
+                pullback_confirm_blocked[_pbs] = {
+                    "why": str(_pb_why), "level": _pbc_raw.get("level"), "trigger_ts": _pbc_raw.get("ts"),
+                    "bars_after": _pbc_raw.get("bars_after"),
+                }
 
         fib_reversal_buy, fib_reversal_sell = False, False
         fib_reversal_reason = None
@@ -2884,6 +2987,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             "pullback_confirm_buy": pullback_confirm_buy, "pullback_confirm_sell": pullback_confirm_sell,
             "pullback_confirm_reason": pullback_confirm_reason,
             "pbt_trigger_buy": gr.pbt_trigger_buy, "pbt_trigger_sell": gr.pbt_trigger_sell,
+            "pbt_confirm_blocked": pullback_confirm_blocked,
         }
         context["pullback_state_buy"] = context["pullback_state_sell"] = "none"
         context["pullback_info_buy"] = context["pullback_info_sell"] = {}
@@ -2917,6 +3021,23 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     context[f"exhaustion_veto_{_side}"] = bool(_ex_info.get("veto"))
             except Exception as _ex_err:
                 logger_pair.warning(f"[{pair_name}] exhaustion score failed: {_ex_err}", exc_info=cfg.DEBUG_MODE)
+        context["div_info_buy"] = context["div_info_sell"] = {}
+        _DIV_STATE.pop(pair_name, None)
+        if cfg.DIV_VETO_MODE != "off" and gr.atr_short_arr is not None:
+            try:
+                _dv_ppohist = np.asarray(ppo_gate_arr, dtype=float) - np.asarray(ppo_gate_signal_arr, dtype=float)
+                for _side, _is_buy in (("buy", True), ("sell", False)):
+                    context[f"div_info_{_side}"] = _divergence_pullback_state(
+                        data_15m.open, data_15m.high, data_15m.low, data_15m.close,
+                        gr.atr_short_arr, _dv_ppohist, smooth_rsi, i15, _is_buy, cfg,
+                    )
+                _DIV_STATE[pair_name] = (int(gr.ts_curr), {"buy": context["div_info_buy"], "sell": context["div_info_sell"]})
+            except Exception as _dv_err:
+                logger_pair.warning(f"[{pair_name}] divergence state failed: {_dv_err}", exc_info=cfg.DEBUG_MODE)
+        for _pbs, _pbb in (context.get("pbt_confirm_blocked") or {}).items():
+            context.setdefault("pbt_blocked_wick_hits" if _pbb["why"] == "wick" else "pbt_blocked_gate_hits", []).append((
+                f"↩️{'🟢' if _pbs == 'buy' else '🔴'} Pullback Trigger {_pbs.upper()}",
+                f"Trigger level broken, entry blocked: {_pbb['why']}", f"pullback_confirm_{_pbs}"))
         ppo_ctx = {"curr": ppo_curr, "prev": ppo_prev}
         ppo_sig_ctx = {"curr": ppo_sig_curr, "prev": ppo_sig_prev}
         rsi_ctx = {"curr": rsi_curr, "prev": rsi_prev, "ema_curr": rsi_ema_curr, "ema_prev": rsi_ema_prev}
@@ -3173,6 +3294,17 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         )
                     continue
 
+                if divergence_vetoes(context, alert_key):
+                    _dv_side = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
+                    if cfg.DEBUG_MODE:
+                        logger_pair.debug(f"Skipping {alert_key}: divergence-led pullback "
+                                          f"{context.get(f'div_info_{_dv_side}')}")
+                    if not _brain_disabled:
+                        context.setdefault("divergence_veto_hits", []).append(
+                            (def_.title, extra, def_.key)
+                        )
+                    continue
+
                 if alert_key.startswith("tl_") and cfg.TRENDLINE_SHADOW_MODE:
                     # Trendline shadow mode: never sent; shadow-tracked at dispatch
                     # as "trendline_shadow" so results can be reviewed before going live.
@@ -3347,6 +3479,9 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
     _pb_hits = context.pop("pullback_unconfirmed_hits", None) or []
     _tl_hits = context.pop("trendline_shadow_hits", None) or []
     _ex_hits = context.pop("exhaustion_veto_hits", None) or []
+    _dv_hits = context.pop("divergence_veto_hits", None) or []
+    _pbg_hits = context.pop("pbt_blocked_gate_hits", None) or []
+    _pbw_hits = context.pop("pbt_blocked_wick_hits", None) or []
     _er_hits = context.pop("early_reversal_hits", None) or []
 
     async def _persist_resets_when_blocked() -> None:
@@ -3536,6 +3671,25 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     gr=gr, context=context,
                     logger_pair=logger_pair,
                 )
+            _dv_pass = _disabled_hits_passing_confluence(_dv_hits, _confluence_for, _dis_floor)
+            if _dv_pass:
+                await _record_counterfactual_block(
+                    sdb, pair_name, _dv_pass, ts_curr, close_curr,
+                    block_reason="divergence_pullback_veto",
+                    confluence_scores={ak: _confluence_for(ak) for _, _, ak in _dv_pass},
+                    gr=gr, context=context,
+                    logger_pair=logger_pair,
+                )
+            for _pb_hits_x, _pb_reason in ((_pbg_hits, "pbt_confirm_gate"), (_pbw_hits, "pbt_confirm_wick")):
+                _pbx_pass = _disabled_hits_passing_confluence(_pb_hits_x, _confluence_for, _dis_floor)
+                if _pbx_pass:
+                    await _record_counterfactual_block(
+                        sdb, pair_name, _pbx_pass, ts_curr, close_curr,
+                        block_reason=_pb_reason,
+                        confluence_scores={ak: _confluence_for(ak) for _, _, ak in _pbx_pass},
+                        gr=gr, context=context,
+                        logger_pair=logger_pair,
+                    )
             _tl_pass = _disabled_hits_passing_confluence(_tl_hits, _confluence_for, _dis_floor)
             if _tl_pass:
                 await _record_counterfactual_block(
@@ -3889,6 +4043,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                                 # Same exhaustion fields trigger_context stores, so a rule mined from them can match live.
                                 **exhaustion_trade_fields(
                                     context, "buy" if alert_key in BUY_ALERT_KEYS else "sell"),
+                                **divergence_trade_fields(
+                                    context, "buy" if alert_key in BUY_ALERT_KEYS else "sell", alert_key),
                             }
                             hyp_ctx = live_context
                             tq = await brain_engine.get_trade_quality(
@@ -4161,6 +4317,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     "gaussian_gate_ok_buy": gr.gaussian_gate_ok_buy,
                     "gaussian_gate_ok_sell": gr.gaussian_gate_ok_sell,
                     **exhaustion_trade_fields(context, direction),
+                    **divergence_trade_fields(context, direction, alert_key),
                 }
                 if cfg.ENABLE_BRAIN and cfg.BRAIN_SHADOW_MODE:
                     await sdb.record_shadow_pending_outcome(
@@ -4206,17 +4363,45 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
 
             if cfg.ENABLE_SINGLE_ACTIVE_TRADE:
                 if record_status == "IGNORED":
-                    logger_pair.info(
-                        f"[{pair_name}] NOT RECORDED ts={ts_curr}: trade already open "
-                        f"({(record_active or {}).get('alert_key')} @ {(record_active or {}).get('entry_ts')})"
-                    )
+                    _book_full = bool((record_active or {}).get("book_full"))
+                    if _book_full:
+                        logger_pair.info(
+                            f"[{pair_name}] NOT RECORDED ts={ts_curr}: directional book full "
+                            f"({(record_active or {}).get('open_n')}/{(record_active or {}).get('cap')} "
+                            f"{(record_active or {}).get('direction')})"
+                        )
+                    else:
+                        logger_pair.info(
+                            f"[{pair_name}] NOT RECORDED ts={ts_curr}: trade already open "
+                            f"({(record_active or {}).get('alert_key')} @ {(record_active or {}).get('entry_ts')})"
+                        )
                     DEDUP_STATS["unscored_open_trade"] += len(alerts_to_send)
                     if sink is None:
                         for _t, _e, _k in alerts_to_send:
                             _cs, _ct, _cv = _confluence_for(_k)
                             await sdb.log_candidate_event(
                                 pair_name, _k, "buy" if _k in BUY_ALERT_KEYS else "sell", int(ts_curr),
-                                "ignored_open_trade",
+                                "ignored_book_full" if _book_full else "ignored_open_trade",
+                                {"open_key": (record_active or {}).get("alert_key"),
+                    _book_full = bool((record_active or {}).get("book_full"))
+                    if _book_full:
+                        logger_pair.info(
+                            f"[{pair_name}] NOT RECORDED ts={ts_curr}: directional book full "
+                            f"({(record_active or {}).get('open_n')}/{(record_active or {}).get('cap')} "
+                            f"{(record_active or {}).get('direction')})"
+                        )
+                    else:
+                        logger_pair.info(
+                            f"[{pair_name}] NOT RECORDED ts={ts_curr}: trade already open "
+                            f"({(record_active or {}).get('alert_key')} @ {(record_active or {}).get('entry_ts')})"
+                        )
+                    DEDUP_STATS["unscored_open_trade"] += len(alerts_to_send)
+                    if sink is None:
+                        for _t, _e, _k in alerts_to_send:
+                            _cs, _ct, _cv = _confluence_for(_k)
+                            await sdb.log_candidate_event(
+                                pair_name, _k, "buy" if _k in BUY_ALERT_KEYS else "sell", int(ts_curr),
+                                "ignored_book_full" if _book_full else "ignored_open_trade",
                                 {"open_key": (record_active or {}).get("alert_key"),
                                  "open_direction": (record_active or {}).get("direction"),
                                  "open_entry_ts": (record_active or {}).get("entry_ts"),
@@ -4347,6 +4532,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     ),
                     **exhaustion_trade_fields(
                         context, "buy" if alert_key in BUY_ALERT_KEYS else "sell"),
+                    **divergence_trade_fields(
+                        context, "buy" if alert_key in BUY_ALERT_KEYS else "sell", alert_key),
                 }
                 # ── NEW: compute effective score after macro/cluster ──
                 eff_score = s
@@ -4582,11 +4769,18 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             record_status != "COOLDOWN"
             and cfg.ENABLE_SINGLE_ACTIVE_TRADE and alerts_to_send and cfg.ENABLE_WIN_RATE_FILTER
         ):
-
             record_active = await sdb.get_active_trade(pair_name)
             if record_active:
                 record_status = "IGNORED"
             record_line = _record_status_line(record_status, record_active)
+        if record_status == "RECORDED" and alerts_to_send and cfg.ENABLE_WIN_RATE_FILTER and cfg.ENABLE_SINGLE_ACTIVE_TRADE:
+            _bk_dir = "buy" if is_buy_batch else "sell"
+            _bk_ok, _bk_n, _bk_cap = await sdb.book_check_and_reserve(pair_name, _bk_dir)
+            if not _bk_ok:
+                record_status = "IGNORED"
+                record_active = {"pair": pair_name, "alert_key": "", "direction": _bk_dir,
+                                 "entry_ts": int(ts_curr), "book_full": True, "open_n": _bk_n, "cap": _bk_cap}
+                record_line = _record_status_line(record_status, record_active)
         if record_status == "RECORDED" and alerts_to_send and cfg.ENABLE_BRAIN:
             # Never blocks anything: the alert is sent AND recorded. The open shadow row is
             # flagged overlapped_by_recorded when the trade is written (state.mark_shadow_overlap).
@@ -4633,6 +4827,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 pullback_line=_join_lines(
                     pullback_message_line(context, direction, keys),
                     exhaustion_message_line(context, direction, keys),
+                    divergence_message_line(context, direction, keys),
                     setup_message_line(alert_setup_by_key, keys),
                 ),
                 decision_sink=advisor_seen,
@@ -4823,7 +5018,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
 
         # ═════════════════════════════════════════════════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
-        # ═════════════════════════════════════════════════════════════
+        # ════════════════════════════════════════════════���════════════
         async def _refund_alert_budget(n: int) -> None:
             """Undo the optimistic budget reservation when a send does not go out."""
             if n > 0 and alerts_sent_ref is not None and alerts_sent_lock is not None:
@@ -4893,6 +5088,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 pullback_line=_join_lines(
                     pullback_message_line(context, direction, keys),
                     exhaustion_message_line(context, direction, keys),
+                    divergence_message_line(context, direction, keys),
                     setup_message_line(alert_setup_by_key, keys),
                 ),
                 decision_sink=advisor_seen,

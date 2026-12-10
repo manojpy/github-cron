@@ -1576,6 +1576,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         pullback_sent = await flush_pullback_watch(
             state_db, telegram_queue, logger_main,
             suppress=bool(kill_switch_active_run or kill_switch_tripped_this_run),
+            bias_context=bias_context,
         )
         if pullback_sent:
             logger_main.info(f"👀 Pullback WATCH: {pullback_sent} setup(s) sent in one message")

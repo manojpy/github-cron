@@ -2727,6 +2727,101 @@ def _pullback_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.nd
             break
     return fresh, confirmed
 
+def _divergence_pullback_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
+    atr: np.ndarray, ppohist: np.ndarray, rsi: np.ndarray, i15: int,
+    is_buy: bool, cfg_obj: BotConfig) -> Dict[str, Any]:
+    """Stateless: is a with-trend entry on closed candle i15 firing into a divergence-led pullback?
+
+    is_buy=True asks about a BUY (continuation of an up-move): is there a CONFIRMED bearish
+    divergence (price makes an equal/higher swing high while the PPO histogram and/or the
+    smoothed RSI makes a lower one) that is still valid, with no confirmed resumption since?
+    is_buy=False is the exact mirror (bullish divergence at swing lows, for a SELL).
+
+    state   "active"   divergence valid, not released            -> veto when the rule is live
+            "pending"  divergence valid but DIV_VETO_REQUIRE_STRUCTURE is on and the neckline
+                       (lowest low between the two swing highs) has not been closed through yet
+            "released" a divergence was found and has been released; info["release"] says why:
+                       "invalidated" a close beyond the divergence extreme (+ DIV_VETO_INVALIDATE_ATR ATR),
+                       "resumed" a close beyond ANY lower swing high formed after it
+                       (confirmed swing break = the trend moves again), "ttl" older than DIV_VETO_TTL_BARS
+            "none"     no divergence in the TTL window
+            status "unknown" = missing / non-finite data: the caller treats it as no veto (fail open).
+    Closed candles <= i15 only; swings are confirmed by EXHAUSTION_SWING_BARS candles on each side
+    (same pivot rule, lookback and RSI threshold as _exhaustion_risk), so the verdict for a candle
+    never changes when later candles arrive. No state is stored anywhere."""
+    base: Dict[str, Any] = {"status": "unknown", "state": "none", "veto": False, "release": ""}
+    lb = int(cfg_obj.EXHAUSTION_LOOKBACK_CANDLES)
+    swing = int(cfg_obj.EXHAUSTION_SWING_BARS)
+    ttl = int(cfg_obj.DIV_VETO_TTL_BARS)
+    if i15 < 30 or i15 >= len(c):
+        return base
+    start = max(0, i15 - lb)
+    if i15 - start < 30:
+        return base
+    a = float(atr[i15])
+    if not np.isfinite(a) or a <= 0:
+        return base
+    if is_buy:
+        hh, ll, cc, ph, rr = h, l, c, ppohist, rsi
+    else:
+        hh, ll, cc, ph, rr = -l, -h, -c, -ppohist, -rsi
+    if not (np.all(np.isfinite(hh[start:i15 + 1])) and np.all(np.isfinite(ll[start:i15 + 1]))
+            and np.all(np.isfinite(cc[start:i15 + 1]))):
+        return base
+    out = dict(base)
+    out["status"] = "ok"
+    sh: List[int] = []
+    for j in range(start + swing, i15 - swing + 1):
+        hj = hh[j]
+        if hj > np.max(hh[j - swing:j]) and hj >= np.max(hh[j + 1:j + swing + 1]):
+            sh.append(j)
+    min_votes = int(cfg_obj.DIV_VETO_MIN_VOTES)
+    rsi_min = float(cfg_obj.EXHAUSTION_RSI_DIV_MIN)
+    found: Optional[Tuple[int, int, bool, bool]] = None
+    expired = False
+    for k in range(len(sh) - 1, 0, -1):
+        j1, j2 = sh[k - 1], sh[k]
+        if i15 - j2 > ttl:
+            expired = True
+            break
+        if hh[j2] < hh[j1]:
+            continue
+        ppo_div = bool(np.isfinite(ph[j1]) and np.isfinite(ph[j2]) and ph[j2] < ph[j1])
+        rsi_div = bool(np.isfinite(rr[j1]) and np.isfinite(rr[j2]) and rr[j2] < rr[j1] - rsi_min)
+        if int(ppo_div) + int(rsi_div) >= min_votes:
+            found = (j1, j2, ppo_div, rsi_div)
+            break
+    if found is None:
+        if expired:
+            out["release"] = "ttl"
+            out["state"] = "released"
+        return out
+    j1, j2, ppo_div, rsi_div = found
+    ext = float(hh[j2])
+    sign = 1.0 if is_buy else -1.0
+    out.update({
+        "j2_age": int(i15 - j2), "ppo_div": int(ppo_div), "rsi_div": int(rsi_div),
+        "votes": int(ppo_div) + int(rsi_div), "level": round(sign * ext, 8),
+    })
+    after = cc[j2 + 1:i15 + 1]
+    buf = float(cfg_obj.DIV_VETO_INVALIDATE_ATR) * a
+    if len(after) and float(np.max(after)) > ext + buf:
+        out["state"], out["release"] = "released", "invalidated"
+        return out
+    for jr in (j for j in sh if j > j2 and hh[j] < ext):
+        if i15 > jr and float(np.max(cc[jr + 1:i15 + 1])) > float(hh[jr]):
+            out["state"], out["release"] = "released", "resumed"
+            return out
+    neck = float(np.min(ll[j1:j2 + 1]))
+    out["neckline"] = round(sign * neck, 8)
+    struck = bool(len(after) and float(np.min(after)) < neck)
+    out["struct_break"] = int(struck)
+    if bool(cfg_obj.DIV_VETO_REQUIRE_STRUCTURE) and not struck:
+        out["state"] = "pending"
+        return out
+    out["state"], out["veto"] = "active", True
+    return out
+
 def _exhaustion_risk(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
     atr: np.ndarray, ppohist: np.ndarray, rsi: np.ndarray, i15: int,
     is_buy: bool, cfg_obj: BotConfig) -> Tuple[int, Dict[str, Any]]:

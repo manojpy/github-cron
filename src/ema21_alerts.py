@@ -53,19 +53,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from alerts import (
     DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
-    queue_failed_alert,
+    queue_failed_alert, div_state_for, divergence_fields_from_info, divergence_would_block,
+    divergence_message_line, build_pair_msg_and_verdict, format_cloud_votes, _join_lines,
 )
 from bot_config import Constants, cfg, format_ist_time, json_dumps, logger
 from config_base import normalize_timestamp_array
 from fetcher import detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array
-from gates import passes_legacy_common_wick
+from gates import LEGACY_COMMON_SNAPSHOT, passes_legacy_common_wick
 from indicators import (
     calculate_cirrus_cloud_numpy, calculate_dynamic_flow_ribbon_numpy,
     calculate_vwap_numpy, ema_loop_pine,
@@ -78,7 +78,7 @@ from smc_engine import contiguous_start
 from state import RedisKeyPrefix, RedisStateStore, _execute_pipeline, _rc
 
 __all__ = ["Setup", "Ema21Signal", "LineSpec", "LINES", "evaluate_side", "scan_pair", "run_ema21_scan",
-           "enabled_lines", "format_ema21_message", "EMA21_FEATURE_VERSION", "KEYS", "FUNNEL_KEY"]
+           "enabled_lines", "format_ema21_pair_message", "EMA21_FEATURE_VERSION"
 
 INTERVAL_MIN = 15
 EMA21_FEATURE_VERSION = "ema21_2"
@@ -123,7 +123,6 @@ def enabled_lines() -> List[str]:
     if cfg.CIRRUS_RETEST_ENABLED:
         out.append("cirrus")
     return out
-
 
 def _deliver_on(line: str) -> bool:
     return bool(cfg.EMA21_RETEST_DELIVER if line == "ema21" else cfg.LINE_RETEST_DELIVER)
@@ -267,6 +266,7 @@ class Ema21Signal:
     line: str = "ema21"
     blocked: str = ""            # "" = deliverable; otherwise the disposition written to the shadow row
     gate: Optional[Dict[str, Any]] = None
+    div: Optional[Dict[str, Any]] = None      # divergence-led pullback info for this pair/side (None = rule off or no data)
 
     @property
     def spec(self) -> LineSpec:
@@ -460,6 +460,9 @@ def scan_pair(pair: str, pd_15m: Any, pd_5m: Any, reference_time: int,
                 if not ok_g:
                     blocked = f"legacy_gate:{why}"
                     res.events.append((name, side, "filtered_legacy_gate", int(ts[last]), s.qual))
+                _dv = div_state_for(pair, int(ts[last]), side)
+                if not blocked and cfg.DIV_VETO_MODE == "live" and divergence_would_block(_dv, spec.keys[side]):
+                    blocked = "divergence_pullback_veto"
                 r = s.retest
                 res.signals.append(Ema21Signal(
                     pair=pair, side=side, key=spec.keys[side], ts=int(ts[last]), price=float(c[last]),
@@ -471,7 +474,7 @@ def scan_pair(pair: str, pd_15m: Any, pd_5m: Any, reference_time: int,
                     cross_close=float(c[s.cross]), retest_close=float(c[r]),
                     retest_extreme=float(l[r] if buy else h[r]),
                     break_extreme=float(h[last] if buy else l[last]),
-                    line=name, blocked=blocked, gate=gate_detail))
+                    line=name, blocked=blocked, gate=gate_detail, div=_dv))
                 if not blocked:
                     res.events.append((name, side, "signal", int(ts[last]), s.qual))
     return res
@@ -495,56 +498,63 @@ def _qual_text(s: Ema21Signal) -> str:
         return f"{s.pattern} (reversal pattern)"
     return f"{which} {wick} ≤ {int(Constants.MIN_WICK_RATIO * 100)}%"
 
-def _signal_block(s: Ema21Signal, now: int, record_line: Optional[str] = None) -> str:
-    e = escape_markdown_v2
-    buy = s.side == "buy"
-    icon = "🟢" if buy else "🔴"
-    word = "BUY" if buy else "SELL"
-    label = s.spec.label
-    cross_col, retest_col, break_col = ("green", "red", "green") if buy else ("red", "green", "red")
-    side_word, wick_word, edge = ("above", "lower", "high") if buy else ("below", "upper", "low")
-    dipped = (s.retest_extreme < s.ema_retest) if buy else (s.retest_extreme > s.ema_retest)
-    lines = [
-        e(f"{icon} {s.pair} — {label.upper()} RETEST {word}"),
-        e(f"Price: {_px(s.price)} · retest {edge} {_px(s.level)} broken by {s.break_by}"),
-        e(f"📈 Crossover {_hm(s.cross_ts)}: {cross_col} candle closed {_px(s.cross_close)} {side_word} {label} {_px(s.ema_cross)}"),
-        e(f"🔁 Retest {_hm(s.retest_ts)} (candle {s.candles_cross_to_retest} after crossover): {retest_col} candle closed "
-          f"{_px(s.retest_close)} {side_word} {label} {_px(s.ema_retest)}"
-          f"{f', {wick_word} wick pierced the line' if dipped else ''}"),
-        e(f"⚡ Breakout {_hm(s.ts)} ({s.candles_retest_to_break} candle(s) after retest): {break_col} candle "
-          f"{edge} {_px(s.break_extreme)} through {_px(s.level)}"),
-        e(f"✅ Breakout candle qualified by: {_qual_text(s)}"),
-    ]
-    if s.gate and s.gate.get("state") == "pass":
-        lines.append(e("🛡 Common conditions ✓ (relaxed trend · wick/reversal"
-                       + (" · 45m Gaussian ✓)" if s.gate.get("gaussian45") else ")")))
-    lat = max(0, int(now) - (int(s.ts) + 900))
-    lines.append(e(f"⏱️ {lat}s after candle close"))
-    lines.append(e(f"ID {s.setup_id}"))
-    if record_line:
-        lines.append(e(record_line))
-    return "\n".join(lines)
+_LINE_EMOJI = {"ema21": "📈", "vwap": "〰️", "flow": "🌊", "cirrus": "☁️"}
+_QUAL_RANK = {"both": 0, "pattern": 1, "wick": 2}
+_LINE_RANK = {n: i for i, n in enumerate(LINES)}
 
-def format_ema21_message(sigs: List[Ema21Signal], bias_context: Optional[Any] = None,
-                         now: Optional[int] = None,
-                         record_lines: Optional[Dict[str, str]] = None) -> str:
+
+def _line_detail(s: Ema21Signal) -> str:
+    """One compact line per retest line that fired: crossover -> retest -> breakout."""
+    return (f"{_LINE_EMOJI.get(s.line, '📈')} {s.spec.label}: crossover {_hm(s.cross_ts)} → retest {_hm(s.retest_ts)} "
+            f"→ breakout {_hm(s.ts)} through {_px(s.level)} ({_qual_text(s)})")
+
+
+def _group_signals(selected: List[Ema21Signal]) -> List[List[Ema21Signal]]:
+    """One group per pair and side. Inside a group the signal with the best breakout candle
+    (wick AND pattern > pattern > wick, then the fixed line order) comes first and is the one
+    that is Recorded; the others are Shadowed as merged into it."""
+    groups: Dict[Tuple[str, str], List[Ema21Signal]] = {}
+    for s in selected:
+        groups.setdefault((s.pair, s.side), []).append(s)
+    out: List[List[Ema21Signal]] = []
+    for g in groups.values():
+        g.sort(key=lambda x: (_QUAL_RANK.get(x.qual, 3), _LINE_RANK.get(x.line, 9)))
+        out.append(g)
+    return out
+
+
+def format_ema21_pair_message(sigs: List[Ema21Signal], bias_context: Optional[Any] = None,
+                              record_line: Optional[str] = None, ignored: bool = False,
+                              log: Optional[logging.Logger] = None) -> str:
+    """ONE message for one pair, one side, one candle, in the layout of the MACD alerts
+    (header, conviction / verdict, alert names, record line, Brain, Edge, Why, Risk, SL / TP,
+    evidence block, cloud-vote line, bias bar, date). All the retest lines that fired are
+    named in the one alert. `ignored` = not recorded (a trade is open / cooldown / book full):
+    the short form, as for the MACD alerts."""
+    s0 = sigs[0]
+    buy = s0.side == "buy"
+    word, dot = ("BUY", "🟢") if buy else ("SELL", "🔴")
+    keys = [s.key for s in sigs]
+    items = [(f"{_LINE_EMOJI.get(s.line, '📈')}{dot} {s.spec.label} Retest {word}", _line_detail(s)) for s in sigs]
+    detail = "\n".join(_line_detail(s) for s in sigs)
+    div_line = divergence_message_line({f"div_info_{s0.side}": s0.div}, s0.side, keys)
+    cloud_line = None
+    snap = LEGACY_COMMON_SNAPSHOT.get(s0.pair)
+    if not ignored and snap and snap.get("ts") == int(s0.ts):
+        cloud_line = format_cloud_votes(*snap["clouds_buy" if buy else "clouds_sell"])
+    body, _verdict = build_pair_msg_and_verdict(
+        pair=s0.pair, direction=s0.side, price=s0.price, ts=int(s0.ts), score=None, total=None,
+        items=items, keys=keys, tq_by_key={}, votes=None, required=None, bias_context=bias_context,
+        logger_pair=log or logger, record_line=record_line,
+        pullback_line=_join_lines(detail, div_line), cloud_line=cloud_line, short=ignored,
+    )
+    ts = int(s0.ts)
     e = escape_markdown_v2
-    now = int(time.time()) if now is None else int(now)
-    record_lines = record_lines or {}
-    body = "\n\n".join(_signal_block(s, now, record_lines.get(s.eid)) for s in sigs)
-    ts = max(int(s.ts) for s in sigs)
-    foot = (f"📆  {e(format_ist_time(ts, '%d-%m-%Y'))}{' ' * 24}"
-            f"⏰ {e(format_ist_time(ts, '%H:%M IST'))}")
-    names = []
-    for s in sigs:
-        if s.spec.label not in names:
-            names.append(s.spec.label)
-    tail = [e(f"{' / '.join(names)} retest · independent of the MACD alerts · event, not advice"), DIVIDER]
+    tail = [DIVIDER]
     if cfg.ENABLE_BIAS_HEADER and bias_context is not None:
         tail.append(_format_bias_header(bias_context))
-    tail.append(foot)
+    tail.append(f"📆  {e(format_ist_time(ts, '%d-%m-%Y'))}{' ' * 24}⏰ {e(format_ist_time(ts, '%H:%M IST'))}")
     return f"{body}\n" + "\n".join(tail)
-
 
 # ── shadow rows ───────────────────────────────────────────────────────────
 def _row_context(s: Ema21Signal, disp: str, delivered: bool, recorded: bool = False) -> Dict[str, Any]:
@@ -560,6 +570,7 @@ def _row_context(s: Ema21Signal, disp: str, delivered: bool, recorded: bool = Fa
         "smc_event_id": s.eid,
         "smc_setup_id": s.eid,
         "smc_exp": {},
+        **divergence_fields_from_info(s.div, s.key),
         "ema21": {
             "line": s.line,
             "qual": s.qual, "pattern": s.pattern, "wick_ratio": s.wick_ratio,
@@ -790,54 +801,70 @@ async def _count_funnel(sdb: RedisStateStore, funnel: List[Tuple[str, FunnelEven
 
 async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, releases,
                    bias_context) -> Tuple[set, set, Dict[str, str]]:
-    """ONE Telegram message for the selected signals, then (SMC_WRITE_RECORDED_TRADES) a Recorded
-    row for each signal the one-trade rule allows. Returns (delivered ids, ids that have a
-    Recorded row or owe one through the DLQ, reason for each delivered-but-not-recorded id).
+    """ONE Telegram message per pair and side (all the retest lines that fired on that candle are
+    named in it), then (SMC_WRITE_RECORDED_TRADES) ONE Recorded row for it when the one-trade rule
+    and the directional book allow. The other lines of the group are Shadowed as
+    `delivered_merged_into:<recorded key>`. Returns (delivered ids, ids that have a Recorded row or
+    owe one through the DLQ, disposition for each delivered-but-not-Recorded id).
     A failed send is parked in the DLQ with the rows it owes; if even that fails the delivery
-    claims are released so the next run can retry."""
+    claims of that group are released so the next run can retry."""
+    groups = _group_signals(selected)
     rec_state = await one_trade_verdicts(
-        sdb, [(s.eid, s.pair, s.key, s.side, int(s.ts)) for s in selected], log)
-    recordable = [s for s in selected if rec_state.get(s.eid, ("", None))[0] == "RECORDED"]
-    record_lines = {eid: _record_status_line(*st) for eid, st in rec_state.items()}
-    message = format_ema21_message(selected, bias_context, record_lines=record_lines)
-    kws = [_recorded_kwargs(s) for s in recordable]
-    sent = False
-    try:
-        sent = bool(await tg.send(message))
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        log.error(f"EMA21 Telegram send raised: {exc!r}")
-    ids = {s.eid for s in selected}
+        sdb, [(g[0].eid, g[0].pair, g[0].key, g[0].side, int(g[0].ts)) for g in groups], log)
+    delivered_ids: set = set()
+    recorded_ids: set = set()
     disp_over: Dict[str, str] = {}
-    for eid, (state, _det) in rec_state.items():
-        if state != "RECORDED":
-            disp_over[eid] = f"delivered_not_recorded:{state.lower()}"
-            stats["record_blocked"] += 1
-    if sent:
-        stats["delivered"] += len(selected)
-        failed = await write_recorded(sdb, kws, log)
-        recorded: set = set()
-        for i, s in enumerate(recordable):
-            if i in failed:
-                disp_over[s.eid] = "delivered_record_failed"
-                stats["errors"] += 1
-                log.error(f"[{s.pair}] EMA21 alert sent but its Recorded row could not be written: {s.key} @ {int(s.ts)}")
-            else:
-                recorded.add(s.eid)
-                stats["recorded"] += 1
-        return ids, recorded, disp_over
-    queued = await queue_failed_alert(sdb, "EMA21", message, int(reference_time), [], "ema21", log,
-                                      outcomes=kws)
-    if queued:
-        for eid in ids:
-            why_not[eid] = "send_failed_queued"
-        return ids, {s.eid for s in recordable}, disp_over
-    for s in selected:
-        releases.append(f"e21d:{s.eid}")
-        why_not[s.eid] = "send_failed"
-    stats["errors"] += 1
-    return set(), set(), {}
+    for g in groups:
+        primary = g[0]
+        st = rec_state.get(primary.eid)
+        state = st[0] if st else ""
+        recordable = state == "RECORDED"
+        record_line = _record_status_line(*st) if st else None
+        message = format_ema21_pair_message(g, bias_context, record_line=record_line,
+                                            ignored=state in ("IGNORED", "COOLDOWN"), log=log)
+        kws = [_recorded_kwargs(primary)] if recordable else []
+        sent = False
+        try:
+            sent = bool(await tg.send(message))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.error(f"EMA21 Telegram send raised: {exc!r}")
+        ids = {s.eid for s in g}
+        for s in g[1:]:
+            disp_over[s.eid] = f"delivered_merged_into:{primary.key}"
+        if st and not recordable:
+            disp_over[primary.eid] = f"delivered_not_recorded:{state.lower()}"
+        if sent:
+            stats["delivered"] += len(g)
+            delivered_ids |= ids
+            if st and not recordable:
+                stats["record_blocked"] += 1
+            failed = await write_recorded(sdb, kws, log)
+            if recordable:
+                if failed:
+                    disp_over[primary.eid] = "delivered_record_failed"
+                    stats["errors"] += 1
+                    log.error(f"[{primary.pair}] EMA21 alert sent but its Recorded row could not be written: {primary.key} @ {int(primary.ts)}")
+                else:
+                    recorded_ids.add(primary.eid)
+                    stats["recorded"] += 1
+            continue
+        queued = await queue_failed_alert(sdb, "EMA21", message, int(reference_time), [], "ema21", log,
+                                          outcomes=kws)
+        if queued:
+            for eid in ids:
+                why_not[eid] = "send_failed_queued"
+            delivered_ids |= ids
+            if recordable:
+                recorded_ids.add(primary.eid)
+            continue
+        for s in g:
+            releases.append(f"e21d:{s.eid}")
+            why_not[s.eid] = "send_failed"
+            disp_over.pop(s.eid, None)
+        stats["errors"] += 1
+    return delivered_ids, recorded_ids, disp_over
 
 async def _record_shadows(sdb, items, log, stats, ttl) -> List[str]:
     """Claim (e21s:) then write one SHADOW_PENDING row per setup identity. Returns claim names to
