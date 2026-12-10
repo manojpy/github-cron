@@ -4383,26 +4383,6 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                                 pair_name, _k, "buy" if _k in BUY_ALERT_KEYS else "sell", int(ts_curr),
                                 "ignored_book_full" if _book_full else "ignored_open_trade",
                                 {"open_key": (record_active or {}).get("alert_key"),
-                    _book_full = bool((record_active or {}).get("book_full"))
-                    if _book_full:
-                        logger_pair.info(
-                            f"[{pair_name}] NOT RECORDED ts={ts_curr}: directional book full "
-                            f"({(record_active or {}).get('open_n')}/{(record_active or {}).get('cap')} "
-                            f"{(record_active or {}).get('direction')})"
-                        )
-                    else:
-                        logger_pair.info(
-                            f"[{pair_name}] NOT RECORDED ts={ts_curr}: trade already open "
-                            f"({(record_active or {}).get('alert_key')} @ {(record_active or {}).get('entry_ts')})"
-                        )
-                    DEDUP_STATS["unscored_open_trade"] += len(alerts_to_send)
-                    if sink is None:
-                        for _t, _e, _k in alerts_to_send:
-                            _cs, _ct, _cv = _confluence_for(_k)
-                            await sdb.log_candidate_event(
-                                pair_name, _k, "buy" if _k in BUY_ALERT_KEYS else "sell", int(ts_curr),
-                                "ignored_book_full" if _book_full else "ignored_open_trade",
-                                {"open_key": (record_active or {}).get("alert_key"),
                                  "open_direction": (record_active or {}).get("direction"),
                                  "open_entry_ts": (record_active or {}).get("entry_ts"),
                                  "entry_price": float(close_curr) if close_curr else None,
