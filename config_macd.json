@@ -691,7 +691,7 @@
   "EXHAUSTION_VERDICT_WATCH_SCORE": 3,
   "EXHAUSTION_VERDICT_AVOID_SCORE": 5,
   "EXHAUSTION_VERDICT_PENALTY_PER_POINT": 5.0,
-  "DIV_VETO_MODE": "on",
+  "DIV_VETO_MODE": "live",
   "DIV_VETO_EXCLUDE_KEYS": ["strong_reversal_buy", "strong_reversal_sell", "choch_buy", "choch_sell", "fib_reversal_buy", "fib_reversal_sell", "ob_reversal_buy", "ob_reversal_sell"],
   "DIV_VETO_TTL_BARS": 16,
   "DIV_VETO_MIN_VOTES": 1,
