@@ -3691,7 +3691,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 gr=gr, context=context,
                 logger_pair=logger_pair,
             )
-        if _disabled_hits or _pb_hits or _tl_hits or _ex_hits:
+        if (_disabled_hits or _pb_hits or _tl_hits or _ex_hits
+                or _dv_hits or _rd_hits or _pbg_hits or _pbw_hits):
             _dis_floor = cfg.CONFLUENCE_MIN_ABS_SCORE
             if getattr(cfg, "ENABLE_PAIR_THRESHOLDS", False):
                 _pair_floor = (
