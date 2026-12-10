@@ -1574,6 +1574,7 @@ _SHADOW_REASON_TEXT = {
     "early_reversal": "early reversal (shadow mode)",
     "exhaustion_veto": "late-trend exhaustion",
     "divergence_pullback_veto": "divergence-led pullback",
+    "reversal_no_divergence": "reversal without confirming divergence",
     "pbt_confirm_gate": "pullback trigger broke, legacy gate refused",
     "pbt_confirm_wick": "pullback trigger broke, wick/reversal test failed",
     "confluence_gate": "confluence gate",
@@ -2237,6 +2238,42 @@ def divergence_vetoes(context: Dict[str, Any], alert_key: str) -> bool:
     side = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
     return divergence_would_block(context.get(f"div_info_{side}"), alert_key)
 
+def reversal_divergence_support(context: Dict[str, Any], alert_key: str) -> Optional[Dict[str, Any]]:
+    """Does a confirmed, still-valid divergence SUPPORT this reversal alert? A BUY reversal needs bullish
+    divergence at swing lows (the SELL-side state), a SELL reversal bearish divergence at swing highs
+    (the BUY-side state). None = feature off / alert not covered; verdict 'unknown' = data missing
+    (the caller must not block); otherwise verdict 'yes' or 'no' plus the divergence info."""
+    if cfg.DIV_REVERSAL_MODE == "off" or alert_key not in cfg.DIV_REVERSAL_KEYS:
+        return None
+    side = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
+    info = context.get("div_info_" + ("sell" if side == "buy" else "buy")) or {}
+    if info.get("status") != "ok":
+        return {"verdict": "unknown", "info": info}
+    ok = bool(info.get("state") in ("active", "pending")
+              and int(info.get("votes", 0)) >= int(cfg.DIV_REVERSAL_MIN_VOTES)
+              and int(info.get("j2_age", 10 ** 6)) <= int(cfg.DIV_REVERSAL_MAX_AGE_BARS))
+    return {"verdict": "yes" if ok else "no", "info": info}
+
+def reversal_divergence_blocks(context: Dict[str, Any], alert_key: str) -> bool:
+    """True when the LIVE reversal rule must stop this alert: covered reversal key, live mode, and
+    no confirming divergence. Off, shadow and unknown data never block."""
+    if cfg.DIV_REVERSAL_MODE != "live":
+        return False
+    r = reversal_divergence_support(context, alert_key)
+    return bool(r and r["verdict"] == "no")
+
+def reversal_divergence_fields(context: Dict[str, Any], alert_key: str) -> Dict[str, Any]:
+    """Flat fields stored with a Recorded / Shadowed reversal row so the Brain can compare reversals
+    with and without a confirming divergence. rdiv_support is left out when the data is unknown."""
+    r = reversal_divergence_support(context, alert_key)
+    if not r or r["verdict"] == "unknown":
+        return {}
+    info = r["info"]
+    out: Dict[str, Any] = {"rdiv_support": int(r["verdict"] == "yes"), "rdiv_state": info.get("state", "none")}
+    if "votes" in info:
+        out.update({"rdiv_ppo": info["ppo_div"], "rdiv_rsi": info["rsi_div"], "rdiv_age": info["j2_age"]})
+    return out
+
 def divergence_fields_from_info(info: Optional[Dict[str, Any]], alert_key: str, pb_state: Optional[str] = None) -> Dict[str, Any]:
     """Flat fields stored with a Recorded / Shadowed row (shared by the MACD and EMA21 paths).
     div_would_block = 1 when the rule would stop this alert (it is only really stopped in live mode)."""
@@ -2256,15 +2293,25 @@ def divergence_fields_from_info(info: Optional[Dict[str, Any]], alert_key: str, 
 
 def divergence_trade_fields(context: Dict[str, Any], direction: str, alert_key: str) -> Dict[str, Any]:
     side = "buy" if str(direction).lower() == "buy" else "sell"
-    return divergence_fields_from_info(context.get(f"div_info_{side}"), alert_key, context.get(f"pullback_state_{side}"))
+    out = divergence_fields_from_info(context.get(f"div_info_{side}"), alert_key, context.get(f"pullback_state_{side}"))
+    out.update(reversal_divergence_fields(context, alert_key))
+    return out
 
 def divergence_message_line(context: Dict[str, Any], direction: str, keys: List[str]) -> Optional[str]:
     """Warning line on a DELIVERED alert that sits in an active or pending against-trend divergence
     (shadow mode, or a pending structure break). A live-vetoed alert is never delivered."""
+    for _k in keys:
+        _r = reversal_divergence_support(context, _k)
+        if _r and _r["verdict"] == "yes":
+            _i = _r["info"]
+            _osc = "+".join(n for n, f in (("PPO", _i.get("ppo_div")), ("RSI", _i.get("rsi_div"))) if f)
+            return (f"{'↗' if direction == 'buy' else '↘'} Divergence support: "
+                    f"{'bullish' if direction == 'buy' else 'bearish'} {_osc} divergence {_i.get('j2_age')} candles ago")
     if cfg.DIV_VETO_MODE == "off" or not any(_div_applies(k) for k in keys):
         return None
     side = "buy" if direction == "buy" else "sell"
     info = context.get(f"div_info_{side}") or {}
+
     if info.get("status") != "ok" or info.get("state") not in ("active", "pending") \
             or int(info.get("votes", 0)) < int(cfg.DIV_VETO_SHOW_MIN_VOTES):
         return None
@@ -3023,9 +3070,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 logger_pair.warning(f"[{pair_name}] exhaustion score failed: {_ex_err}", exc_info=cfg.DEBUG_MODE)
         context["div_info_buy"] = context["div_info_sell"] = {}
         _DIV_STATE.pop(pair_name, None)
-        if cfg.DIV_VETO_MODE != "off" and gr.atr_short_arr is not None:
+        if (cfg.DIV_VETO_MODE != "off" or cfg.DIV_REVERSAL_MODE != "off") and gr.atr_short_arr is not None:
             try:
-                _dv_ppohist = np.asarray(ppo_gate_arr, dtype=float) - np.asarray(ppo_gate_signal_arr, dtype=float)
+                _dv_ppohist = np.asarray(ppo, dtype=float) - np.asarray(ppo_signal, dtype=float)
                 for _side, _is_buy in (("buy", True), ("sell", False)):
                     context[f"div_info_{_side}"] = _divergence_pullback_state(
                         data_15m.open, data_15m.high, data_15m.low, data_15m.close,
@@ -3305,6 +3352,14 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         )
                     continue
 
+                if reversal_divergence_blocks(context, alert_key):
+                    if cfg.DEBUG_MODE:
+                        logger_pair.debug(f"Skipping {alert_key}: reversal has no confirming divergence")
+                    if not _brain_disabled:
+                        context.setdefault("reversal_div_hits", []).append(
+                            (def_.title, extra, def_.key)
+                        )
+                    continue
                 if alert_key.startswith("tl_") and cfg.TRENDLINE_SHADOW_MODE:
                     # Trendline shadow mode: never sent; shadow-tracked at dispatch
                     # as "trendline_shadow" so results can be reviewed before going live.
@@ -3480,6 +3535,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
     _tl_hits = context.pop("trendline_shadow_hits", None) or []
     _ex_hits = context.pop("exhaustion_veto_hits", None) or []
     _dv_hits = context.pop("divergence_veto_hits", None) or []
+    _rd_hits = context.pop("reversal_div_hits", None) or []
     _pbg_hits = context.pop("pbt_blocked_gate_hits", None) or []
     _pbw_hits = context.pop("pbt_blocked_wick_hits", None) or []
     _er_hits = context.pop("early_reversal_hits", None) or []
@@ -3677,6 +3733,15 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     sdb, pair_name, _dv_pass, ts_curr, close_curr,
                     block_reason="divergence_pullback_veto",
                     confluence_scores={ak: _confluence_for(ak) for _, _, ak in _dv_pass},
+                    gr=gr, context=context,
+                    logger_pair=logger_pair,
+                )
+            _rd_pass = _disabled_hits_passing_confluence(_rd_hits, _confluence_for, _dis_floor)
+            if _rd_pass:
+                await _record_counterfactual_block(
+                    sdb, pair_name, _rd_pass, ts_curr, close_curr,
+                    block_reason="reversal_no_divergence",
+                    confluence_scores={ak: _confluence_for(ak) for _, _, ak in _rd_pass},
                     gr=gr, context=context,
                     logger_pair=logger_pair,
                 )
