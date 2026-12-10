@@ -3325,7 +3325,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             key = ALERT_KEYS[alert_key]
             trigger = False
 
-            # ─�� Cross-alert dispatch ──
+            # ─ Cross-alert dispatch ──
             handled = False
             for handler in _CROSS_HANDLERS.values():
                 if alert_key not in handler["keys"]:
