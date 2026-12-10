@@ -78,7 +78,7 @@ from smc_engine import contiguous_start
 from state import RedisKeyPrefix, RedisStateStore, _execute_pipeline, _rc
 
 __all__ = ["Setup", "Ema21Signal", "LineSpec", "LINES", "evaluate_side", "scan_pair", "run_ema21_scan",
-           "enabled_lines", "format_ema21_pair_message", "EMA21_FEATURE_VERSION"
+           "enabled_lines", "format_ema21_pair_message", "EMA21_FEATURE_VERSION", "KEYS", "FUNNEL_KEY"]
 
 INTERVAL_MIN = 15
 EMA21_FEATURE_VERSION = "ema21_2"
