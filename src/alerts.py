@@ -70,6 +70,7 @@ from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict, validate_vwap_cross,
     validate_cloud_cross, validate_conversion_cross, validate_equilibrium_cross,
     _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state,
+    calculate_ppo_numpy, calculate_smooth_rsi_numpy, calculate_atr_rma,
 )
 from threshold_engine import hash_config_state
 from feature_store import FEATURE_SET_VERSION
@@ -2231,12 +2232,24 @@ def divergence_would_block(info: Optional[Dict[str, Any]], alert_key: str) -> bo
     """The rule's verdict for one alert, whatever the mode: state active and the alert is covered."""
     return bool(info and info.get("status") == "ok" and info.get("veto") and _div_applies(alert_key))
 
+def _key_side(alert_key: str) -> Optional[str]:
+    """'buy' / 'sell' for a legacy, SMC or Elliott alert key; None when the key carries no direction
+    (smc_div_rsi_bull and the like): the divergence rules never touch such a key."""
+    if alert_key in BUY_ALERT_KEYS or (alert_key not in SELL_ALERT_KEYS and alert_key.endswith("_buy")):
+        return "buy"
+    if alert_key in SELL_ALERT_KEYS or alert_key.endswith("_sell"):
+        return "sell"
+    return None
+
 def divergence_vetoes(context: Dict[str, Any], alert_key: str) -> bool:
     """True when the LIVE divergence veto must stop this alert. Off and shadow never block."""
     if cfg.DIV_VETO_MODE != "live":
         return False
-    side = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
-    return divergence_would_block(context.get(f"div_info_{side}"), alert_key)
+    side = _key_side(alert_key)
+    if side is None:
+        return False
+    return divergence_would_block(context.get(f"div_info_{side}"), alert_key) 
+
 
 def reversal_divergence_support(context: Dict[str, Any], alert_key: str) -> Optional[Dict[str, Any]]:
     """Does a confirmed, still-valid divergence SUPPORT this reversal alert? A BUY reversal needs bullish
@@ -2245,7 +2258,9 @@ def reversal_divergence_support(context: Dict[str, Any], alert_key: str) -> Opti
     (the caller must not block); otherwise verdict 'yes' or 'no' plus the divergence info."""
     if cfg.DIV_REVERSAL_MODE == "off" or alert_key not in cfg.DIV_REVERSAL_KEYS:
         return None
-    side = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
+    side = _key_side(alert_key)
+    if side is None:
+        return None
     info = context.get("div_info_" + ("sell" if side == "buy" else "buy")) or {}
     if info.get("status") != "ok":
         return {"verdict": "unknown", "info": info}
@@ -2273,6 +2288,38 @@ def reversal_divergence_fields(context: Dict[str, Any], alert_key: str) -> Dict[
     if "votes" in info:
         out.update({"rdiv_ppo": info["ppo_div"], "rdiv_rsi": info["rsi_div"], "rdiv_age": info["j2_age"]})
     return out
+
+def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int]) -> Dict[int, Dict[str, Any]]:
+    """For the modules that run outside _eval_alerts (SMC, Elliott): {closed-candle index: {"div_info_buy": ...,
+    "div_info_sell": ...}} from plain 15m OHLC arrays, using the same detector and oscillators as the main loop
+    (PPO(7,16,5) histogram, Smoothed RSI(14,9,5)). Stateless: each index sees only candles up to itself.
+    {} when both divergence rules are off, there is nothing to evaluate, or anything fails (callers then treat the
+    state as unknown and never block)."""
+    if (cfg.DIV_VETO_MODE == "off" and cfg.DIV_REVERSAL_MODE == "off") or not idxs:
+        return {}
+    try:
+        oo, hh, ll, cc = (np.asarray(x, dtype=float) for x in (o, h, l, c))
+        ppo_a, ppo_s = calculate_ppo_numpy(cc, cfg.PPO_FAST, cfg.PPO_SLOW, cfg.PPO_SIGNAL)
+        srsi, _srsi_ema = calculate_smooth_rsi_numpy(cc, cfg.SRSI_RSI_LEN, cfg.SRSI_KALMAN_LEN, cfg.SRSI_EMA_LEN)
+        atr = calculate_atr_rma(hh, ll, cc, int(cfg.ATR_SHORT))
+        hist = np.asarray(ppo_a, dtype=float) - np.asarray(ppo_s, dtype=float)
+        out: Dict[int, Dict[str, Any]] = {}
+        for i in sorted({int(x) for x in idxs}):
+            out[i] = {f"div_info_{side}": _divergence_pullback_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg)
+                      for side, is_buy in (("buy", True), ("sell", False))}
+        return out
+    except Exception as exc:
+        logger.warning(f"divergence state for SMC / Elliott failed (not blocking): {exc!r}")
+        return {}
+
+def divergence_block_reason(context: Dict[str, Any], alert_key: str) -> Optional[str]:
+    """The LIVE divergence verdict for one alert outside the main loop: 'reversal_no_divergence' (reversal rule),
+    'divergence_pullback_veto' (with-trend rule) or None. Off, shadow and unknown data always give None."""
+    if reversal_divergence_blocks(context, alert_key):
+        return "reversal_no_divergence"
+    if divergence_vetoes(context, alert_key):
+        return "divergence_pullback_veto"
+    return None
 
 def divergence_fields_from_info(info: Optional[Dict[str, Any]], alert_key: str, pb_state: Optional[str] = None) -> Dict[str, Any]:
     """Flat fields stored with a Recorded / Shadowed row (shared by the MACD and EMA21 paths).
@@ -2388,6 +2435,16 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
                 gr.pair_name, "pullback_watch", side, int(gr.ts_curr), "watch_bad_levels",
                 {"detail": _bad, "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))})
             continue
+        _dv_key = f"pullback_confirm_{side}"
+        _dv_info = context.get(f"div_info_{side}")
+        if cfg.DIV_VETO_MODE != "off" and divergence_would_block(_dv_info, _dv_key):
+            await sdb.log_candidate_event(
+                gr.pair_name, "pullback_watch", side, int(gr.ts_curr),
+                "divergence_pullback_veto" if cfg.DIV_VETO_MODE == "live" else "divergence_would_suppress",
+                {"div": divergence_fields_from_info(_dv_info, _dv_key),
+                 "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))})
+            if divergence_vetoes(context, _dv_key):
+                continue
         dedup_key = f"pbwatch_{side}_{info.get('low_ts')}"
         claim = await sdb.claim_recent_alert(
             gr.pair_name, dedup_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC),
@@ -2403,6 +2460,9 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
 
             f"Waits for a 15m close beyond the trigger. Price {_format_price(gr.close_curr)}",
         ]
+        _dv_line = divergence_message_line(context, side, [_dv_key])
+        if _dv_line:
+            lines.append(_dv_line)
         if cfg.ENABLE_WIN_RATE_FILTER:
             _cd_hit = await sdb.in_trade_cooldown(gr.pair_name, int(gr.ts_curr), direction=side)
             if _cd_hit is not None:
@@ -2448,6 +2508,19 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                 or not np.isfinite(level) or not np.isfinite(stop) or level <= 0 or stop <= 0):
             logger_pair.warning(f"[{gr.pair_name}] pullback {side.upper()} trigger not sent: bad levels {level!r}/{stop!r}")
             continue
+        _dv_key = f"pullback_confirm_{side}"
+        _dv_info = context.get(f"div_info_{side}")
+        if cfg.DIV_VETO_MODE != "off" and divergence_would_block(_dv_info, _dv_key):
+            logger_pair.info(f"[{gr.pair_name}] pullback {side.upper()} trigger "
+                             + ("held back" if cfg.DIV_VETO_MODE == "live" else "would be held back (shadow)")
+                             + " by the divergence veto")
+            await sdb.log_candidate_event(
+                gr.pair_name, "pullback_trigger", side, int(gr.ts_curr),
+                "divergence_pullback_veto" if cfg.DIV_VETO_MODE == "live" else "divergence_would_suppress",
+                {"div": divergence_fields_from_info(_dv_info, _dv_key),
+                 "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))})
+            if divergence_vetoes(context, _dv_key):
+                continue
         dedup_key = f"pbtrig_{side}_{info.get('ts')}"
         claim = await sdb.claim_recent_alert(
             gr.pair_name, dedup_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC),
@@ -2480,6 +2553,9 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                         else f"the common-relaxed gate failed ({_blk.get('why')})")
             lines.insert(1, f"ℹ️ The previous trigger's level {_fmt_level(_blk['level'])} was broken on this candle, "
                             f"but NO entry was taken: {_why_txt}.")
+        _dv_line = divergence_message_line(context, side, [_dv_key])
+        if _dv_line:
+            lines.append(_dv_line)
         if cfg.ENABLE_WIN_RATE_FILTER:
             _cd_hit = await sdb.in_trade_cooldown(gr.pair_name, int(gr.ts_curr), direction=side)
             if _cd_hit is not None:
@@ -3249,7 +3325,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             key = ALERT_KEYS[alert_key]
             trigger = False
 
-            # ── Cross-alert dispatch ──
+            # ─�� Cross-alert dispatch ──
             handled = False
             for handler in _CROSS_HANDLERS.values():
                 if alert_key not in handler["keys"]:

@@ -525,10 +525,57 @@ def build_intelligence(
         min_cats=int(p.get("exh_min_cats", 2)), veto_score=int(p.get("exh_veto_score", 4)))
     blob["exhaustion"]["population"] = {"recorded": len(live), "exhaustion_veto_shadow": len(veto_rows)}
     blob["rejections"] = rejection_audit(shadow, live, cost_pct=cost_pct, min_n=int(p.get("reject_min_n", 20)))
+    blob["divergence"] = divergence_study(
+        live, independent_rows([r for r in shadow_all if _reason_of(r) in _DIV_SHADOW_REASONS]),
+        cost_pct=cost_pct, min_n=int(p.get("div_min_n", 20)))
     blob["trust"] = trust_meter(live, cost_pct=cost_pct, sl_pct=sl_pct, tp_pct=tp_pct,
                                 target=float(p.get("target", 0.80)), min_take_n=int(p.get("min_take_n", 100)),
                                 windows=int(p.get("windows", 4)))
     return blob
+
+# ── 4b. divergence study (DIV_VETO_MODE / DIV_REVERSAL_MODE) ──────────────
+_DIV_SHADOW_REASONS = ("divergence_pullback_veto", "reversal_no_divergence", "pbt_confirm_gate", "pbt_confirm_wick")
+
+
+def divergence_study(live_rows: Sequence[Row], shadow_rows: Sequence[Row], *, cost_pct: float, min_n: int = 20) -> Dict[str, Any]:
+    """Do the divergence rules separate good trades from bad ones?  Four groups, each with n, success and mean net:
+      veto_would_block   with-trend rows flagged div_would_block=1 (Recorded) + rows the live veto held back
+      veto_clear         Recorded with-trend rows flagged div_would_block=0
+      rev_unsupported    reversal rows with rdiv_support=0 (Recorded) + rows the live reversal rule held back
+      rev_supported      reversal rows with rdiv_support=1
+    Shadow rows count only when they carry the matching rejection reason, so other gates' rejections are never mixed in.
+    Report only; nothing here changes an alert."""
+    groups: Dict[str, List[float]] = {"veto_would_block": [], "veto_clear": [], "rev_unsupported": [], "rev_supported": []}
+
+    def _flag(ctx: Mapping[str, Any], name: str) -> Optional[int]:
+        v = ctx.get(name)
+        return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v in (0, 1) else None
+
+    for r, shadow in [(x, False) for x in live_rows] + [(x, True) for x in shadow_rows]:
+        o = _outcome(r, cost_pct)
+        if o is None:
+            continue
+        ctx_raw = r.get("context")
+        ctx: Mapping[str, Any] = ctx_raw if isinstance(ctx_raw, dict) else {}
+        reason = _reason_of(r) if shadow else ""
+        w, s = _flag(ctx, "div_would_block"), _flag(ctx, "rdiv_support")
+        if reason == "divergence_pullback_veto" or (not shadow and w == 1):
+            groups["veto_would_block"].append(o[0])
+        elif not shadow and w == 0:
+            groups["veto_clear"].append(o[0])
+        if reason == "reversal_no_divergence" or (not shadow and s == 0):
+            groups["rev_unsupported"].append(o[0])
+        elif not shadow and s == 1:
+            groups["rev_supported"].append(o[0])
+    out: Dict[str, Any] = {"min_n": min_n, "groups": {}}
+    for name, vals in groups.items():
+        n = len(vals)
+        out["groups"][name] = {
+            "n": n, "status": "COLLECTING" if n < min_n else "OK",
+            "success": round(sum(1 for v in vals if v > 0) / n, 3) if n else None,
+            "mean_net": round(sum(vals) / n, 3) if n else None}
+    return out
+
 
 # ── 5. late-trend exhaustion study ────────────────────────────────────────
 def exhaustion_study(rows: Sequence[Row], *, cost_pct: float, early_bars: int = 2, min_n: int = 30,
@@ -631,15 +678,26 @@ def format_intelligence(blob: Mapping[str, Any], name_fn: Callable[[str], str] =
     shown = [x for x in rj.get("reasons", []) if x["status"] != "COLLECTING"][:4]
     # EARLY_REVERSAL_MODE shadow rows are small next to the big gates, so they would never reach the
     # top 4 by count. Always show that reason when it exists, even while it is still collecting.
-    _er_row = next((x for x in rj.get("reasons", []) if x["reason"] == "early_reversal"), None)
-    if _er_row is not None and _er_row not in shown:
-        shown.append(_er_row)
+    for _name in ("early_reversal",) + _DIV_SHADOW_REASONS:
+        _er_row = next((x for x in rj.get("reasons", []) if x["reason"] == _name), None)
+        if _er_row is not None and _er_row not in shown:
+            shown.append(_er_row)
     lines.append("")
     lines.append(f"🛡 SHADOW REJECTIONS (Recorded success {_pct(rj.get('live_success'))}):")
     if not shown:
         lines.append("  collecting evidence")
     for x in shown:
         lines.append(f"  {x['reason']}: n={x['n']} success {x['success']:.0%} net {x['mean_net']:+.2f}% -> {x['status']}")
+
+    dv = (blob.get("divergence") or {}).get("groups") or {}
+    if any(g.get("n") for g in dv.values()):
+        lines.append("")
+        lines.append("↗ DIVERGENCE RULES (Recorded + held-back rows):")
+        for _name, _label in (("veto_would_block", "with-trend, veto would block"), ("veto_clear", "with-trend, clear"),
+                              ("rev_unsupported", "reversal, no divergence"), ("rev_supported", "reversal, divergence support")):
+            g = dv.get(_name) or {}
+            if g.get("n"):
+                lines.append(f"  {_label}: n={g['n']} success {g['success']:.0%} net {g['mean_net']:+.2f}% {g['status']}")
 
     ex = blob.get("exhaustion") or {}
     if ex.get("n"):

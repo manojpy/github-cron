@@ -332,6 +332,19 @@ def pop_hypothesis(c: Ctx) -> Tuple[Items, Items]:
             R.append(it)
     return F, R
 
+def _live_flag(c: Ctx, field: str, value: int) -> Items:
+    return [it for it in c.live_items if _ctx(it[0]).get(field) == value]
+
+
+def pop_divveto(c: Ctx) -> Tuple[Items, Items]:
+    F = _live_flag(c, "div_would_block", 1) + _items(_shadow_tag(c.rows, "divergence_pullback_veto"), c.fixed, c.cost)
+    return F, _live_flag(c, "div_would_block", 0)
+
+
+def pop_divrev(c: Ctx) -> Tuple[Items, Items]:
+    F = _live_flag(c, "rdiv_support", 0) + _items(_shadow_tag(c.rows, "reversal_no_divergence"), c.fixed, c.cost)
+    return F, _live_flag(c, "rdiv_support", 1)
+
 
 def pop_winrate(c: Ctx) -> Tuple[Items, Items]:
     return _items(_shadow_tag(c.rows, "win_rate_filter"), c.fixed, c.cost), list(c.live_items)
@@ -347,6 +360,8 @@ GATES: Dict[str, Dict[str, Any]] = {
     "ENSEMBLE_GATE_MODE": {"kind": "mode", "pop": lambda c: pop_gate(c, "ensemble"), "label": "ensemble gate", "promote": True, "acts": "downgrade"},
     "EPISTEMIC_GATE_MODE": {"kind": "mode", "pop": lambda c: pop_gate(c, "epistemic"), "label": "novelty (epistemic) gate", "promote": True, "acts": "downgrade"},
     "UNCERTAINTY_GATE_MODE": {"kind": "mode", "pop": lambda c: pop_gate(c, "uncertainty"), "label": "uncertainty gate", "promote": True, "acts": "downgrade"},
+    "DIV_VETO_MODE": {"kind": "mode", "pop": pop_divveto, "label": "divergence-led pullback veto", "promote": True},
+    "DIV_REVERSAL_MODE": {"kind": "mode", "pop": pop_divrev, "label": "reversal needs divergence support", "promote": True},
     "ENABLE_ML_EV_GATE": {"kind": "bool", "pop": pop_mlev, "label": "ML expected-value hard gate", "promote": True},
     "ENABLE_WIN_RATE_FILTER": {"kind": "bool", "pop": pop_winrate, "label": "pair+key win-rate filter", "promote": False},
 }

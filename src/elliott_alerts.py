@@ -65,7 +65,8 @@ import elliott_tracker as tracker
 from alert_registry import ELLIOTT_REGISTRY, is_elliott_key
 from alerts import (
     DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
-    escape_markdown_v2, format_cloud_votes, queue_failed_alert,
+    escape_markdown_v2, format_cloud_votes, queue_failed_alert, divergence_block_reason,
+    divergence_contexts, divergence_message_line, divergence_trade_fields,
 )
 from bot_config import cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
@@ -147,6 +148,27 @@ def legacy_gate(pair: str, pd_15m: Any, i: int
     return veto, detail
 
 # ── per-pair scan (CPU only, no I/O) ─────────────────────────────────────
+def _attach_divergence(pd_15m: Any, res: Analysis) -> None:
+    """Stamp every candidate setup with its divergence fields, optional message line and, in live mode only,
+    a block reason. Evaluated at the setup's own signal candle. Never raises, never blocks on missing data."""
+    if not res.setups:
+        return
+    infos = divergence_contexts(pd_15m.open, pd_15m.high, pd_15m.low, pd_15m.close,
+                                [int(s.signal_idx) for s in res.setups])
+    for s in res.setups:
+        dctx = infos.get(int(s.signal_idx))
+        if not dctx:
+            continue
+        key = alert_key_of(s)
+        s.features.update(divergence_trade_fields(dctx, s.direction, key))
+        line = divergence_message_line(dctx, s.direction, [key])
+        if line:
+            s.features["elliott_div_line"] = line
+        why = divergence_block_reason(dctx, key)
+        if why:
+            s.features["elliott_div_block"] = why
+
+
 def scan_pair(pair: str, pd_15m: Any, reference_time: int,
               params: ElliottParams) -> Tuple[Optional[int], Optional[Analysis]]:
     """Analyse the last CLOSED 15m candle. Returns (index, analysis) or (None, None)
@@ -168,8 +190,8 @@ def scan_pair(pair: str, pd_15m: Any, reference_time: int,
     for ev in res.events:
         if detail:
             ev.features["elliott_legacy_gate_detail"] = dict(detail.get(ev.direction, {}))
+    _attach_divergence(pd_15m, res)
     return int(i), res
-
 
 # ── message ───────────────────────────────────────────────────────────
 def _px(x: float) -> str:
@@ -256,6 +278,9 @@ def _setup_block(s: WaveSetup, verdict: Optional[str] = None,
     gl = _gate_line(s)
     if gl:
         lines.append(e(gl))
+    dl = s.features.get("elliott_div_line")
+    if dl:
+        lines.append(e(str(dl)))
     if verdict:
         lines.append(e(verdict))
     if evidence_lines:
@@ -809,6 +834,8 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
             why_not[s.event_id] = s.status if s.status == "watch" else f"rejected:{s.reason}"
         elif not is_primary:
             why_not[s.event_id] = "not_primary"
+        elif s.features.get("elliott_div_block"):
+            why_not[s.event_id] = str(s.features["elliott_div_block"]) 
         elif not deliver_enabled(s.family):
             why_not[s.event_id] = "delivery_off_family"
         elif not can_send:

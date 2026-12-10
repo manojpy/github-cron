@@ -40,7 +40,8 @@ import smc_context as cx
 from alert_registry import get_spec, is_elliott_key, is_smc_key
 from alerts import (
     DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
-    queue_failed_alert,
+    queue_failed_alert, divergence_block_reason, divergence_contexts, divergence_message_line,
+    divergence_trade_fields,
 )
 from bot_config import cfg, format_ist_time, json_dumps, logger
 from fetcher import PriceData, detect_reversal_candle_pattern, get_last_closed_index_from_array
@@ -267,6 +268,33 @@ def superseded_legacy_keys() -> set:
         out.add(spec.key)
     return out
 
+_DIV_META = ("div_fields", "div_line", "div_block")
+
+
+def _attach_divergence(ctxs: Dict[str, Any], sigs: List[SmcSignal], o: np.ndarray, h: np.ndarray,
+                       l: np.ndarray, c: np.ndarray) -> None:
+    """Stamp each signal's context with its divergence verdict (DIV_REVERSAL_MODE for the SMC reversal
+    keys, DIV_VETO_MODE for the with-trend ones). Metadata only; any failure leaves the signal untouched
+    and never blocks it."""
+    if not sigs:
+        return
+    infos = divergence_contexts(o, h, l, c, [int(s.bar) for s in sigs])
+    for s in sigs:
+        dctx = infos.get(int(s.bar))
+        if not dctx:
+            continue
+        meta = ctxs.setdefault(s.event_id, {})
+        fields = divergence_trade_fields(dctx, s.direction, s.key)
+        if fields:
+            meta["div_fields"] = fields
+        line = divergence_message_line(dctx, s.direction, [s.key])
+        if line:
+            meta["div_line"] = line
+        why = divergence_block_reason(dctx, s.key)
+        if why:
+            meta["div_block"] = why
+
+
 def legacy_gate_for(parsed_cache: Dict[str, Tuple[Any, Any, Any]], pair: str, s: SmcSignal
                     ) -> Tuple[bool, str, Dict[str, Any]]:
     """(ok, reason, detail) of the shared legacy common + wick + 45m Gaussian gate for the candle
@@ -367,9 +395,11 @@ def scan_pair(pair: str, pd_15m: Any, reference_time: int, params: SmcParams
                     trailing_top=st.trailing_top, trailing_bottom=st.trailing_bottom,
                     zones_fn=zones_fn, pattern_fn=pattern_fn, rsi=rsi,
                     zones_close_fn=zones_close_fn if need_close else None)
-    sigs = evaluate(inp, params, end)
-    return i, sigs, _build_contexts(pd_15m, i, start, sigs)
 
+    sigs = evaluate(inp, params, end)
+    ctxs = _build_contexts(pd_15m, i, start, sigs)
+    _attach_divergence(ctxs, sigs, o, h, l, c)
+    return i, sigs, ctxs
 
 def smt_scan(parsed_cache: Dict[str, Tuple[Any, Any, Any]], pair_names: List[str],
              reference_time: int, params: SmcParams
@@ -493,15 +523,15 @@ def _row_context(pair: str, s: SmcSignal, disp: str, meta: Dict[str, Any],
         "smc_tags": dict(s.tags or {}),
         "smc_reason": s.reason,
         "smc_priority": _PRIO_NAME.get(s.priority, str(s.priority)),
-        "smc_context": dict(meta or {}),
+        "smc_context": {k: v for k, v in (meta or {}).items() if k not in _DIV_META},
         "smc_exp": dict((meta or {}).get("exp") or {}),
         # SMC never reads the legacy cooldown / slot
         "cooldown_active": False,
         "cooldown_hit_ts": None,
         "recorded_active": False,
     }
+    ctx.update((meta or {}).get("div_fields") or {})
     return _jsonable(ctx)
-
 
 def _shadow_entry(pair: str, s: SmcSignal, disp: str, meta: Dict[str, Any],
                   delivered: bool) -> Tuple[str, str, int]:
@@ -643,6 +673,8 @@ def _signal_block(pair: str, s: SmcSignal, meta: Dict[str, Any], now: int,
     if s.scope:
         lines.append(e(f"🧠 Structure: {s.scope.capitalize()} {dirword}"))
     lines.append(e(f"Event {_hm(s.event_ts)} · confirmed {_hm(s.ts)}"))
+    if meta.get("div_line"):
+        lines.append(e(str(meta["div_line"])))
     lines.append(e(f"ID {s.key} · {s.setup_id}"))
     if record_line:
         lines.append(e(record_line))
@@ -777,6 +809,8 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
             why_not[eid] = "shadow_only_subsequent" if s.touch == "subsequent" else "shadow_only"
         elif not gate_ok:
             why_not[eid] = f"legacy_gate:{gate_why}"
+        elif m.get("div_block"):
+            why_not[eid] = str(m["div_block"])
         elif not deliver_enabled(s.family):
             why_not[eid] = "delivery_off_family"
         elif not can_send:
