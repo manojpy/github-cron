@@ -774,6 +774,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             preloads.start("kill_switch", _kill_switch_flag)
         preloads.start("last_processed",
                        lambda: state_db.get_last_processed_candle_ts_bulk(pairs_to_process))
+        preloads.start("pair_states", lambda: state_db.preload_pair_states(pairs_to_process))
         if cfg.ENABLE_BRAIN:
             # Build the shared Brain engine and load its per-alert blobs
             # (calibration, market-state model, ML calibration, quality inputs)
@@ -1188,9 +1189,12 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         except Exception as e:
             logger_main.warning(f"Last-processed-candle bulk pre-load failed (fail-open): {e}")
             last_processed_candles_run = {}
-
+    if _redis_ready:
+        try:
+            await preloads.take("pair_states", lambda: state_db.preload_pair_states(pairs_to_process))
+        except Exception as _ps_err:
+            logger_main.debug(f"pair-state preload failed (per-pair reads will run): {_ps_err!r}")
     preloads.cancel_all()   # anything started but not needed (flag flipped mid-run)
-
     logger_main.debug("⚙️ Phase 2: Preparing evaluation tasks...")
     prepared_tasks = []
 
@@ -2107,13 +2111,20 @@ async def run_once() -> Optional[bool]:
         run_duration = time.time() - start_time
         redis_status = "OK" if (sdb and not sdb.degraded) else "DEGRADED"
         valkey_usage_end: Dict[str, Optional[float]] = {}
+        _cmds_end_r: Any = None   # end commandstats, read in the same round trip as the end snapshot
         if sdb and not sdb.degraded:
             try:
-                valkey_usage_end = await sdb.get_valkey_usage_snapshot()
+                _snap_end_r, _cmds_end_r = await asyncio.gather(
+                    sdb.get_valkey_usage_snapshot(),
+                    sdb.get_valkey_commandstats(),
+                    return_exceptions=True,
+                )
+                if isinstance(_snap_end_r, BaseException):
+                    raise _snap_end_r
+                valkey_usage_end = _snap_end_r
             except Exception as e:
                 logger_run.debug(f"Valkey end snapshot unavailable: {e}")
                 valkey_usage_end = {}
-
         redis_mem_pct = valkey_usage_end.get("memory_pct")
         redis_mem_field = f" ({redis_mem_pct}% mem)" if redis_mem_pct is not None else ""
 
@@ -2271,7 +2282,7 @@ async def run_once() -> Optional[bool]:
         if start_commands is not None and end_commands is not None and end_commands >= start_commands:
             logger_run.info(f"🗄️ Valkey commands this run: {int(end_commands - start_commands)}")
             try:
-                _cmds_end = await sdb.get_valkey_commandstats() if sdb else {}
+                _cmds_end = {} if (not sdb or isinstance(_cmds_end_r, BaseException) or _cmds_end_r is None) else _cmds_end_r
                 _delta = {c: n - valkey_cmds_start.get(c, 0) for c, n in _cmds_end.items()
                           if n - valkey_cmds_start.get(c, 0) > 0}
                 if _delta:

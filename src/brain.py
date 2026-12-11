@@ -246,17 +246,23 @@ class BrainCore:
         min_sample = int(getattr(cfg, "CALIBRATION_MIN_SAMPLE", 15))
         folded_total = 0
         advanced = False
-        for kind, key in (
+        _streams = (
             ("real", RedisKeyPrefix.OUTCOME_LOG_STREAM),
             ("shadow", RedisKeyPrefix.SHADOW_LOG_STREAM),
-        ):
+        )
+
+        async def _read_stream(kind: str, key: str) -> Any:
             start = self._next_stream_id(cursors[kind])
-            entries = await self.sdb._safe_redis_op(
+            return await self.sdb._safe_redis_op(
                 lambda: _rc(self.sdb._redis).xrange(
                     key, min=start, max="+", count=cap,
                 ),
                 5.0, f"calibration_fold_read:{kind}",
             )
+
+        # Both stream reads are independent: one round trip instead of two.
+        _read_results = await asyncio.gather(*(_read_stream(k, key) for k, key in _streams))
+        for (kind, key), entries in zip(_streams, _read_results):
             if not entries:
                 continue
             rows = self._parse_rows([fields for _id, fields in entries])

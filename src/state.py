@@ -523,6 +523,8 @@ class RedisStateStore:
         self._pending_outcome_keys_by_pair: Optional[Dict[str, List[str]]] = None
         self._shadow_pending_outcome_keys_by_pair: Optional[Dict[str, List[str]]] = None
         self._last_purge_incomplete: List[str] = []
+        # pair -> state hash read in one pipeline at run start; single-use (see preload_pair_states)
+        self._pair_state_preload: Dict[str, Dict[Any, Any]] = {}
         # pair -> (entry_ts, confluence ratio, redis key) of the shadow trade created this run
         self._shadow_registered_this_run: Dict[str, Tuple[int, float, str]] = {}
         # pair -> the Recorded trade written THIS run. The pending-key pre-scan is taken once
@@ -4463,16 +4465,47 @@ class RedisStateStore:
                     # "both" means TP and SL were touched inside the same candle.
                     out[bucket_label]["losses"] += 1
     
+    async def preload_pair_states(self, pairs: Sequence[str], timeout: float = 4.0) -> int:
+        """Read every pair's alert-state hash in ONE pipelined round trip.
+
+        Each pair's evaluation starts with HGETALL pair_state:<pair>; issued per pair that
+        is one sequential round trip per pair (30 per run, 4 at a time). The hashes are
+        read-only until the pair's own evaluation writes them, so reading them together
+        up front returns exactly what the per-pair read would. Each entry is single-use:
+        batch_get_all_alert_states pops it, and atomic_batch_update drops it on any write
+        to that pair. Any failure leaves the cache empty and the per-pair read runs as before."""
+        self._pair_state_preload = {}
+        if not self._redis or self.degraded or not pairs:
+            return 0
+        try:
+            names = list(dict.fromkeys(pairs))
+            async with self._redis.pipeline(transaction=False) as pipe:
+                for pair in names:
+                    pipe.hgetall(f"{self.state_prefix}{pair}")
+                results = await asyncio.wait_for(_execute_pipeline(pipe), timeout=timeout)
+            if not isinstance(results, (list, tuple)) or len(results) != len(names):
+                return 0
+            self._pair_state_preload = {
+                pair: (res if isinstance(res, dict) else {}) for pair, res in zip(names, results)
+            }
+            return len(names)
+        except Exception as e:
+            self._pair_state_preload = {}
+            logger.debug(f"preload_pair_states skipped (per-pair reads will run): {e!r}")
+            return 0
+
     async def batch_get_all_alert_states(self, pair: str, alert_keys: List[str], timeout: float = 3.0) -> Dict[str, bool]:
         if not self._redis or self.degraded or not alert_keys:
             return {k: False for k in alert_keys}
 
-        try:      
+        try:    
             hash_key = f"{self.state_prefix}{pair}"
-            hash_data = await asyncio.wait_for(
-                cast("Awaitable[dict[Any, Any]]", _rc(self._redis).hgetall(hash_key)),
-                timeout=timeout,
-            )
+            hash_data = getattr(self, "_pair_state_preload", {}).pop(pair, None)
+            if hash_data is None:
+                hash_data = await asyncio.wait_for(
+                    cast("Awaitable[dict[Any, Any]]", _rc(self._redis).hgetall(hash_key)),
+                    timeout=timeout,
+                )
             states: Dict[str, bool] = {}
             for key in alert_keys:
                 val = hash_data.get(key)
@@ -4553,8 +4586,13 @@ class RedisStateStore:
             if conflicts:
                 logger.error("Conflicting state updates and deletes: %r", sorted(conflicts))
                 return False
-
             # All validation complete. Only now queue Redis commands.
+            _pre = getattr(self, "_pair_state_preload", None)
+            if _pre:
+                for _hk, _f, _d in validated_updates:
+                    _pre.pop(_hk[len(self.state_prefix):], None)
+                for _hk, _f in validated_deletes:
+                    _pre.pop(_hk[len(self.state_prefix):], None)
             async with self._redis.pipeline() as pipe:
                 touched_hashes: Set[str] = set()
                 # ONE HSET per hash carrying all of its fields: the alert keys of a pair are
