@@ -1834,7 +1834,10 @@ async def run_once() -> Optional[bool]:
         if sdb and not sdb.degraded:
             async def _no_read() -> None:
                 return None
-            _snap_r, _cb_r, _ovr_r, _reset_r, _cmds_r = await asyncio.gather(
+            # The run lock is taken in the same round trip as the start-up reads below. They
+            # only read; nothing state-changing runs until the lock result has been checked.
+            lock = RedisLock(sdb._redis, "macd_bot_run", owner=sdb)
+            _snap_r, _cb_r, _ovr_r, _reset_r, _cmds_r, _lock_r = await asyncio.gather(
                 sdb.get_valkey_usage_snapshot(),
                 sdb.get_metadata("circuit_breaker_state"),
                 sdb.load_config_override(),
@@ -1843,8 +1846,14 @@ async def run_once() -> Optional[bool]:
                 sdb.get_metadata("global:last_reset_date")
                 if (cfg.ENABLE_PIVOT or cfg.ENABLE_VWAP) else _no_read(),
                 sdb.get_valkey_commandstats(),
+                lock.acquire(timeout=5.0),
                 return_exceptions=True,
             )
+            if isinstance(_lock_r, BaseException):
+                lock.error = True
+                lock_acquired = False
+            else:
+                lock_acquired = bool(_lock_r)
             valkey_cmds_start = {} if isinstance(_cmds_r, BaseException) else _cmds_r
             if not isinstance(_reset_r, BaseException):
                 _reset_prefetch_ok = True
@@ -1890,7 +1899,7 @@ async def run_once() -> Optional[bool]:
         # touch shared state. The `finally` at the end of run_once releases it.
         if telegram_queue is None:
             telegram_queue = TelegramQueue(cfg.TELEGRAM_BOT_TOKEN, cfg.TELEGRAM_CHAT_ID)
-        if sdb.degraded:
+        if sdb.degraded and not lock_acquired:
             logger_run.warning(
                 "⚠️ Redis degraded — skipping distributed lock; "
                 "no duplicate-run protection. Alerts remain fail-closed "
@@ -1899,8 +1908,9 @@ async def run_once() -> Optional[bool]:
             lock = None
             lock_acquired = False
         else:
-            lock = RedisLock(sdb._redis, "macd_bot_run", owner=sdb)
-            lock_acquired = await lock.acquire(timeout=5.0)
+            if lock is None:   # the start-up gather did not run (Redis degraded then)
+                lock = RedisLock(sdb._redis, "macd_bot_run", owner=sdb)
+                lock_acquired = await lock.acquire(timeout=5.0)
             if not lock_acquired and lock.error:
                 await asyncio.sleep(1.0)
                 lock_acquired = await lock.acquire(timeout=5.0)   # one retry on a Redis error only

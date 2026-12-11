@@ -280,7 +280,10 @@ def _setup_block(s: WaveSetup, verdict: Optional[str] = None,
         lines.append(e(gl))
     dl = s.features.get("elliott_div_line")
     if dl:
-        lines.append(e(str(dl)))
+        if str(dl).startswith("🚨"):
+            lines.insert(0, e(str(dl)))     # divergence-risk warning goes first
+        else:
+            lines.append(e(str(dl)))
     if verdict:
         lines.append(e(verdict))
     if evidence_lines:

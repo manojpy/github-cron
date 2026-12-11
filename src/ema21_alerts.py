@@ -536,7 +536,6 @@ def format_ema21_pair_message(sigs: List[Ema21Signal], bias_context: Optional[An
     word, dot = ("BUY", "🟢") if buy else ("SELL", "🔴")
     keys = [s.key for s in sigs]
     items = [(f"{_LINE_EMOJI.get(s.line, '📈')}{dot} {s.spec.label} Retest {word}", _line_detail(s)) for s in sigs]
-    detail = "\n".join(_line_detail(s) for s in sigs)
     div_line = divergence_message_line({f"div_info_{s0.side}": s0.div}, s0.side, keys)
     cloud_line = None
     snap = LEGACY_COMMON_SNAPSHOT.get(s0.pair)
@@ -546,7 +545,7 @@ def format_ema21_pair_message(sigs: List[Ema21Signal], bias_context: Optional[An
         pair=s0.pair, direction=s0.side, price=s0.price, ts=int(s0.ts), score=None, total=None,
         items=items, keys=keys, tq_by_key={}, votes=None, required=None, bias_context=bias_context,
         logger_pair=log or logger, record_line=record_line,
-        pullback_line=_join_lines(detail, div_line), cloud_line=cloud_line, short=ignored,
+        pullback_line=_join_lines(div_line), cloud_line=cloud_line, short=ignored,
     )
     ts = int(s0.ts)
     e = escape_markdown_v2

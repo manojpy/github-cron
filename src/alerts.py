@@ -607,11 +607,15 @@ def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score
         if record_line:
             short_lines.append(record_line)
         return "\n".join(escape_markdown_v2(x) for x in short_lines)
+    _extra = [x for x in (pullback_line or "").split("\n") if x]
+    _warn = [x for x in _extra if x.startswith("🚨")]      # divergence-risk warning goes first
+    _extra = [x for x in _extra if not x.startswith("🚨")]
     lines = [
+        *_warn,
         f"{header_emoji} {pair} — {side_word} | {_format_price(price)}{_fmt_score(score, total)}",
         f"🎯 Conviction {conv} | {advice.label}",
         setup_line,
-        *([pullback_line] if pullback_line else []),
+        *_extra,
         *([record_line, ""] if record_line else []),
         advice.brain_line,
         advice.edge_line,
@@ -2366,7 +2370,7 @@ def divergence_message_line(context: Dict[str, Any], direction: str, keys: List[
     osc = "+".join(n for n, f in (("PPO", info.get("ppo_div")), ("RSI", info.get("rsi_div"))) if f)
     tail = ("structure break pending" if info.get("state") == "pending"
             else "not blocked (shadow)" if cfg.DIV_VETO_MODE == "shadow" else "not blocked")
-    return (f"↘ Divergence-led pullback risk: {kind} {osc} divergence {info.get('j2_age')} candles ago, "
+    return (f"🚨↘ Divergence-led pullback risk: {kind} {osc} divergence {info.get('j2_age')} candles ago, "
             f"no resumption yet — {tail}")
 
 def setup_message_line(setup_by_key: Dict[str, Optional[Dict[str, Any]]], keys: List[str]) -> Optional[str]:
@@ -2462,7 +2466,10 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
         ]
         _dv_line = divergence_message_line(context, side, [_dv_key])
         if _dv_line:
-            lines.append(_dv_line)
+            if _dv_line.startswith("🚨"):
+                lines.insert(0, _dv_line)      # the risk warning is the first line
+            else:
+                lines.append(_dv_line)
         if cfg.ENABLE_WIN_RATE_FILTER:
             _cd_hit = await sdb.in_trade_cooldown(gr.pair_name, int(gr.ts_curr), direction=side)
             if _cd_hit is not None:
@@ -2475,7 +2482,7 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
         )
         queued += 1
     return queued
-
+        
 async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger) -> int:
     """Prompt heads-up on the close of a pullback TRIGGER candle (see _pullback_trigger_at).
     Not an entry and never recorded: it names the level whose break (within PBT_CONFIRM_BARS
@@ -2555,7 +2562,11 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                             f"but NO entry was taken: {_why_txt}.")
         _dv_line = divergence_message_line(context, side, [_dv_key])
         if _dv_line:
-            lines.append(_dv_line)
+            if _dv_line.startswith("🚨"):
+                lines.insert(0, _dv_line)      # the risk warning is the first line ...
+                lines[1] = lines[1].replace("↩️", "", 1)   # ... and replaces the leading ↩️ of the heading
+            else:
+                lines.append(_dv_line)
         if cfg.ENABLE_WIN_RATE_FILTER:
             _cd_hit = await sdb.in_trade_cooldown(gr.pair_name, int(gr.ts_curr), direction=side)
             if _cd_hit is not None:
@@ -2568,7 +2579,7 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
         )
         queued += 1
     return queued
-
+        
 async def _log_watch_suppressed(sdb: RedisStateStore, pair: str, context: Dict[str, Any],
                                 open_trade: Dict[str, Any], ts: int, logger_pair: logging.Logger,
                                 side: Optional[str] = None) -> None:

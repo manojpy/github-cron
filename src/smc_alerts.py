@@ -674,7 +674,10 @@ def _signal_block(pair: str, s: SmcSignal, meta: Dict[str, Any], now: int,
         lines.append(e(f"🧠 Structure: {s.scope.capitalize()} {dirword}"))
     lines.append(e(f"Event {_hm(s.event_ts)} · confirmed {_hm(s.ts)}"))
     if meta.get("div_line"):
-        lines.append(e(str(meta["div_line"])))
+        if str(meta["div_line"]).startswith("🚨"):
+            lines.insert(0, e(str(meta["div_line"])))     # divergence-risk warning goes first
+        else:
+            lines.append(e(str(meta["div_line"])))
     lines.append(e(f"ID {s.key} · {s.setup_id}"))
     if record_line:
         lines.append(e(record_line))
