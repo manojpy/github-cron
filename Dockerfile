@@ -49,7 +49,8 @@ RUN set -e; \
         echo "❌ Cython compilation failed."; \
         echo "❌ Production image requires the Cython backend."; \
         exit 1; \
-    fi
+    fi; \
+    strip --strip-unneeded /build/cython_functions*.so
 
 # ---------- STAGE 3b: RUNTIME VENV (pruned copy of the build venv) ----------
 # The build venv carries things the running bot never imports. Cutting them
@@ -75,6 +76,8 @@ RUN set -e; \
         rm -rf "$SP"/numba* "$SP"/llvmlite* "$SP"/tbb* "$SP"/TBB*; \
     fi; \
     find "$SP/numpy" -type d -name tests -prune -exec rm -rf {} +; \
+    find "$VIRTUAL_ENV" -type f -name '*.so*' -not -path '*/numpy/*' -not -path '*.libs/*' \
+         -exec strip --strip-unneeded {} + 2>/dev/null || true; \
     python -m compileall -q -o 2 "$VIRTUAL_ENV"; \
     echo "runtime venv: $(du -sm "$VIRTUAL_ENV" | cut -f1) MB"
 
