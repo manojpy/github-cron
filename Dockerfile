@@ -76,8 +76,12 @@ RUN set -e; \
         rm -rf "$SP"/numba* "$SP"/llvmlite* "$SP"/tbb* "$SP"/TBB*; \
     fi; \
     find "$SP/numpy" -type d -name tests -prune -exec rm -rf {} +; \
+    STRIP_BEFORE="$(du -sk "$VIRTUAL_ENV" | cut -f1)"; \
     find "$VIRTUAL_ENV" -type f -name '*.so*' -not -path '*/numpy/*' -not -path '*.libs/*' \
-         -exec strip --strip-unneeded {} + 2>/dev/null || true; \
+         -exec strip --strip-unneeded {} + \
+         || echo "WARNING: strip reported errors on some files (non-fatal, the image is still built)"; \
+    STRIP_AFTER="$(du -sk "$VIRTUAL_ENV" | cut -f1)"; \
+    echo "venv strip: $(( (STRIP_BEFORE - STRIP_AFTER) / 1024 )) MB saved ($(( STRIP_BEFORE / 1024 )) MB -> $(( STRIP_AFTER / 1024 )) MB)"; \
     python -m compileall -q -o 2 "$VIRTUAL_ENV"; \
     echo "runtime venv: $(du -sm "$VIRTUAL_ENV" | cut -f1) MB"
 
