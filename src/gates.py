@@ -1532,14 +1532,6 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
         reversal_candidate = _pbt_any or _rt_any or (
             (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
              or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT or cfg.ENABLE_FIB_REVERSAL_ALERT
-
-
-
-                pbt_trigger_buy = pbt_trigger_sell = pbt_confirm_buy = pbt_confirm_sell = None
-        _pbt_any = bool(pbt_trigger_buy or pbt_trigger_sell or pbt_confirm_buy or pbt_confirm_sell)
-        reversal_candidate = _pbt_any or (
-            (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
-             or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT or cfg.ENABLE_FIB_REVERSAL_ALERT
              or cfg.ENABLE_MOMENTUM_CROSS_ALERT or cfg.ENABLE_GAUSSIAN_CROSS_ALERT
              or cfg.ENABLE_CIRRUS_CROSS_ALERT
              or cfg.ENABLE_TRENDLINE_ALERTS)
