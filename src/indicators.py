@@ -2678,6 +2678,67 @@ def _pullback_trigger_at(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndar
         "invalidation": float(sign * start),
     }
 
+def _reversal_trigger_at(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
+    atr: np.ndarray, k: int, is_buy: bool, cfg_obj: BotConfig,
+    rev_fn: Optional[Callable[[int], Tuple[bool, bool]]] = None) -> Optional[Dict[str, Any]]:
+    """Stateless: is CLOSED 15m candle k the TURN candle of a fall? (None = no)
+
+    BUY (SELL is the mirror, handled by flipping the arrays). No trend is required: this is the
+    candle that ENDS a move, before any trend / cloud / oscillator gate can agree.
+      1. a fall: the highest high of the last REVTRIG_LOOKBACK_CANDLES candles before k, then a low
+         at least REVTRIG_MIN_LEG_BARS candles later, at least REVTRIG_MIN_LEG_ATR ATR below that top;
+      2. that low is candle k itself or at most REVTRIG_MAX_BARS_FROM_LOW candles before it, so k is
+         the first turn candle;
+      3. candle k is green and EITHER closes above the high of the previous RED candle (it negates
+         it) OR is a strong bullish reversal candle (rev_fn, the legacy pattern detector).
+    Uses closed candles <= k only, so the verdict for candle k never changes when later candles
+    arrive. Returned dict: level = the turn candle's high (BUY) / low (SELL), the price a later candle
+    has to break; stop_level = its opposite extreme (a close beyond it voids the turn)."""
+    lb = int(cfg_obj.REVTRIG_LOOKBACK_CANDLES)
+    if k < 3 or k >= len(c) or k - lb < 0:
+        return None
+    if is_buy:
+        oo, hh, ll, cc = o, h, l, c
+    else:
+        oo, hh, ll, cc = -o, -l, -h, -c
+    a = atr[k]
+    if not np.isfinite(a) or a <= 0:
+        return None
+    if not (np.isfinite(oo[k]) and np.isfinite(cc[k]) and np.isfinite(hh[k]) and np.isfinite(ll[k])
+            and np.isfinite(oo[k - 1]) and np.isfinite(cc[k - 1]) and np.isfinite(hh[k - 1])):
+        return None
+    if not cc[k] > oo[k]:
+        return None
+    negates_prev = bool(cc[k - 1] < oo[k - 1] and cc[k] > hh[k - 1])
+    lo_idx = k - lb
+    win_h = hh[lo_idx:k]
+    if len(win_h) < 3 or not np.all(np.isfinite(win_h)):
+        return None
+    ih = lo_idx + int(len(win_h) - 1 - np.argmax(win_h[::-1]))          # top of the fall
+    seg_l = ll[ih + 1:k + 1]
+    if len(seg_l) == 0 or not np.all(np.isfinite(seg_l)):
+        return None
+    il = ih + 1 + int(len(seg_l) - 1 - np.argmin(seg_l[::-1]))          # low of the fall
+    if il - ih < int(cfg_obj.REVTRIG_MIN_LEG_BARS) or k - il > int(cfg_obj.REVTRIG_MAX_BARS_FROM_LOW):
+        return None
+    top, low = float(hh[ih]), float(ll[il])
+    depth = top - low
+    if depth <= 0 or depth < float(cfg_obj.REVTRIG_MIN_LEG_ATR) * a:
+        return None
+    kind = "negates_prev" if negates_prev else ""
+    if not kind and rev_fn is not None:
+        rev_bull, rev_bear = rev_fn(k)
+        if bool(rev_bull if is_buy else rev_bear):
+            kind = "reversal_candle"
+    if not kind:
+        return None
+    sign = 1.0 if is_buy else -1.0
+    return {
+        "is_buy": bool(is_buy), "idx": int(k), "ts": int(ts[k]), "kind": kind,
+        "level": float(sign * hh[k]), "stop_level": float(sign * ll[k]),
+        "depth_atr": round(float(depth / a), 2), "leg_top": float(sign * top), "leg_low": float(sign * low),
+    }
+
 def _pullback_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
     atr: np.ndarray, i15: int, is_buy: bool, cfg_obj: BotConfig,
     trend_fn: Callable[[int], bool],

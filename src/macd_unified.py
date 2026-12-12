@@ -48,7 +48,7 @@ from feedback import load_open_positions, poll_feedback, release_closed_auto_pos
 from alerts import (
     TelegramQueue, _eval_alerts, _apply_and_dispatch_alerts, escape_markdown_v2,
     DEDUP_STATS, reset_dedup_stats, DLQ_STATS, reset_dlq_stats, replay_telegram_dlq, format_dedup_summary,
-send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, flush_pullback_watch,
+    send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch,
     send_shadow_alert_notice,
 )
 from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key, is_smc_key
@@ -377,6 +377,8 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
             await send_pullback_watch(context, gr, sdb, telegram_queue, logger_pair)
         if cfg.PBT_SEND_TRIGGER:
             await send_pullback_trigger(context, gr, sdb, telegram_queue, logger_pair)
+        if cfg.REVERSAL_TRIGGER_MODE != "off":
+            await send_reversal_trigger(context, gr, sdb, telegram_queue, logger_pair, raw_alerts)
         return await _apply_and_dispatch_alerts(
             gr, context, conditional_states, raw_alerts, sdb, telegram_queue, fetcher, symbol,
             correlation_id, logger_pair, alerts_sent_ref, alerts_sent_lock, max_alerts_per_run,
@@ -1576,7 +1578,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
 
     # Pullback WATCH entries go out AFTER the real alerts, in one message.
     pullback_sent = 0
-    if cfg.ENABLE_PULLBACK_CONTINUATION:
+    if cfg.ENABLE_PULLBACK_CONTINUATION or cfg.REVERSAL_TRIGGER_MODE == "live":
         pullback_sent = await flush_pullback_watch(
             state_db, telegram_queue, logger_main,
             suppress=bool(kill_switch_active_run or kill_switch_tripped_this_run),

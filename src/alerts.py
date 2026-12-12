@@ -2864,7 +2864,111 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
         )
         queued += 1
     return queued
-        
+
+async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger, raw_alerts: Optional[List[Tuple[str, str, str]]] = None) -> int:
+    """Early heads-up on the close of a TURN candle while a reversal setup (Strong Reversal, Fib Pivot
+    Reversal, Order Block Reversal) is present on it (see _reversal_trigger_at and the 'rev_trigger_*'
+    entries built in _eval_alerts). REVERSAL_TRIGGER_MODE: shadow = one candidate row per setup, nothing
+    sent; live = the message below, queued with the pullback heads-ups and sent by flush_pullback_watch
+    after the real alerts. Never an entry, never recorded, never touches alert state. Skipped when the
+    pullback trigger already speaks for that side, or when a regular alert of the same families fires on
+    this very candle. Divergence: the warning line is added as for any reversal alert, and with
+    ALERT_DIV_REVERSAL_ENABLED false a heads-up that carries it is not sent (candidate row only)."""
+    mode = str(cfg.REVERSAL_TRIGGER_MODE)
+    if mode == "off" or cfg.DRY_RUN_MODE:
+        return 0
+    if not sdb or sdb.degraded:
+        return 0
+    if not (context.get("rev_trigger_buy") or context.get("rev_trigger_sell")):
+        return 0
+    fired = {str(a[2]) for a in (raw_alerts or []) if len(a) >= 3}
+    queued = 0
+    for side in ("buy", "sell"):
+        info = context.get(f"rev_trigger_{side}")
+        if not info:
+            continue
+        if context.get(f"pbt_trigger_{side}"):
+            continue            # the pullback trigger heads-up already covers this candle and side
+        fams = list(info.get("families") or [])
+        if not fams or any(str(f.get("key")) in fired for f in fams):
+            continue            # a regular alert of these families is firing now: no heads-up needed
+        level, stop = info.get("level"), info.get("stop_level")
+        if (isinstance(level, bool) or isinstance(stop, bool)
+                or not isinstance(level, (int, float)) or not isinstance(stop, (int, float))
+                or not np.isfinite(level) or not np.isfinite(stop) or level <= 0 or stop <= 0):
+            logger_pair.warning(f"[{gr.pair_name}] reversal {side.upper()} heads-up not sent: bad levels {level!r}/{stop!r}")
+            continue
+        _keys = [str(f.get("key")) for f in fams]
+        _dv_info = context.get(f"div_info_{side}")
+        _dv_off = div_off_reason(context, _keys[0])
+        _extra = {
+            "families": [str(f.get("family")) for f in fams], "level": float(level), "stop_level": float(stop),
+            "kind": info.get("kind"), "depth_atr": info.get("depth_atr"),
+            "div": divergence_fields_from_info(_dv_info, _keys[0]),
+            "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr)),
+        }
+        if mode == "shadow":
+            _extra["div_off"] = _dv_off
+            await sdb.log_candidate_event(gr.pair_name, "reversal_trigger", side, int(gr.ts_curr),
+                                          "reversal_trigger_shadow", _extra)
+            continue
+        if _dv_off:
+            logger_pair.info(f"[{gr.pair_name}] reversal {side.upper()} heads-up not sent: carries the divergence "
+                             f"warning and ALERT_DIV_REVERSAL_ENABLED is off")
+            await sdb.log_candidate_event(gr.pair_name, "reversal_trigger", side, int(gr.ts_curr), _dv_off, _extra)
+            continue
+        if cfg.ENABLE_SINGLE_ACTIVE_TRADE and cfg.ENABLE_WIN_RATE_FILTER:
+            _open = await sdb.get_active_trade(gr.pair_name)
+            if _open:
+                _extra["open_key"] = _open.get("alert_key")
+                await sdb.log_candidate_event(gr.pair_name, "reversal_trigger", side, int(gr.ts_curr),
+                                              "reversal_trigger_suppressed_open_trade", _extra)
+                continue
+        if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
+            break      # no claim taken, so the heads-up is offered again next run (while it is the newest candle)
+        dedup_key = f"revtrig_{side}_{info.get('ts')}"
+        claim = await sdb.claim_recent_alert(
+            gr.pair_name, dedup_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC),
+        )
+        if claim is not True:
+            continue
+        is_buy = side == "buy"
+        word = "BUY" if is_buy else "SELL"
+        dot = "🔵" if is_buy else "🟣"
+        if info.get("kind") == "negates_prev":
+            shape = ("closed above the previous red candle's high" if is_buy
+                     else "closed below the previous green candle's low")
+        else:
+            shape = "is a strong " + ("bullish" if is_buy else "bearish") + " reversal candle"
+        n = int(cfg.PBT_CONFIRM_BARS)
+        lines = [
+            f"🔁{dot} {gr.pair_name} — {word} REVERSAL TRIGGER (heads-up, not an entry yet)",
+            f"Turn after a {info.get('depth_atr', 0):.1f} ATR {'fall' if is_buy else 'rally'}: "
+            + "; ".join(str(f.get("text")) for f in fams) + f". The turn candle {shape}.",
+            f"Early-entry level (your call, not a bot alert): a close {'above' if is_buy else 'below'} {_fmt_level(level)} "
+            f"within the next {n} candle{'s' if n > 1 else ''}. The regular alert still waits for the trend gates.",
+            f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(stop)}. Price {_format_price(gr.close_curr)}",
+        ]
+        _dv_line = divergence_message_line(context, side, _keys)
+        if _dv_line:
+            if _dv_line.startswith("🚨"):
+                lines.insert(0, _dv_line)      # the risk warning is the first line ...
+                lines[1] = lines[1].replace("🔁", "", 1)   # ... and replaces the leading 🔁 of the heading
+            else:
+                lines.append(_dv_line)
+        if cfg.ENABLE_WIN_RATE_FILTER:
+            _cd_hit = await sdb.in_trade_cooldown(gr.pair_name, int(gr.ts_curr), direction=side)
+            if _cd_hit is not None:
+                lines.append(
+                    "⏸ Cooldown — recording paused until the "
+                    f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
+        _PULLBACK_WATCH_QUEUE.append(
+            (gr.pair_name, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines),
+             side, int(gr.ts_curr))
+        )
+        queued += 1
+    return queued
+
 async def _log_watch_suppressed(sdb: RedisStateStore, pair: str, context: Dict[str, Any],
                                 open_trade: Dict[str, Any], ts: int, logger_pair: logging.Logger,
                                 side: Optional[str] = None) -> None:
@@ -3453,6 +3557,38 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 _DIV_STATE[pair_name] = (int(gr.ts_curr), {"buy": context["div_info_buy"], "sell": context["div_info_sell"]})
             except Exception as _dv_err:
                 logger_pair.warning(f"[{pair_name}] divergence state failed: {_dv_err}", exc_info=cfg.DEBUG_MODE)
+        # Reversal heads-up (REVERSAL_TRIGGER_MODE): the candle is a TURN candle (gates.py) AND at least one
+        # reversal family has its RAW event on it, i.e. the setup without its trend / cloud gate. The same
+        # raw tests the regular alerts apply, minus the gate that has not agreed yet.
+        context["rev_trigger_buy"] = context["rev_trigger_sell"] = None
+        if cfg.REVERSAL_TRIGGER_MODE != "off":
+            for _side, _is_buy, _turn, _rev, _wop, _ob_ok in (
+                ("buy", True, gr.rev_turn_buy, reversal_bullish, wick_or_pattern_buy, gr.ob_gate_ok_buy),
+                ("sell", False, gr.rev_turn_sell, reversal_bearish, wick_or_pattern_sell, gr.ob_gate_ok_sell),
+            ):
+                if not _turn:
+                    continue
+                _fams: List[Dict[str, Any]] = []
+                try:
+                    if cfg.ENABLE_STRONG_REVERSAL_ALERT and _rev and reversal_prior_leg_direction == (-1 if _is_buy else 1):
+                        _fams.append({"family": "strong_reversal", "key": f"strong_reversal_{_side}",
+                                      "text": f"Strong Reversal ({reversal_pattern_name})"})
+                    if cfg.ENABLE_FIB_REVERSAL_ALERT:
+                        _fok, _fpassed, _ = _fib_reversal_confluence_vote(
+                            data_15m.high, data_15m.low, data_15m.close, data_15m.volume, indicators.volume_ema,
+                            smooth_rsi, ppo, i15, _is_buy, cfg, _wop,
+                        )
+                        if _fok:
+                            _fams.append({"family": "fib_reversal", "key": f"fib_reversal_{_side}",
+                                          "text": f"Fib Pivot Reversal ({_fpassed}/4 confluence)"})
+                    if cfg.ENABLE_OB_GATE and _ob_ok:
+                        _fams.append({"family": "ob_reversal", "key": f"ob_reversal_{_side}",
+                                      "text": f"Order Block Reversal ({ob_gate_reason or ('Demand OB' if _is_buy else 'Supply OB')})"})
+                except Exception as _rt_err:
+                    logger_pair.warning(f"[{pair_name}] reversal heads-up families failed: {_rt_err}", exc_info=cfg.DEBUG_MODE)
+                    _fams = []
+                if _fams:
+                    context[f"rev_trigger_{_side}"] = {**_turn, "families": _fams}
         for _pbs, _pbb in (context.get("pbt_confirm_blocked") or {}).items():
             context.setdefault("pbt_blocked_wick_hits" if _pbb["why"] == "wick" else "pbt_blocked_gate_hits", []).append((
                 f"↩️{'🟢' if _pbs == 'buy' else '🔴'} Pullback Trigger {_pbs.upper()}",

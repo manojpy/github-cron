@@ -20,7 +20,7 @@ from indicators import (
     get_adaptive_cpr_threshold, _order_block_gate_reason,
     _oi_funding_gate_reason, get_adaptive_adx_threshold_smoothed, _get_smoothed_pctl,
     _choch_gate_reason, _trendline_events, calculate_smc_equilibrium,
-    _pullback_trigger_scan,
+    _pullback_trigger_scan, _reversal_trigger_at,
 )
 
 # Per-run, per-pair record of the legacy "relaxed common" gate, written by _eval_gate
@@ -283,6 +283,11 @@ class GateResult:
     pbt_trigger_sell: Optional[Dict[str, Any]] = None
     pbt_confirm_buy: Optional[Dict[str, Any]] = None
     pbt_confirm_sell: Optional[Dict[str, Any]] = None
+    # -- REVERSAL_TRIGGER_MODE: this candle is the TURN candle of a fall (BUY) / rally (SELL), see
+    #    _reversal_trigger_at. Dict (levels, kind, depth) or None. The reversal families present on it
+    #    are added by _eval_alerts. --
+    rev_turn_buy: Optional[Dict[str, Any]] = None
+    rev_turn_sell: Optional[Dict[str, Any]] = None
 
     # -- Auto Trendline events (tl_break / tl_bounce / tl_retest, buy & sell) --
     tl_events: Optional[Dict[str, bool]] = None
@@ -1504,6 +1509,34 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
                 logger_pair.warning(f"[{pair_name}] pullback trigger scan failed: {_pbt_err}", exc_info=cfg.DEBUG_MODE)
                 pbt_trigger_buy = pbt_trigger_sell = pbt_confirm_buy = pbt_confirm_sell = None
         _pbt_any = bool(pbt_trigger_buy or pbt_trigger_sell or pbt_confirm_buy or pbt_confirm_sell)
+        # Turn candle for the reversal heads-up. Computed before the early exit below, because the
+        # trend gate has usually NOT agreed yet on such a candle; a turn keeps the pair in the
+        # evaluation (nothing else changes: with the gate closed no alert can fire from it).
+        rev_turn_buy = rev_turn_sell = None
+        if cfg.REVERSAL_TRIGGER_MODE != "off" and atr_short_arr is not None:
+            try:
+                def _rt_rev(_k: int) -> Tuple[bool, bool]:
+                    _b, _s, _n, _l = detect_reversal_candle_pattern_with_context(data_15m, int(_k))
+                    return bool(_b), bool(_s)
+
+                rev_turn_buy = _reversal_trigger_at(
+                    data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
+                    atr_short_arr, i15, True, cfg, _rt_rev)
+                rev_turn_sell = _reversal_trigger_at(
+                    data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
+                    atr_short_arr, i15, False, cfg, _rt_rev)
+            except Exception as _rt_err:
+                logger_pair.warning(f"[{pair_name}] reversal turn scan failed: {_rt_err}", exc_info=cfg.DEBUG_MODE)
+                rev_turn_buy = rev_turn_sell = None
+        _rt_any = bool(rev_turn_buy or rev_turn_sell)
+        reversal_candidate = _pbt_any or _rt_any or (
+            (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
+             or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT or cfg.ENABLE_FIB_REVERSAL_ALERT
+
+
+
+                pbt_trigger_buy = pbt_trigger_sell = pbt_confirm_buy = pbt_confirm_sell = None
+        _pbt_any = bool(pbt_trigger_buy or pbt_trigger_sell or pbt_confirm_buy or pbt_confirm_sell)
         reversal_candidate = _pbt_any or (
             (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
              or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT or cfg.ENABLE_FIB_REVERSAL_ALERT
@@ -1680,6 +1713,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             early_trend_buy=early_trend_buy, early_trend_sell=early_trend_sell,
             pbt_trigger_buy=pbt_trigger_buy, pbt_trigger_sell=pbt_trigger_sell,
             pbt_confirm_buy=pbt_confirm_buy, pbt_confirm_sell=pbt_confirm_sell,
+            rev_turn_buy=rev_turn_buy, rev_turn_sell=rev_turn_sell,
             oi_funding_ok_buy=oi_funding_ok_buy, oi_funding_ok_sell=oi_funding_ok_sell,
             oi_funding_reason=oi_funding_reason,
             ob_gate_ok_buy=ob_gate_ok_buy, ob_gate_ok_sell=ob_gate_ok_sell,
