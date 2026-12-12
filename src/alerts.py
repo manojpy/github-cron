@@ -5254,7 +5254,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 elif mark_agrees is None:
                     logger_pair.warning(
                         f"[{pair_name}] Mark price check still inconclusive after "
-                        f"{CONFIRM_RETRY_ATTEMPTS} tries ��� NOT sent as an alert; dedup "
+                        f"{CONFIRM_RETRY_ATTEMPTS} tries — NOT sent as an alert; dedup "
                         f"claim released; separate 'unconfirmed' notice sent instead"
                     )
                     await _release_dedup_claims()
@@ -5379,7 +5379,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 }
             }, payload
 
-        # ════════════════════════════════════════════��════════════════
+        # ════════════════════════════════════════════════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
         # ════════════════════════════════════════════════════════════
         async def _refund_alert_budget(n: int) -> None:
