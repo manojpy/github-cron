@@ -1061,12 +1061,28 @@ async def _deliver(selected: List[Tuple[str, WaveSetup]], reference_time: int,
         for _, s in recordable:
             record_lines[s.event_id] = _record_status_line("RECORDED", None)
     cloud_lines = {s.event_id: cl for _, s in selected if (cl := _cloud_line_for(s))}
-    message = format_elliott_message([s for _, s in selected], verdicts, evidence_cards, record_lines,
-                                     cloud_lines, bias_context)
+    # Setups on the same pair, side and candle as a confluence message already sent are shown on
+    # that message's setup line (ALERT_MERGE_SAME_CANDLE) and leave this message; they are still
+    # delivered, claimed and recorded exactly as below. Merge off / no target / failed edit = the
+    # setup stays in this message, as before.
+    merged_ids: set = set()
+    standalone: List[Tuple[str, WaveSetup]] = []
+    for it in selected:
+        _p, _s = it
+        _side = "BUY" if _s.direction == "buy" else "SELL"
+        if await merge_into_confluence(tg, _p, _s.direction, int(_s.signal_ts),
+                                       [f"Elliott {_FAMILY_TITLE[_s.family]} {_side}"]):
+            merged_ids.add(_s.event_id)
+        else:
+            standalone.append(it)
+    if merged_ids:
+        stats["merged"] = stats.get("merged", 0) + len(merged_ids)
+    message = (format_elliott_message([s for _, s in standalone], verdicts, evidence_cards, record_lines,
+                                      cloud_lines, bias_context) if standalone else "")
     outcomes = [_outcome_kwargs(p, s, "delivered") for p, s in recordable]
     sent = False
     try:
-        sent = bool(await tg.send(message))
+        sent = bool(await tg.send(message)) if standalone else True
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -1088,18 +1104,39 @@ async def _deliver(selected: List[Tuple[str, WaveSetup]], reference_time: int,
                  "snap": _candidate_snap(s)})
         stats["delivered"] += len(selected)
         return {s.event_id for _, s in selected}
+    # The standalone message failed. Setups already merged into the confluence message WERE
+    # delivered: record them now; the DLQ owns only the standalone message and its rows.
+    if merged_ids:
+        merged_rec = [(p, s) for p, s in recordable if s.event_id in merged_ids]
+        for pair in await _record_delivered_batch(
+                sdb, merged_rec, [_outcome_kwargs(p, s, "delivered") for p, s in merged_rec], log):
+            stats["errors"] += 1
+            log.error(f"[{pair}] Elliott alert merged but its outcome row could not be recorded")
+        for pair, s in blocked:
+            if s.event_id in merged_ids:
+                st, det = rec_state[s.event_id]
+                log.info(f"[{pair}] Elliott NOT RECORDED ({st}): {alert_key_of(s)} @ {int(s.signal_ts)}")
+                await sdb.log_candidate_event(
+                    pair, alert_key_of(s), s.direction, int(s.signal_ts),
+                    "ignored_open_trade" if st == "IGNORED" else "ignored_cooldown",
+                    {"open_key": (det or {}).get("alert_key"), "open_direction": (det or {}).get("direction"),
+                     "hit_ts": (det or {}).get("hit_ts"),
+                     "entry_price": float(s.entry_price), "score": float(s.score), "total": 100.0,
+                     "snap": _candidate_snap(s)})
+        stats["delivered"] += len(merged_ids)
+    own_outcomes = [_outcome_kwargs(p, s, "delivered") for p, s in recordable if s.event_id not in merged_ids]
     queued = await queue_failed_alert(
         sdb, "ELLIOTT", message, int(reference_time), [], "elliott_wave", log,
-        outcomes=outcomes,   # only the rows this pair may record; a blocked setup owes none
+        outcomes=own_outcomes,   # only the rows this pair may record; a blocked setup owes none
     )
     if queued:
         # Delivery is owed and will be retried by the DLQ replay; keep the claims.
-        for _, s in selected:
+        for _, s in standalone:
             why_not[s.event_id] = "send_failed_queued"
         return {s.event_id for _, s in selected}
 
-    for _, s in selected:
+    for _, s in standalone:
         releases.append(f"ewd:{s.structure_id}")
         why_not[s.event_id] = "send_failed"
     stats["errors"] += 1
-    return set()
+    return set(merged_ids)

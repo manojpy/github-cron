@@ -61,6 +61,7 @@ from alerts import (
     DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
     queue_failed_alert, div_state_for, divergence_fields_from_info, divergence_would_block,
     divergence_message_line, build_pair_msg_and_verdict, format_cloud_votes, _join_lines,
+    merge_into_confluence,
 )
 from bot_config import Constants, cfg, format_ist_time, json_dumps, logger
 from config_base import normalize_timestamp_array
@@ -614,7 +615,7 @@ def _new_stats() -> Dict[str, int]:
     return {"pairs": 0, "signals": 0, "delivered": 0, "shadowed": 0, "duplicates": 0,
             "crossovers": 0, "retests": 0, "breakouts": 0, "filtered": 0, "expired": 0,
             "invalidated": 0, "no_retest": 0, "blocked": 0, "skipped": 0, "errors": 0,
-            "recorded": 0, "record_blocked": 0}
+            "recorded": 0, "record_blocked": 0, "merged": 0}
 
 async def run_ema21_scan(
     parsed_cache: Dict[str, Tuple[Any, Any, Any]],
@@ -752,9 +753,8 @@ def _log_stats(log: logging.Logger, stats: Dict[str, int]) -> None:
             f"breakout={stats['breakouts']} signals={stats['signals']} blocked={stats['blocked']} "
             f"filtered={stats['filtered']} expired={stats['expired']} invalidated={stats['invalidated']} "
             f"no_retest={stats['no_retest']} delivered={stats['delivered']} recorded={stats['recorded']} "
-            f"not_recorded={stats['record_blocked']} shadowed={stats['shadowed']} "
+            f"not_recorded={stats['record_blocked']} merged={stats['merged']} shadowed={stats['shadowed']} "
             f"duplicates={stats['duplicates']} skipped={stats['skipped']} errors={stats['errors']}")
-
 
 def _field(line: str, side: str, name: str) -> str:
     """Funnel hash field. The EMA21 line keeps the original names ('buy:cross'); the others are
@@ -824,9 +824,19 @@ async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, relea
         kws = [_recorded_kwargs(primary)] if recordable else []
         sent = False
         try:
-            sent = bool(await tg.send(message))
+            # Same pair, side and candle as a confluence message already sent: show the retest
+            # on its setup line instead of a second message (ALERT_MERGE_SAME_CANDLE; the claims,
+            # verdict and recording above and below are unchanged). False = send as before.
+            _word = "BUY" if primary.side == "buy" else "SELL"
+            if await merge_into_confluence(tg, primary.pair, primary.side, int(primary.ts),
+                                           [f"{s.spec.label} Retest {_word}" for s in g]):
+                sent = True
+                stats["merged"] += 1
+            else:
+                sent = bool(await tg.send(message))
         except asyncio.CancelledError:
             raise
+
         except Exception as exc:
             log.error(f"EMA21 Telegram send raised: {exc!r}")
         ids = {s.eid for s in g}

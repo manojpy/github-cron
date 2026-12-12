@@ -32,6 +32,7 @@ class AlertPayload:
     verdict: Optional[str] = None       # "TAKE" / "WATCH" / "AVOID" (None if unavailable)
     record_shadow: Optional[Callable[[str], Awaitable[None]]] = None   # shadow-tracks this pair's alerts when the run cap drops it
     firewall_drop: bool = False         # True = the delivery firewall (live) drops this pair message; the dispatcher shadow-tracks it
+    setup_names: List[str] = field(default_factory=list)   # cleaned setup names on the message's setup line (merge target)
 
 from alert_advisor import PairAdvice, advise_pair, _pb_rule_hit
 from feedback import build_keyboard, load_open_positions, record_auto_positions
@@ -277,7 +278,68 @@ class TelegramQueue:
             "chat_id": self.chat_id, "text": message, "parse_mode": "MarkdownV2",
             "reply_markup": json_dumps(reply_markup),
         }
+
         return await self._post_message(params)
+
+    async def send_returning_id(self, message: str) -> Optional[int]:
+        """Like send(), but returns the sent message_id instead of a bool, so the
+        same-candle merge can edit the message later. Returns None when the message
+        was NOT delivered and 0 when it was delivered but the id could not be read
+        (such a message is delivered normally but cannot be edited). Callers test
+        `is not None`, exactly as for send_with_markup()."""
+        try:
+            _mid = await asyncio.wait_for(
+                self._post_message({"chat_id": self.chat_id, "text": message, "parse_mode": "MarkdownV2"}),
+                timeout=self._send_budget_sec(),
+            )
+            if _mid is not None:
+                self.sent_ok += 1
+            else:
+                self.sent_failed += 1
+            return _mid
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.sent_failed += 1
+            logger.error(f"Telegram send_returning_id failed: {e}")
+            if cfg.FAIL_ON_TELEGRAM_DOWN:
+                raise
+            return None
+
+    async def edit_message_text(self, message_id: int, text: str, reply_markup: Optional[Dict[str, Any]] = None) -> bool:
+        """Edit a message this queue sent (editMessageText). One attempt, short
+        timeout, never raises: the caller falls back to sending its own message,
+        so a failed edit can never lose an alert. 'message is not modified'
+        counts as success (the text is already what was asked for)."""
+        if not message_id:
+            return False
+        try:
+            await self.token_bucket.acquire()
+            url = f"https://api.telegram.org/bot{self.token}/editMessageText"
+            params: Dict[str, Any] = {
+                "chat_id": self.chat_id, "message_id": message_id,
+                "text": text, "parse_mode": "MarkdownV2",
+            }
+            if reply_markup is not None:
+                params["reply_markup"] = json_dumps(reply_markup)
+            session = await SessionManager.get_session()
+            async with session.post(url, data=params, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                if resp.status == 200:
+                    try:
+                        _body = await resp.json(content_type=None)
+                    except Exception:
+                        return True
+                    return not (isinstance(_body, dict) and _body.get("ok") is False)
+                _txt = await resp.text()
+                if resp.status == 400 and "not modified" in _txt.lower():
+                    return True
+                logger.warning(f"Telegram editMessageText failed {resp.status}: {_txt[:200]}")
+                return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Telegram editMessageText error: {e}")
+            return False
 
 def _clean_setup_title(title: str) -> str:
     """Strip leading emoji/symbols so setup line reads:
@@ -305,8 +367,10 @@ def _leading_emoji(title: str) -> str:
 
 def _combined_setup_line(items: List[Tuple[str, str]]) -> str:
     """items = list of (title, extra). Collapse to human setup names."""
-    names = [_clean_setup_title(t) for t, _ in items]
-    
+    return _setup_line_from_names([_clean_setup_title(t) for t, _ in items])
+
+def _setup_line_from_names(names: List[str]) -> str:
+    """Names already cleaned. One, two, or 'first, second(+N)'."""
     if len(names) == 1:
         return names[0]
     if len(names) == 2:
@@ -686,7 +750,7 @@ def _record_status_line(status: str, active: Optional[Dict[str, Any]]) -> str:
         return f"⏸ Cooldown — same-direction trade recently closed, not recorded until the {resume} candle"
     return "📝 Trade Recorded"
 
-def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], items: List[Tuple[str, str]], keys: List[str], tq_by_key: Dict[str, Optional[Dict[str, Any]]], votes: Optional[Dict[str, bool]], required: Optional[float], bias_context: Optional[BiasContext], logger_pair: logging.Logger, pb_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, adx_val: Optional[float] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, decision_sink: Optional[Dict[str, Any]] = None, exhaustion: Optional[Dict[str, Any]] = None, short: bool = False, evidence_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, cloud_line: Optional[str] = None) -> Tuple[str, Optional[str]]:
+def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], items: List[Tuple[str, str]], keys: List[str], tq_by_key: Dict[str, Optional[Dict[str, Any]]], votes: Optional[Dict[str, bool]], required: Optional[float], bias_context: Optional[BiasContext], logger_pair: logging.Logger, pb_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, adx_val: Optional[float] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, decision_sink: Optional[Dict[str, Any]] = None, exhaustion: Optional[Dict[str, Any]] = None, short: bool = False, evidence_by_key: Optional[Dict[str, Optional[Dict[str, Any]]]] = None, cloud_line: Optional[str] = None, setup_sink: Optional[Dict[str, Any]] = None) -> Tuple[str, Optional[str]]:
     """Build the rich body for one pair/direction and return (body, verdict).
     Never raises: any failure degrades to a plain header + setup line (verdict
     None) so an alert is never lost to a formatting bug."""
@@ -702,6 +766,8 @@ def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int
         same.sort(key=lambda i: -_ev(i))          # strongest edge first (stable)
         s_items = [items[i] for i in same]
         s_keys = [keys[i] for i in same]
+        if setup_sink is not None:
+            setup_sink["names"] = [_clean_setup_title(t) for t, _ in s_items]
         advice = advise_pair(
             direction=direction, score=score, total=total, required=required,
             votes=votes, tqs=[tq_by_key.get(k) for k in s_keys],
@@ -897,7 +963,7 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"strong_reversal_sell","title":"🔴🔄 Strong Reversal SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and ctx.get("strong_reversal_sell",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('reversal_pattern_name','Reversal candle')} confluence confirmed","requires":["strong_reversal"]},
     {"key":"choch_buy","title":"🟢🔀 CHoCH BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("choch_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('choch_reason') or 'Bullish change of character'}","requires":["choch"]},
     {"key":"choch_sell","title":"🔴🔀 CHoCH SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("choch_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('choch_reason') or 'Bearish change of character'}","requires":["choch"]},
-    {"key":"fib_reversal_buy","title":"🟢🌀 Fib Pivot Reversal BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("fib_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('fib_reversal_reason') or 'Fibonacci zone reversal'}","requires":["fib_reversal"]},
+    {"key":"fib_reversal_buy","title":"🟢�� Fib Pivot Reversal BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("fib_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('fib_reversal_reason') or 'Fibonacci zone reversal'}","requires":["fib_reversal"]},
     {"key":"fib_reversal_sell","title":"🔴🌀 Fib Pivot Reversal SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("fib_reversal_sell",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('fib_reversal_reason') or 'Fibonacci zone reversal'}","requires":["fib_reversal"]},
     {"key":"tl_break_buy","title":"🟢💥 Trendline Break BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_break_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_break_buy') or 'Trendline break'}","requires":["trendline","tl_break"]},
     {"key":"tl_break_sell","title":"🔴💥 Trendline Break SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_break_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_break_sell') or 'Trendline break'}","requires":["trendline","tl_break"]},
@@ -997,7 +1063,7 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
             if rk and conditional_states.get(rk, False):
                 resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
-    # ── Cloud crosses (slow + fast) ──
+    # ── Cloud crosses (slow + fast) ��─
     for up_k, down_k, cu, cu_p, cl, cl_p in (
         (AlertKey.CLOUD_CROSS_UP, AlertKey.CLOUD_CROSS_DOWN,
          "cloud_upper_curr", "cloud_upper_prev", "cloud_lower_curr", "cloud_lower_prev"),
@@ -1668,6 +1734,78 @@ async def send_shadow_alert_notice(
         return 0
     return len(shown)
 
+class _MergeMessage:
+    """One sent combined Telegram message that later same-candle signals may be
+    merged into. `blocks` are the pair blocks exactly as sent; `suffix` is the
+    bias + date/time footer; together they rebuild the full text for an edit."""
+    __slots__ = ("message_id", "blocks", "suffix", "markup", "lock")
+    def __init__(self, message_id: int, blocks: List[str], suffix: str, markup: Optional[Dict[str, Any]]):
+        self.message_id = message_id
+        self.blocks = blocks
+        self.suffix = suffix
+        self.markup = markup
+        self.lock = asyncio.Lock()
+
+class _MergeSlot:
+    __slots__ = ("msg", "index", "names")
+    def __init__(self, msg: _MergeMessage, index: int, names: List[str]):
+        self.msg = msg
+        self.index = index
+        self.names = names
+
+_MERGE_SLOTS: Dict[Tuple[str, str, int], _MergeSlot] = {}
+
+def _merge_enabled() -> bool:
+    return getattr(cfg, "ALERT_MERGE_SAME_CANDLE", False) is True
+
+async def merge_into_confluence(tg: Any, pair: str, direction: str, ts: int, names: List[str]) -> bool:
+    """Show later same-candle signals (EMA21 / SMC / Elliott) on the setup line of
+    the confluence message already sent for the same pair, direction and candle,
+    by editing that message. Display only: the caller still does all of its own
+    claims, caps, one-trade verdicts and recording, and treats True as "delivered".
+
+    Returns False (caller sends its own message as before) when the switch is
+    off, no confluence message exists for this pair/side/candle, the edited text
+    would exceed Telegram's limit, or the edit fails for any reason. Never raises."""
+    try:
+        if not _merge_enabled() or not names:
+            return False
+        slot = _MERGE_SLOTS.get((pair, direction, int(ts)))
+        if slot is None or not callable(getattr(tg, "edit_message_text", None)):
+            return False
+        msg = slot.msg
+        async with msg.lock:
+            new_names = list(slot.names)
+            for n in names:
+                if n and n not in new_names:
+                    new_names.append(n)
+            if new_names == slot.names:
+                return True
+            old_line = escape_markdown_v2(_setup_line_from_names(slot.names))
+            new_line = escape_markdown_v2(_setup_line_from_names(new_names))
+            lines = msg.blocks[slot.index].split("\n")
+            try:
+                at = lines.index(old_line)
+            except ValueError:
+                return False
+            lines[at] = new_line
+            new_block = "\n".join(lines)
+            blocks = list(msg.blocks)
+            blocks[slot.index] = new_block
+            text = "\n".join(blocks) + msg.suffix
+            if len(text) > 4096:
+                return False
+            if not await tg.edit_message_text(msg.message_id, text, msg.markup):
+                return False
+            msg.blocks[slot.index] = new_block
+            slot.names = new_names
+            return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning(f"merge_into_confluence failed for {pair}: {e}")
+        return False
+
 async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue: TelegramQueue, bias_context: Optional[BiasContext], sdb: RedisStateStore, alerts_sent_ref: List[int], alerts_sent_lock: asyncio.Lock, max_alerts_per_run: int, logger_run: logging.Logger) -> int:
     """Assemble payloads into one (or split) combined message(s), send, and
     handle fallback to individual messages on failure."""
@@ -1840,6 +1978,7 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
 
     messages: List[str] = []
     message_payloads: List[List[AlertPayload]] = []  # parallel: which payloads are in each message
+    message_blocks: List[List[str]] = []             # parallel: the pair blocks in each message (merge target)
     current_parts: List[str] = []
     current_payloads: List[AlertPayload] = []
     current_len = 0
@@ -1850,6 +1989,7 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
         if current_parts and (current_len + join_cost + len(block) + footer_len > TELEGRAM_LIMIT):
             messages.append("\n".join(current_parts))
             message_payloads.append(current_payloads)
+            message_blocks.append(current_parts)
             current_parts = [block]
             current_len = len(block)
             current_payloads = [p]
@@ -1860,6 +2000,7 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
     if current_parts:
         messages.append("\n".join(current_parts))
         message_payloads.append(current_payloads)
+        message_blocks.append(current_parts)
 
     for i in range(len(messages)):
         messages[i] = messages[i] + bias_footer + "\n" + datetime_footer
@@ -1869,15 +2010,28 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
     sent_payloads: List[AlertPayload] = []
     all_changes: List[StateChange] = []
 
-    for msg, msg_payloads in zip(messages, message_payloads):
+    _merge_on = (_merge_enabled()
+                 and callable(getattr(telegram_queue, "send_returning_id", None))
+                 and callable(getattr(telegram_queue, "edit_message_text", None)))
+    for msg, msg_payloads, msg_blocks in zip(messages, message_payloads, message_blocks):
         _kb = (build_keyboard([(p.pair_name, p.direction, p.ts) for p in msg_payloads],
                               int(getattr(cfg, "TAKE_SKIP_MAX_ROWS", 8)))
                if _buttons_on(telegram_queue) else None)
+        _mid: Optional[int] = None
         if _kb is not None:
-            _sent = (await telegram_queue.send_with_markup(msg, _kb)) is not None
+            _mid = await telegram_queue.send_with_markup(msg, _kb)
+            _sent = _mid is not None
+        elif _merge_on:
+            _mid = await telegram_queue.send_returning_id(msg)
+            _sent = _mid is not None
         else:
             _sent = bool(await telegram_queue.send(msg))
         if _sent:
+            if _merge_on and _mid:
+                _mm = _MergeMessage(_mid, msg_blocks, bias_footer + "\n" + datetime_footer, _kb)
+                for _i, _p in enumerate(msg_payloads):
+                    if _p.setup_names:
+                        _MERGE_SLOTS[(_p.pair_name, _p.direction, int(_p.ts))] = _MergeSlot(_mm, _i, list(_p.setup_names))
             sent_payloads.extend(msg_payloads)
             for p in msg_payloads:
                 all_changes.extend(p.state_changes)
@@ -4939,6 +5093,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 if _required_confluence_fn is not None and cfg.ENABLE_CONFLUENCE_GATE and confluence_total else None
             )
             _evidence_cards = await _evidence_cards_for(brain_engine, keys, direction)
+            _setup_sink: Dict[str, Any] = {}
             msg, pair_verdict = build_pair_msg_and_verdict(
                 pair=pair_name,
                 direction=direction,
@@ -4967,9 +5122,9 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 exhaustion=exhaustion_info_for_verdict(context, direction, keys),
                 evidence_by_key=_evidence_cards,
                 short=(record_status == "IGNORED"),
+                setup_sink=_setup_sink,
             )
             msg_body = msg
-
             # Outcome recording and ACTIVE-state activation are DEFERRED to the
             # dispatcher, which runs them only after Telegram confirms delivery.
             # A failed or truncated send therefore never creates a phantom trade.
@@ -5137,6 +5292,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 verdict=pair_verdict,
                 record_shadow=_record_cap_shadow,
                 firewall_drop=_fw_drop,
+                setup_names=list(_setup_sink.get("names") or []),
             )
             return pair_name, {
                 "state": "BATCHED",

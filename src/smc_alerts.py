@@ -41,7 +41,7 @@ from alert_registry import get_spec, is_elliott_key, is_smc_key
 from alerts import (
     DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
     queue_failed_alert, divergence_block_reason, divergence_contexts, divergence_message_line,
-    divergence_trade_fields,
+    divergence_trade_fields, merge_into_confluence,
 )
 from bot_config import cfg, format_ist_time, json_dumps, logger
 from fetcher import PriceData, detect_reversal_candle_pattern, get_last_closed_index_from_array
@@ -930,11 +930,27 @@ async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, relea
     recordable = [(p, s, m) for p, s, m in selected
                   if rec_state.get(_eid(p, s), ("", None))[0] == "RECORDED"]
     record_lines = {eid: _record_status_line(*st) for eid, st in rec_state.items()}
-    message = format_smc_message(selected, bias_context, record_lines=record_lines)
+    # Signals on the same pair, side and candle as a confluence message already sent are shown on
+    # that message's setup line (ALERT_MERGE_SAME_CANDLE) and leave this message; they are still
+    # delivered, claimed and recorded exactly as below. Merge off / no target / failed edit = the
+    # signal stays in this message, as before.
+    merged_ids: set = set()
+    standalone = []
+    for it in selected:
+        _p, _s, _m = it
+        _side = "BUY" if _s.direction == "buy" else "SELL"
+        if await merge_into_confluence(tg, _p, _s.direction, int(_s.ts),
+                                       [f"SMC {_FAMILY_TITLE.get(_s.family, _s.family)} {_side}"]):
+            merged_ids.add(_eid(_p, _s))
+        else:
+            standalone.append(it)
+    if merged_ids:
+        stats["merged"] = stats.get("merged", 0) + len(merged_ids)
+    message = format_smc_message(standalone, bias_context, record_lines=record_lines) if standalone else ""
     kws = [_recorded_kwargs(p, s, m) for p, s, m in recordable]
     sent = False
     try:
-        sent = bool(await tg.send(message))
+        sent = bool(await tg.send(message)) if standalone else True
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -958,18 +974,34 @@ async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, relea
                 recorded.add(_eid(p, s))
                 stats["recorded"] += 1
         return ids, recorded, disp_over
+    # The standalone message failed. Signals already merged into the confluence message WERE
+    # delivered: record them now; the DLQ owns only the standalone message and its rows.
+    done: set = set()
+    if merged_ids:
+        stats["delivered"] += len(merged_ids)
+        merged_rec = [(p, s, m) for p, s, m in recordable if _eid(p, s) in merged_ids]
+        failed = await write_recorded(sdb, [_recorded_kwargs(p, s, m) for p, s, m in merged_rec], log)
+        for i, (p, s, _m) in enumerate(merged_rec):
+            if i in failed:
+                disp_over[_eid(p, s)] = "delivered_record_failed"
+                stats["errors"] += 1
+                log.error(f"[{p}] SMC alert merged but its Recorded row could not be written: {s.key} @ {int(s.ts)}")
+            else:
+                done.add(_eid(p, s))
+                stats["recorded"] += 1
+    own_kws = [_recorded_kwargs(p, s, m) for p, s, m in recordable if _eid(p, s) not in merged_ids]
     queued = await queue_failed_alert(sdb, "SMC", message, int(reference_time), [], "smc", log,
-                                      outcomes=kws)
+                                      outcomes=own_kws)
     if queued:
-        for eid in ids:
+        for eid in ids - merged_ids:
             why_not[eid] = "send_failed_queued"
         # delivery is owed and replayed (with the Recorded rows it owes); the claims stay
-        return ids, {_eid(p, s) for p, s, _m in recordable}, disp_over
-    for p, s, _m in selected:
+        return ids, done | {_eid(p, s) for p, s, _m in recordable if _eid(p, s) not in merged_ids}, disp_over
+    for p, s, _m in standalone:
         releases.append(f"smcd:{_eid(p, s)}")
         why_not[_eid(p, s)] = "send_failed"
     stats["errors"] += 1
-    return set(), set(), {}
+    return merged_ids, done, {k: v for k, v in disp_over.items() if k in merged_ids}
 
 async def _record_shadows(sdb, items, log, stats, ttl) -> List[str]:
     """Claim (smcs:) then write one SHADOW_PENDING row per identity, with a per-family open
