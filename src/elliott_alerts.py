@@ -66,7 +66,7 @@ from alert_registry import ELLIOTT_REGISTRY, is_elliott_key
 from alerts import (
     DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
     escape_markdown_v2, format_cloud_votes, queue_failed_alert, divergence_block_reason,
-    divergence_contexts, divergence_message_line, divergence_trade_fields,
+    divergence_contexts, divergence_message_line, divergence_trade_fields, merge_into_confluence,
 )
 from bot_config import cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
