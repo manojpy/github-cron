@@ -1740,22 +1740,32 @@ class _MergeMessage:
     """One sent combined Telegram message that later same-candle signals may be
     merged into. `blocks` are the pair blocks exactly as sent; `suffix` is the
     bias + date/time footer; together they rebuild the full text for an edit."""
-    __slots__ = ("message_id", "blocks", "suffix", "markup", "lock")
-    def __init__(self, message_id: int, blocks: List[str], suffix: str, markup: Optional[Dict[str, Any]]):
+    __slots__ = ("message_id", "blocks", "suffix", "markup", "lock", "keys", "dirs", "dominant_sell")
+    def __init__(self, message_id: int, blocks: List[str], suffix: str, markup: Optional[Dict[str, Any]],
+                 keys: Optional[List[Optional[Tuple[str, str, int]]]] = None,
+                 dirs: Optional[List[Optional[str]]] = None, dominant_sell: bool = False):
         self.message_id = message_id
         self.blocks = blocks
         self.suffix = suffix
         self.markup = markup
         self.lock = asyncio.Lock()
+        # Parallel to `blocks`: the (pair, direction, ts) of each block (None for a block that
+        # holds several pairs) and its direction. Positions move when a block is inserted, so a
+        # block is always found through `keys`, never through a stored index.
+        self.keys = keys if keys is not None else [None] * len(blocks)
+        self.dirs = dirs if dirs is not None else [None] * len(blocks)
+        self.dominant_sell = dominant_sell
 
 class _MergeSlot:
-    __slots__ = ("msg", "index", "names")
-    def __init__(self, msg: _MergeMessage, index: int, names: List[str]):
+    __slots__ = ("msg", "key", "names")
+    def __init__(self, msg: _MergeMessage, key: Tuple[str, str, int], names: List[str]):
         self.msg = msg
-        self.index = index
+        self.key = key
         self.names = names
 
 _MERGE_SLOTS: Dict[Tuple[str, str, int], _MergeSlot] = {}
+# Every message this run has sent that later same-candle stage alerts may be appended to (see send_stage_message).
+_MERGE_HOSTS: List[_MergeMessage] = []
 
 def _merge_enabled() -> bool:
     return getattr(cfg, "ALERT_MERGE_SAME_CANDLE", False) is True
@@ -1785,7 +1795,11 @@ async def merge_into_confluence(tg: Any, pair: str, direction: str, ts: int, nam
                 return True
             old_line = escape_markdown_v2(_setup_line_from_names(slot.names))
             new_line = escape_markdown_v2(_setup_line_from_names(new_names))
-            lines = msg.blocks[slot.index].split("\n")
+            try:
+                _pos = msg.keys.index(slot.key)
+            except ValueError:
+                return False
+            lines = msg.blocks[_pos].split("\n")
             try:
                 at = lines.index(old_line)
             except ValueError:
@@ -1793,13 +1807,13 @@ async def merge_into_confluence(tg: Any, pair: str, direction: str, ts: int, nam
             lines[at] = new_line
             new_block = "\n".join(lines)
             blocks = list(msg.blocks)
-            blocks[slot.index] = new_block
+            blocks[_pos] = new_block
             text = "\n".join(blocks) + msg.suffix
             if len(text) > 4096:
                 return False
             if not await tg.edit_message_text(msg.message_id, text, msg.markup):
                 return False
-            msg.blocks[slot.index] = new_block
+            msg.blocks[_pos] = new_block
             slot.names = new_names
             return True
     except asyncio.CancelledError:
@@ -1807,6 +1821,64 @@ async def merge_into_confluence(tg: Any, pair: str, direction: str, ts: int, nam
     except Exception as e:
         logger.warning(f"merge_into_confluence failed for {pair}: {e}")
         return False
+
+def _dominant_sell(bias_context: Optional[BiasContext]) -> bool:
+    """True when the market bias is mostly SELL: SELL blocks then lead a message, otherwise BUY blocks do."""
+    return bias_context is not None and bias_context.down_pct > bias_context.up_pct
+
+async def send_stage_message(tg: Any, message: str, direction: Optional[str], bias_context: Optional[BiasContext]) -> bool:
+    """Send a message built by the EMA21 / SMC / Elliott stage, as ONE message with the alerts
+    already sent for the same candle (ALERT_MERGE_SAME_CANDLE). The stage message is cut into
+    its pair block(s) (everything up to the last divider line) and its footer (bias bar and date
+    line). When a message sent earlier in this run has the same footer, has no Took/Skip buttons
+    and still fits Telegram's limit, the block is inserted into it by editing it: dominant-bias
+    side first, otherwise after the blocks already there. Otherwise the stage message is sent
+    as before and becomes the message later stage alerts are appended to.
+
+    Display only. Returns True when the alert was delivered (appended or sent), False when it was
+    not, exactly like TelegramQueue.send(); a failed edit falls back to a normal send, so an
+    alert can never be lost here. Switch off with ALERT_MERGE_SAME_CANDLE=false (plain send)."""
+    if (not _merge_enabled() or not callable(getattr(tg, "send_returning_id", None))
+            or not callable(getattr(tg, "edit_message_text", None))):
+        return bool(await tg.send(message))
+    cut = message.rfind(DIVIDER)
+    if cut < 0:
+        return bool(await tg.send(message))
+    block = message[:cut + len(DIVIDER)]
+    suffix = message[cut + len(DIVIDER):]
+    dominant = "sell" if _dominant_sell(bias_context) else "buy"
+    for host in _MERGE_HOSTS:
+        if host.markup is not None or host.suffix != suffix:
+            continue
+        try:
+            async with host.lock:
+                if direction == dominant:
+                    _same = [i for i, d in enumerate(host.dirs) if d == dominant]
+                    pos = _same[-1] + 1 if _same else 0
+                else:
+                    pos = len(host.blocks)
+                blocks = list(host.blocks)
+                blocks.insert(pos, block)
+                text = "\n".join(blocks) + host.suffix
+                if len(text) > 4096:
+                    continue
+                if not await tg.edit_message_text(host.message_id, text, None):
+                    continue
+                host.blocks.insert(pos, block)
+                host.keys.insert(pos, None)
+                host.dirs.insert(pos, direction)
+                logger.info(f"Stage alert added to the message already sent for this candle (now {len(host.blocks)} block(s))")
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"send_stage_message: append failed, sending separately: {e}")
+    _mid = await tg.send_returning_id(message)
+    if _mid is None:
+        return False
+    if _mid:
+        _MERGE_HOSTS.append(_MergeMessage(int(_mid), [block], suffix, None, [None], [direction], dominant == "sell"))
+    return True
 
 async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue: TelegramQueue, bias_context: Optional[BiasContext], sdb: RedisStateStore, alerts_sent_ref: List[int], alerts_sent_lock: asyncio.Lock, max_alerts_per_run: int, logger_run: logging.Logger) -> int:
     """Assemble payloads into one (or split) combined message(s), send, and
@@ -2030,10 +2102,15 @@ async def dispatch_combined_alerts(payloads: List[AlertPayload], telegram_queue:
             _sent = bool(await telegram_queue.send(msg))
         if _sent:
             if _merge_on and _mid:
-                _mm = _MergeMessage(_mid, msg_blocks, bias_footer + "\n" + datetime_footer, _kb)
-                for _i, _p in enumerate(msg_payloads):
+                _mm = _MergeMessage(
+                    _mid, msg_blocks, bias_footer + "\n" + datetime_footer, _kb,
+                    [(_p.pair_name, _p.direction, int(_p.ts)) for _p in msg_payloads],
+                    [_p.direction for _p in msg_payloads], dominant_sell)
+                for _p in msg_payloads:
                     if _p.setup_names:
-                        _MERGE_SLOTS[(_p.pair_name, _p.direction, int(_p.ts))] = _MergeSlot(_mm, _i, list(_p.setup_names))
+                        _k = (_p.pair_name, _p.direction, int(_p.ts))
+                        _MERGE_SLOTS[_k] = _MergeSlot(_mm, _k, list(_p.setup_names))
+                _MERGE_HOSTS.append(_mm)
             sent_payloads.extend(msg_payloads)
             for p in msg_payloads:
                 all_changes.extend(p.state_changes)

@@ -61,7 +61,7 @@ from alerts import (
     DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
     queue_failed_alert, div_state_for, divergence_fields_from_info, divergence_would_block,
     divergence_message_line, build_pair_msg_and_verdict, format_cloud_votes, _join_lines,
-    merge_into_confluence,
+    merge_into_confluence, send_stage_message,
 )
 from bot_config import Constants, cfg, format_ist_time, json_dumps, logger
 from config_base import normalize_timestamp_array
@@ -833,10 +833,9 @@ async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, relea
                 sent = True
                 stats["merged"] += 1
             else:
-                sent = bool(await tg.send(message))
+                sent = bool(await send_stage_message(tg, message, primary.side, bias_context))
         except asyncio.CancelledError:
             raise
-
         except Exception as exc:
             log.error(f"EMA21 Telegram send raised: {exc!r}")
         ids = {s.eid for s in g}

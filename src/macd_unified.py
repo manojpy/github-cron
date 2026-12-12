@@ -1601,14 +1601,10 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             )
             if _freed:
                 logger_main.info(f"🔓 Heat gate: freed {_freed} closed position(s)")
-                
+
+    # The "Trade updates" message is sent after the Elliott / SMC / EMA21 stages below, so every
+    # alert of this candle comes first (and the stage alerts can join the one combined message).
     trade_close_sent = 0
-    try:
-        trade_close_sent = await send_trade_close_notices(state_db, telegram_queue, logger_main)
-        if trade_close_sent:
-            logger_main.info(f"🎯 Trade-update notice sent for {trade_close_sent} closed trade(s)")
-    except Exception as e:
-        logger_main.warning(f"Trade-update notice failed (non-fatal): {e}")
 
     # Elliott Wave module: independent of every legacy alert above, runs last and
     # once per run. It bypasses the legacy one-open-trade / cooldown logic BY DESIGN
@@ -1657,6 +1653,13 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         )
         EMA21_RUN_STATS.clear()
         EMA21_RUN_STATS.update(_ema21_stats or {})
+
+    try:
+        trade_close_sent = await send_trade_close_notices(state_db, telegram_queue, logger_main)
+        if trade_close_sent:
+            logger_main.info(f"🎯 Trade-update notice sent for {trade_close_sent} closed trade(s)")
+    except Exception as e:
+        logger_main.warning(f"Trade-update notice failed (non-fatal): {e}")
 
     # ── Open (Recorded) Trades notice ──
     # Only when NOTHING else was delivered this 15m run: main alerts, pullback WATCH,

@@ -41,7 +41,7 @@ from alert_registry import get_spec, is_elliott_key, is_smc_key
 from alerts import (
     DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
     queue_failed_alert, divergence_block_reason, divergence_contexts, divergence_message_line,
-    divergence_trade_fields, merge_into_confluence,
+    divergence_trade_fields, merge_into_confluence, send_stage_message,
 )
 from bot_config import cfg, format_ist_time, json_dumps, logger
 from fetcher import PriceData, detect_reversal_candle_pattern, get_last_closed_index_from_array
@@ -950,7 +950,9 @@ async def _deliver(selected, reference_time, sdb, tg, log, stats, why_not, relea
     kws = [_recorded_kwargs(p, s, m) for p, s, m in recordable]
     sent = False
     try:
-        sent = bool(await tg.send(message)) if standalone else True
+        _dirs = {s.direction for _p, s, _m in standalone}
+        sent = (bool(await send_stage_message(tg, message, next(iter(_dirs)) if len(_dirs) == 1 else None,
+                                              bias_context)) if standalone else True)
     except asyncio.CancelledError:
         raise
     except Exception as exc:

@@ -76,7 +76,7 @@ class BotConfig(BaseModel):
     STATS_TTL_DAYS: int = Field(default=0, ge=0, le=365, description="Expiry of the win/loss counter hashes (alert_stats, shadow_stats and their session and high-confidence variants). 0 = use STATE_EXPIRY_DAYS. A counter only gets its expiry refreshed when that pair+key resolves a trade, so a key that trades less often than the expiry loses its whole history; set this at or above BRAIN_ANALYSIS_WINDOW_DAYS")
     LOG_LEVEL: str = "INFO"
     ENABLE_BATCHED_ALERTS: bool = Field(default=True, description="Combine all pair alerts into one run-level message instead of sending per-pair")
-    ALERT_MERGE_SAME_CANDLE: bool = Field(default=False, description="Show EMA21 / SMC / Elliott signals for the same pair, side and candle on the setup line of the confluence message (by editing it) instead of sending a separate message. Display only: claims, caps, recording and outcomes are unchanged")
+    ALERT_MERGE_SAME_CANDLE: bool = Field(default=False, description="Put every alert of one candle into ONE Telegram message with one footer, by editing the message already sent. EMA21 / SMC / Elliott signals for the same pair and side go on the setup line of its confluence block; the same signals for another pair are added as a block of their own, bias-dominant side first. Display only: claims, caps, recording and outcomes are unchanged. Off = a separate message per stage, as before")
     ENABLE_ADX_FILTER: bool = Field(default=True)
     ENABLE_RVOL_ALERT: bool = Field(default=True)
     ENABLE_VWAP: bool = Field(default=True)

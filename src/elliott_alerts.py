@@ -67,6 +67,7 @@ from alerts import (
     DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
     escape_markdown_v2, format_cloud_votes, queue_failed_alert, divergence_block_reason,
     divergence_contexts, divergence_message_line, divergence_trade_fields, merge_into_confluence,
+    send_stage_message,
 )
 from bot_config import cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
@@ -1082,7 +1083,9 @@ async def _deliver(selected: List[Tuple[str, WaveSetup]], reference_time: int,
     outcomes = [_outcome_kwargs(p, s, "delivered") for p, s in recordable]
     sent = False
     try:
-        sent = bool(await tg.send(message)) if standalone else True
+        _dirs = {s.direction for _p, s in standalone}
+        sent = (bool(await send_stage_message(tg, message, next(iter(_dirs)) if len(_dirs) == 1 else None,
+                                              bias_context)) if standalone else True)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
