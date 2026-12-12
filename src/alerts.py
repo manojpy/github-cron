@@ -1646,6 +1646,8 @@ _SHADOW_REASON_TEXT = {
     "exhaustion_veto": "late-trend exhaustion",
     "divergence_pullback_veto": "divergence-led pullback",
     "reversal_no_divergence": "reversal without confirming divergence",
+    "divergence_reversal_off": "divergence-flagged reversal (switched off)",
+    "divergence_trigger_off": "divergence-flagged pullback trigger (switched off)",
     "pbt_confirm_gate": "pullback trigger broke, legacy gate refused",
     "pbt_confirm_wick": "pullback trigger broke, wick/reversal test failed",
     "confluence_gate": "confluence gate",
@@ -2386,6 +2388,36 @@ def _div_applies(alert_key: str) -> bool:
     """With-trend (continuation) alerts: everything except DIV_VETO_EXCLUDE_KEYS (the reversal family)."""
     return alert_key not in cfg.DIV_VETO_EXCLUDE_KEYS
 
+def _div_flagged(info: Optional[Dict[str, Any]]) -> bool:
+    """The condition that puts the divergence warning line on an alert: an active or pending
+    against-trend divergence with enough diverging oscillators (DIV_VETO_SHOW_MIN_VOTES)."""
+    return bool(info and info.get("status") == "ok" and info.get("state") in ("active", "pending")
+                and int(info.get("votes", 0)) >= int(cfg.DIV_VETO_SHOW_MIN_VOTES))
+
+def div_off_reason(context: Dict[str, Any], alert_key: str) -> Optional[str]:
+    """Shadow reason when one of the two divergence off-switches stops this alert, else None.
+    A reversal key (DIV_REVERSAL_KEYS) with ALERT_DIV_REVERSAL_ENABLED false gives
+    'divergence_reversal_off'; a pullback_confirm key with ALERT_DIV_PULLBACK_TRIGGER_ENABLED
+    false gives 'divergence_trigger_off'. Only when the alert carries the divergence warning
+    (same test as the warning line), so what you see flagged is what a switch turns off.
+    The caller has already checked every other condition. Needs DIV_VETO_MODE shadow or live."""
+    if cfg.DIV_VETO_MODE == "off":
+        return None
+    side = _key_side(alert_key)
+    if side is None:
+        return None
+    if alert_key in cfg.DIV_REVERSAL_KEYS:
+        if getattr(cfg, "ALERT_DIV_REVERSAL_ENABLED", True):
+            return None
+        reason = "divergence_reversal_off"
+    elif alert_key.startswith("pullback_confirm_"):
+        if getattr(cfg, "ALERT_DIV_PULLBACK_TRIGGER_ENABLED", True):
+            return None
+        reason = "divergence_trigger_off"
+    else:
+        return None
+    return reason if _div_flagged(context.get(f"div_info_{side}")) else None
+
 def divergence_would_block(info: Optional[Dict[str, Any]], alert_key: str) -> bool:
     """The rule's verdict for one alert, whatever the mode: state active and the alert is covered."""
     return bool(info and info.get("status") == "ok" and info.get("veto") and _div_applies(alert_key))
@@ -2477,7 +2509,7 @@ def divergence_block_reason(context: Dict[str, Any], alert_key: str) -> Optional
         return "reversal_no_divergence"
     if divergence_vetoes(context, alert_key):
         return "divergence_pullback_veto"
-    return None
+    return div_off_reason(context, alert_key)
 
 def divergence_fields_from_info(info: Optional[Dict[str, Any]], alert_key: str, pb_state: Optional[str] = None) -> Dict[str, Any]:
     """Flat fields stored with a Recorded / Shadowed row (shared by the MACD and EMA21 paths).
@@ -2512,7 +2544,9 @@ def divergence_message_line(context: Dict[str, Any], direction: str, keys: List[
             _osc = "+".join(n for n, f in (("PPO", _i.get("ppo_div")), ("RSI", _i.get("rsi_div"))) if f)
             return (f"{'↗' if direction == 'buy' else '↘'} Divergence support: "
                     f"{'bullish' if direction == 'buy' else 'bearish'} {_osc} divergence {_i.get('j2_age')} candles ago")
-    if cfg.DIV_VETO_MODE == "off" or not any(_div_applies(k) for k in keys):
+    _rev_only = bool(cfg.DIV_WARN_ON_REVERSALS) and not any(_div_applies(k) for k in keys) \
+        and any(k in cfg.DIV_REVERSAL_KEYS for k in keys)
+    if cfg.DIV_VETO_MODE == "off" or not (any(_div_applies(k) for k in keys) or _rev_only):
         return None
     side = "buy" if direction == "buy" else "sell"
     info = context.get(f"div_info_{side}") or {}
@@ -2524,6 +2558,8 @@ def divergence_message_line(context: Dict[str, Any], direction: str, keys: List[
     osc = "+".join(n for n, f in (("PPO", info.get("ppo_div")), ("RSI", info.get("rsi_div"))) if f)
     tail = ("structure break pending" if info.get("state") == "pending"
             else "not blocked (shadow)" if cfg.DIV_VETO_MODE == "shadow" else "not blocked")
+    if _rev_only:
+        return f"🚨↘ Divergence against this reversal: {kind} {osc} divergence {info.get('j2_age')} candles ago"
     return (f"🚨↘ Divergence-led pullback risk: {kind} {osc} divergence {info.get('j2_age')} candles ago, "
             f"no resumption yet — {tail}")
 
@@ -2595,6 +2631,15 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
             continue
         _dv_key = f"pullback_confirm_{side}"
         _dv_info = context.get(f"div_info_{side}")
+        _dv_off = div_off_reason(context, _dv_key)
+        if _dv_off:
+            logger_pair.info(f"[{gr.pair_name}] pullback {side.upper()} WATCH not sent: carries the divergence "
+                             f"warning and ALERT_DIV_PULLBACK_TRIGGER_ENABLED is off")
+            await sdb.log_candidate_event(
+                gr.pair_name, "pullback_watch", side, int(gr.ts_curr), _dv_off,
+                {"div": divergence_fields_from_info(_dv_info, _dv_key),
+                 "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))})
+            continue
         if cfg.DIV_VETO_MODE != "off" and divergence_would_block(_dv_info, _dv_key):
             await sdb.log_candidate_event(
                 gr.pair_name, "pullback_watch", side, int(gr.ts_curr),
@@ -2671,6 +2716,15 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
             continue
         _dv_key = f"pullback_confirm_{side}"
         _dv_info = context.get(f"div_info_{side}")
+        _dv_off = div_off_reason(context, _dv_key)
+        if _dv_off:
+            logger_pair.info(f"[{gr.pair_name}] pullback {side.upper()} trigger not sent: carries the divergence "
+                             f"warning and ALERT_DIV_PULLBACK_TRIGGER_ENABLED is off")
+            await sdb.log_candidate_event(
+                gr.pair_name, "pullback_trigger", side, int(gr.ts_curr), _dv_off,
+                {"div": divergence_fields_from_info(_dv_info, _dv_key),
+                 "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))})
+            continue
         if cfg.DIV_VETO_MODE != "off" and divergence_would_block(_dv_info, _dv_key):
             logger_pair.info(f"[{gr.pair_name}] pullback {side.upper()} trigger "
                              + ("held back" if cfg.DIV_VETO_MODE == "live" else "would be held back (shadow)")
@@ -3601,6 +3655,15 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                             (def_.title, extra, def_.key)
                         )
                     continue
+                _dv_off = div_off_reason(context, alert_key)
+                if _dv_off:
+                    if cfg.DEBUG_MODE:
+                        logger_pair.debug(f"Skipping {alert_key}: {_dv_off} (divergence off-switch)")
+                    if not _brain_disabled:
+                        context.setdefault("divergence_off_hits", {}).setdefault(_dv_off, []).append(
+                            (def_.title, extra, def_.key)
+                        )
+                    continue
                 if alert_key.startswith("tl_") and cfg.TRENDLINE_SHADOW_MODE:
                     # Trendline shadow mode: never sent; shadow-tracked at dispatch
                     # as "trendline_shadow" so results can be reviewed before going live.
@@ -3777,6 +3840,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
     _ex_hits = context.pop("exhaustion_veto_hits", None) or []
     _dv_hits = context.pop("divergence_veto_hits", None) or []
     _rd_hits = context.pop("reversal_div_hits", None) or []
+    _do_hits = context.pop("divergence_off_hits", None) or {}
     _pbg_hits = context.pop("pbt_blocked_gate_hits", None) or []
     _pbw_hits = context.pop("pbt_blocked_wick_hits", None) or []
     _er_hits = context.pop("early_reversal_hits", None) or []
@@ -3933,7 +3997,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 logger_pair=logger_pair,
             )
         if (_disabled_hits or _pb_hits or _tl_hits or _ex_hits
-                or _dv_hits or _rd_hits or _pbg_hits or _pbw_hits):
+                or _dv_hits or _rd_hits or _do_hits or _pbg_hits or _pbw_hits):
             _dis_floor = cfg.CONFLUENCE_MIN_ABS_SCORE
             if getattr(cfg, "ENABLE_PAIR_THRESHOLDS", False):
                 _pair_floor = (
@@ -3987,6 +4051,16 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     gr=gr, context=context,
                     logger_pair=logger_pair,
                 )
+            for _do_reason, _do_list in _do_hits.items():
+                _do_pass = _disabled_hits_passing_confluence(_do_list, _confluence_for, _dis_floor)
+                if _do_pass:
+                    await _record_counterfactual_block(
+                        sdb, pair_name, _do_pass, ts_curr, close_curr,
+                        block_reason=_do_reason,
+                        confluence_scores={ak: _confluence_for(ak) for _, _, ak in _do_pass},
+                        gr=gr, context=context,
+                        logger_pair=logger_pair,
+                    )
             for _pb_hits_x, _pb_reason in ((_pbg_hits, "pbt_confirm_gate"), (_pbw_hits, "pbt_confirm_wick")):
                 _pbx_pass = _disabled_hits_passing_confluence(_pb_hits_x, _confluence_for, _dis_floor)
                 if _pbx_pass:
@@ -5180,7 +5254,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 elif mark_agrees is None:
                     logger_pair.warning(
                         f"[{pair_name}] Mark price check still inconclusive after "
-                        f"{CONFIRM_RETRY_ATTEMPTS} tries — NOT sent as an alert; dedup "
+                        f"{CONFIRM_RETRY_ATTEMPTS} tries ��� NOT sent as an alert; dedup "
                         f"claim released; separate 'unconfirmed' notice sent instead"
                     )
                     await _release_dedup_claims()
@@ -5305,7 +5379,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 }
             }, payload
 
-        # ═════════════════════════════════════════════════════════════
+        # ════════════════════════════════════════════��════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
         # ════════════════════════════════════════════════════════════
         async def _refund_alert_budget(n: int) -> None:
