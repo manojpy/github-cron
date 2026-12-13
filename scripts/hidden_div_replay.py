@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""hidden_div_replay.py — validation tooling for the hidden-divergence alert and its volume read (not a test).
+
+Point-in-time replay on historical 15m candles. For every candle the SAME detector the bot uses
+(alerts.divergence_contexts -> indicators._hidden_divergence_state, PPO(7,16,5) histogram + Smoothed
+RSI(14,9,5), config from config_macd.json) sees only candles 0..i. Every hidden divergence is recorded
+ONCE, the first candle it is active (the WATCH moment), and followed forward. It answers, on history
+instead of waiting weeks for live rows:
+
+  1. Do hidden divergences carry any edge at all over entering the same side at a random candle?
+  2. Does the volume read (pullback leg weaker than impulse leg, relative volume) separate better
+     from worse events, at which ratio, and with which baseline length?
+  3. Is that still true inside one session (Asia / Europe / US, by UTC hour), i.e. not just a
+     time-of-day effect?
+  4. Do the vote variants (any oscillator / PPO+RSI / any two of PPO, RSI and the 15m Momentum Oscillator /
+     with volume as a fourth vote) differ?
+
+Per group it prints n, mean net forward return after costs at +4 / +8 / +16 candles, share positive,
+mean MFE / MAE in ATR over 16 candles and the edge versus random entries of the same pair and side.
+Treat n < 30 as anecdote; events of different pairs overlap in time (crypto moves together), so the
+real number of independent samples is smaller than n.
+
+Limits you should know before trusting a number:
+  * Entry is the close of the candle the divergence is first active; no limit-order or slippage model,
+    only a flat round-trip cost (--cost, default 0.18 % = the Brain report's measured cost).
+  * The bot's own gates (trend gate, divergence veto, calibration, one-trade rule) are NOT applied: this
+    measures the pattern, not the delivered alert. The live Recorded / Shadowed rows measure the alert.
+  * The Momentum Oscillator is the bot's own 15m AlgoAlpha vf (MOMENTUM_OSCILLATOR_LENGTH), the same one the gates use.
+  * Vote variants are read from the latest qualifying swing pair found with HIDDEN_DIV_MIN_VOTES 1. The live
+    detector with a stricter setting can fall back to an older pair; that rare case is not counted here.
+  * Candles are used as given (the live fetcher may drop bad candles).
+
+Usage
+  python3 scripts/hidden_div_replay.py --csv data/BTCUSD.csv data/ETHUSD.csv
+  python3 scripts/hidden_div_replay.py --fetch BTCUSD ETHUSD SOLUSD --days 60
+  python3 scripts/hidden_div_replay.py --csv ... --baselines 48 96 192 --ratios 0.7 0.8 0.9 1.0
+  python3 scripts/hidden_div_replay.py --csv ... --lookahead-check 40 --json out.json
+
+CSV columns (header required, any order, case-insensitive): time|timestamp|ts|t (seconds or
+milliseconds), open, high, low, close, volume. The pair name is the file name.
+Needs numpy and numba (the bot's requirements); --fetch also needs network.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+# The replay imports the bot's alert module, which reads the bot configuration. These dummies only satisfy
+# that import; no Telegram or Redis connection is ever made here.
+for _k, _v in (("TELEGRAM_BOT_TOKEN", "123456:REPLAY_NOT_USED"), ("TELEGRAM_CHAT_ID", "1"),
+               ("REDIS_URL", "redis://localhost:6379/0"),
+               ("DELTA_API_BASE", "https://api.india.delta.exchange")):
+    os.environ.setdefault(_k, _v)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import alerts  # noqa: E402
+import elliott_replay as er  # noqa: E402  (candle loaders)
+from bot_config import cfg as BASE_CFG  # noqa: E402
+from indicators import _leg_volume, calculate_atr_rma  # noqa: E402
+
+HORIZONS = (4, 8, 16)
+MAXH = max(HORIZONS)
+SESSIONS = (("Asia 00-08", 0, 8), ("Europe 08-16", 8, 16), ("US 16-24", 16, 24))
+
+
+def _session(ts: int) -> str:
+    hour = (int(ts) // 3600) % 24
+    return next(n for n, a, b in SESSIONS if a <= hour < b)
+
+
+def _use_cfg() -> Any:
+    """Detector config: the bot's own, with HIDDEN_DIV_MIN_VOTES 1 and volume not counted so every pattern is seen."""
+    c = BASE_CFG.model_copy(update={"HIDDEN_DIV_MODE": "live", "HIDDEN_DIV_MIN_VOTES": 1, "HIDDEN_DIV_USE_VOLUME": False,
+                                    "HIDDEN_DIV_USE_MOMENTUM": True, "DIV_USE_MOMENTUM": True})
+    alerts.cfg = c
+    return c
+
+
+def collect(pair: str, arr: Tuple[np.ndarray, ...], start: int, cooldown: int, cost: float,
+            only: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+    ts, o, h, l, c, v = arr
+    n = len(c)
+    idxs = list(only) if only is not None else list(range(start, n))
+    ctx = alerts.divergence_contexts(o, h, l, c, idxs, v)
+    atr = calculate_atr_rma(h, l, c, int(BASE_CFG.ATR_SHORT))
+    events: List[Dict[str, Any]] = []
+    last: Dict[str, int] = {}
+    seen = set()
+    for i in idxs:
+        for side, is_buy in (("buy", True), ("sell", False)):
+            info = (ctx.get(i) or {}).get(f"hid_info_{side}") or {}
+            if info.get("status") != "ok" or info.get("state") != "active":
+                continue
+            j2 = i - int(info["j2_age"])
+            if (side, j2) in seen:
+                continue
+            seen.add((side, j2))
+            if i - last.get(side, -10 ** 9) < cooldown:
+                continue
+            last[side] = i
+            events.append({"pair": pair, "side": side, "i": i, "ts": int(ts[i]), "j1": j2 - int(info["sep"]), "j2": j2,
+                           "ppo": int(info.get("ppo_div", 0)), "rsi": int(info.get("rsi_div", 0)),
+                           "mom": int(info.get("mom_div", 0)),
+                           "ratio_live": info.get("vol_ratio"), "state_info": info})
+    # forward outcomes (direction adjusted, net of cost) + same-side random-entry baseline per horizon
+    base: Dict[Tuple[str, int], float] = {}
+    for side, sgn in (("buy", 1.0), ("sell", -1.0)):
+        for hz in HORIZONS:
+            if n - hz - start > 50:
+                base[(side, hz)] = float(np.mean(sgn * (c[start + hz:] / c[start:n - hz] - 1.0) * 100.0)) - cost
+    out_events = []
+    for e in events:
+        i, sgn = e["i"], (1.0 if e["side"] == "buy" else -1.0)
+        if i + MAXH >= n or not np.isfinite(atr[i]) or atr[i] <= 0:
+            continue
+        r = {hz: sgn * (c[i + hz] / c[i] - 1.0) * 100.0 - cost for hz in HORIZONS}
+        fav = (h[i + 1:i + MAXH + 1].max() - c[i]) if sgn > 0 else (c[i] - l[i + 1:i + MAXH + 1].min())
+        adv = (c[i] - l[i + 1:i + MAXH + 1].min()) if sgn > 0 else (h[i + 1:i + MAXH + 1].max() - c[i])
+        e.update({"ret": r, "edge": {hz: r[hz] - base.get((e["side"], hz), 0.0) for hz in HORIZONS},
+                  "mfe": float(fav / atr[i]), "mae": float(adv / atr[i]), "session": _session(e["ts"])})
+        out_events.append(e)
+    return {"events": out_events, "n_candles": n, "n_raw": len(events)}
+
+
+def attach_volume(events: List[Dict[str, Any]], arrs: Dict[str, Tuple[np.ndarray, ...]], baseline: int) -> int:
+    """vol_ratio for one baseline length, with the bot's own helper; returns how many differ from the live value."""
+    bad = 0
+    for e in events:
+        _, _, h, l, _, v = arrs[e["pair"]]
+        lv = _leg_volume(h, l, v, e["j1"], e["j2"], e["side"] == "buy", baseline)
+        e["vr"] = float(lv["ratio"]) if lv["ok"] else None
+        if baseline == int(BASE_CFG.HIDDEN_DIV_VOL_BASELINE_BARS):
+            a, b = e.get("ratio_live"), e["vr"]
+            if (a is None) != (b is None) or (a is not None and b is not None and abs(a - b) > 1e-3):
+                bad += 1
+    return bad
+
+
+def _stat(rows: List[Dict[str, Any]]) -> str:
+    n = len(rows)
+    if n == 0:
+        return "n=0"
+    cells = [f"n={n:<4d}"]
+    for hz in HORIZONS:
+        x = np.array([r["ret"][hz] for r in rows])
+        se = x.std(ddof=1) / np.sqrt(n) if n > 1 else float("nan")
+        cells.append(f"+{hz:<2d}: {x.mean():+6.3f}% (se {se:5.3f}, pos {100 * (x > 0).mean():3.0f}%)")
+    ed = np.array([r["edge"][8] for r in rows])
+    cells.append(f"edge8 {ed.mean():+6.3f}%")
+    cells.append(f"MFE {np.mean([r['mfe'] for r in rows]):4.2f} MAE {np.mean([r['mae'] for r in rows]):4.2f} ATR")
+    return "  ".join(cells) + ("   <- anecdote" if n < 30 else "")
+
+
+def _vol_flag(e: Dict[str, Any], ratio: float) -> Optional[bool]:
+    return None if e.get("vr") is None else bool(e["vr"] <= ratio)
+
+
+def report(events: List[Dict[str, Any]], arrs: Dict[str, Tuple[np.ndarray, ...]], ratios: Sequence[float],
+           baselines: Sequence[int], ref_ratio: float) -> Dict[str, Any]:
+    res: Dict[str, Any] = {}
+    p = print
+    p(f"\n=== hidden divergence replay: {len(events)} events, {len(arrs)} pairs ===")
+    p("\n-- 1. all events vs random entries (edge8 = mean +8 return minus random same-side +8 return) --")
+    for side in ("buy", "sell", None):
+        rows = [e for e in events if side is None or e["side"] == side]
+        p(f"  {side or 'both':5s} {_stat(rows)}")
+    p(f"\n-- 2. vote variants (volume read at ratio {ref_ratio}, baseline {int(BASE_CFG.HIDDEN_DIV_VOL_BASELINE_BARS)}) --")
+    for e in events:
+        e["vf"] = _vol_flag(e, ref_ratio)
+    variants = {
+        "any oscillator (min 1)": lambda e: True,
+        "PPO+RSI both (old 2-vote)": lambda e: e["ppo"] and e["rsi"],
+        "2 of 3 oscillators (PPO/RSI/momentum)": lambda e: e["ppo"] + e["rsi"] + e["mom"] >= 2,
+        "all 3 oscillators": lambda e: e["ppo"] + e["rsi"] + e["mom"] == 3,
+        "2 of 4 (3 osc + volume)": lambda e: e["ppo"] + e["rsi"] + e["mom"] + int(bool(e["vf"])) >= 2,
+        "3 of 4 (3 osc + volume)": lambda e: e["ppo"] + e["rsi"] + e["mom"] + int(bool(e["vf"])) >= 3,
+        "momentum only (nothing else)": lambda e: e["mom"] and not e["ppo"] and not e["rsi"],
+        "momentum agrees (with any other)": lambda e: e["mom"] and (e["ppo"] or e["rsi"]),
+        "momentum absent, PPO/RSI present": lambda e: not e["mom"] and (e["ppo"] or e["rsi"]),
+        "one oscillator only": lambda e: e["ppo"] + e["rsi"] + e["mom"] == 1,
+        "volume read positive": lambda e: bool(e["vf"]),
+        "volume read negative": lambda e: e["vf"] is False,
+        "volume unusable": lambda e: e["vf"] is None,
+    }
+    for name, fn in variants.items():
+        p(f"  {name:24s} {_stat([e for e in events if fn(e)])}")
+    p("\n-- 3. relative-volume ratio buckets (pullback / impulse) --")
+    edges = [(0.0, 0.5), (0.5, 0.7), (0.7, 0.9), (0.9, 1.1), (1.1, 1e9)]
+    for a, b in edges:
+        rows = [e for e in events if e.get("vr") is not None and a <= e["vr"] < b]
+        p(f"  [{a:3.1f}, {b if b < 1e8 else float('inf')}) {_stat(rows)}")
+    p("\n-- 4. same question inside one session (is it only time of day?) --")
+    for name, _, _ in SESSIONS:
+        for lab, want in (("positive", True), ("negative", False)):
+            rows = [e for e in events if e["session"] == name and e["vf"] is want]
+            p(f"  {name:13s} volume {lab:8s} {_stat(rows)}")
+    p("\n-- 5. sensitivity: positive-read events by ratio cutoff and baseline length (mean +8 net, n) --")
+    for bl in baselines:
+        bad = attach_volume(events, arrs, bl)
+        cells = []
+        for r in ratios:
+            pos = [e for e in events if _vol_flag(e, r)]
+            neg = [e for e in events if _vol_flag(e, r) is False]
+            m = lambda rows: (np.mean([x["ret"][8] for x in rows]) if rows else float("nan"))
+            cells.append(f"<={r}: +{len(pos)} {m(pos):+.3f}% / -{len(neg)} {m(neg):+.3f}%")
+        p(f"  baseline {bl:3d}: " + " | ".join(cells) + (f"   [{bad} differ from live]" if bl == int(BASE_CFG.HIDDEN_DIV_VOL_BASELINE_BARS) and bad else ""))
+    attach_volume(events, arrs, int(BASE_CFG.HIDDEN_DIV_VOL_BASELINE_BARS))
+    return res
+
+
+def lookahead_check(pair: str, arr: Tuple[np.ndarray, ...], n_check: int, start: int, seed: int = 7) -> int:
+    """Recompute the verdict of random candles on arrays CUT at that candle; it must equal the full-array verdict."""
+    ts, o, h, l, c, v = arr
+    rnd = random.Random(seed)
+    picks = sorted(rnd.sample(range(start, len(c)), min(n_check, len(c) - start)))
+    full = alerts.divergence_contexts(o, h, l, c, picks, v)
+    bad = 0
+    for i in picks:
+        cut = alerts.divergence_contexts(o[:i + 1], h[:i + 1], l[:i + 1], c[:i + 1], [i], v[:i + 1])
+        for side in ("buy", "sell"):
+            a = (full.get(i) or {}).get(f"hid_info_{side}") or {}
+            b = (cut.get(i) or {}).get(f"hid_info_{side}") or {}
+            ka = {k: a.get(k) for k in ("state", "votes", "j2_age", "ppo_div", "rsi_div", "mom_div", "vol_ratio")}
+            kb = {k: b.get(k) for k in ("state", "votes", "j2_age", "ppo_div", "rsi_div", "mom_div", "vol_ratio")}
+            if ka != kb:
+                bad += 1
+                print(f"  LOOKAHEAD MISMATCH {pair} i={i} {side}: full={ka} cut={kb}")
+    print(f"lookahead check {pair}: {len(picks)} candles x 2 sides, {bad} mismatch(es)")
+    return bad
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--csv", nargs="*", default=[], help="candle CSV files, one per pair")
+    ap.add_argument("--fetch", nargs="*", default=[], help="symbols to download (needs network)")
+    ap.add_argument("--days", type=int, default=60)
+    ap.add_argument("--api-base", default=os.environ.get("DELTA_API_BASE", "https://api.india.delta.exchange"))
+    ap.add_argument("--start", type=int, default=400, help="first candle index replayed (warm-up before it)")
+    ap.add_argument("--cost", type=float, default=0.18, help="round-trip cost in percent")
+    ap.add_argument("--cooldown", type=int, default=8, help="min candles between recorded events of one pair and side")
+    ap.add_argument("--ratios", nargs="*", type=float, default=[0.7, 0.8, 0.9, 1.0])
+    ap.add_argument("--baselines", nargs="*", type=int, default=[48, 96, 192])
+    ap.add_argument("--lookahead-check", type=int, default=0, metavar="N")
+    ap.add_argument("--json", default=None)
+    a = ap.parse_args(argv)
+    arrs: Dict[str, Tuple[np.ndarray, ...]] = {}
+    for path in a.csv:
+        arrs[os.path.splitext(os.path.basename(path))[0]] = er.load_csv(path)
+    for sym in a.fetch:
+        arrs[sym.split(":")[-1]] = er.fetch_pair(sym, a.days, a.api_base)
+    if not arrs:
+        raise SystemExit("give --csv files and/or --fetch symbols")
+    _use_cfg()
+    events: List[Dict[str, Any]] = []
+    for pair, arr in arrs.items():
+        if len(arr[0]) < a.start + MAXH + 50:
+            print(f"{pair}: only {len(arr[0])} candles, skipped")
+            continue
+        r = collect(pair, arr, a.start, a.cooldown, a.cost)
+        zero = 100.0 * float(np.mean(arr[5] <= 0))
+        print(f"{pair}: {r['n_candles']} candles ({zero:.1f}% zero-volume, median volume {float(np.median(arr[5])):.4g}), "
+              f"{r['n_raw']} hidden divergences, {len(r['events'])} followed")
+        events += r["events"]
+        if a.lookahead_check:
+            if lookahead_check(pair, arr, a.lookahead_check, a.start):
+                return 2
+    if not events:
+        print("no events")
+        return 0
+    attach_volume(events, arrs, int(BASE_CFG.HIDDEN_DIV_VOL_BASELINE_BARS))
+    ref = float(BASE_CFG.HIDDEN_DIV_VOL_RATIO)
+    report(events, arrs, a.ratios, a.baselines, ref)
+    if a.json:
+        slim = [{k: v for k, v in e.items() if k != "state_info"} for e in events]
+        with open(a.json, "w", encoding="utf-8") as f:
+            json.dump(slim, f)
+        print(f"\nwrote {len(slim)} events to {a.json}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
