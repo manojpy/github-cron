@@ -5803,7 +5803,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             "alerts": 0,
                             "future_cloud": "green" if cloud_up else "red" if cloud_down else "neutral",
                             "hist_rma": round(hist_curr, 4),
-                            "suppression": "Mark price check inconclusive after retries �� unconfirmed notice sent, no alert",
+                            "suppression": "Mark price check inconclusive after retries — unconfirmed notice sent, no alert",
                         },
                     }, None
 
