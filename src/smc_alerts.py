@@ -270,15 +270,14 @@ def superseded_legacy_keys() -> set:
 
 _DIV_META = ("div_fields", "div_line", "div_block")
 
-
 def _attach_divergence(ctxs: Dict[str, Any], sigs: List[SmcSignal], o: np.ndarray, h: np.ndarray,
-                       l: np.ndarray, c: np.ndarray) -> None:
+                       l: np.ndarray, c: np.ndarray, v: Optional[np.ndarray] = None) -> None:
     """Stamp each signal's context with its divergence verdict (DIV_REVERSAL_MODE for the SMC reversal
     keys, DIV_VETO_MODE for the with-trend ones). Metadata only; any failure leaves the signal untouched
     and never blocks it."""
     if not sigs:
         return
-    infos = divergence_contexts(o, h, l, c, [int(s.bar) for s in sigs])
+    infos = divergence_contexts(o, h, l, c, [int(s.bar) for s in sigs], v)
     for s in sigs:
         dctx = infos.get(int(s.bar))
         if not dctx:
@@ -398,7 +397,7 @@ def scan_pair(pair: str, pd_15m: Any, reference_time: int, params: SmcParams
 
     sigs = evaluate(inp, params, end)
     ctxs = _build_contexts(pd_15m, i, start, sigs)
-    _attach_divergence(ctxs, sigs, o, h, l, c)
+    _attach_divergence(ctxs, sigs, o, h, l, c, v)
     return i, sigs, ctxs
 
 def smt_scan(parsed_cache: Dict[str, Tuple[Any, Any, Any]], pair_names: List[str],

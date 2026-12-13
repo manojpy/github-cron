@@ -2567,7 +2567,7 @@ def reversal_divergence_fields(context: Dict[str, Any], alert_key: str) -> Dict[
         out.update({"rdiv_ppo": info["ppo_div"], "rdiv_rsi": info["rsi_div"], "rdiv_age": info["j2_age"]})
     return out
 
-def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int]) -> Dict[int, Dict[str, Any]]:
+def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int], v: Any = None) -> Dict[int, Dict[str, Any]]:
     """For the modules that run outside _eval_alerts (SMC, Elliott): {closed-candle index: {"div_info_buy": ...,
     "div_info_sell": ...}} from plain 15m OHLC arrays, using the same detector and oscillators as the main loop
     (PPO(7,16,5) histogram, Smoothed RSI(14,9,5)). Stateless: each index sees only candles up to itself.
@@ -2577,6 +2577,7 @@ def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int]) -> Dict
         return {}
     try:
         oo, hh, ll, cc = (np.asarray(x, dtype=float) for x in (o, h, l, c))
+        vv = np.asarray(v, dtype=float) if v is not None else None
         ppo_a, ppo_s = calculate_ppo_numpy(cc, cfg.PPO_FAST, cfg.PPO_SLOW, cfg.PPO_SIGNAL)
         srsi, _srsi_ema = calculate_smooth_rsi_numpy(cc, cfg.SRSI_RSI_LEN, cfg.SRSI_KALMAN_LEN, cfg.SRSI_EMA_LEN)
         atr = calculate_atr_rma(hh, ll, cc, int(cfg.ATR_SHORT))
@@ -2587,7 +2588,7 @@ def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int]) -> Dict
                       for side, is_buy in (("buy", True), ("sell", False))}
             if cfg.HIDDEN_DIV_MODE != "off":
                 for side, is_buy in (("buy", True), ("sell", False)):
-                    out[i][f"hid_info_{side}"] = _hidden_divergence_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg)
+                    out[i][f"hid_info_{side}"] = _hidden_divergence_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg, vv)
         return out
     except Exception as exc:
         logger.warning(f"divergence state for SMC / Elliott failed (not blocking): {exc!r}")
@@ -2628,7 +2629,8 @@ def hidden_divergence_fields(context: Dict[str, Any], direction: str) -> Dict[st
     info = context.get(f"hid_info_{'buy' if str(direction).lower() == 'buy' else 'sell'}") or {}
     if info.get("status") != "ok" or info.get("state") != "active":
         return {}
-    return {"hid_state": "active", "hid_ppo": info["ppo_div"], "hid_rsi": info["rsi_div"], "hid_age": info["j2_age"],
+    return {"hid_state": "active", "hid_ppo": info["ppo_div"], "hid_rsi": info["rsi_div"],
+            "hid_vol": info.get("vol_div", 0), "hid_age": info["j2_age"],
             "hid_sep": info["sep"], "hid_break": info.get("break", 0)}
 
 def hidden_divergence_line(context: Dict[str, Any], direction: str) -> Optional[str]:
@@ -2640,7 +2642,7 @@ def hidden_divergence_line(context: Dict[str, Any], direction: str) -> Optional[
     if not f:
         return None
     is_buy = str(direction).lower() == "buy"
-    osc = "+".join(n for n, k in (("PPO", "hid_ppo"), ("RSI", "hid_rsi")) if f[k])
+    osc = "+".join(n for n, k in (("PPO", "hid_ppo"), ("RSI", "hid_rsi"), ("volume", "hid_vol")) if f.get(k))
     _lvl = (context.get(f"hid_info_{'buy' if is_buy else 'sell'}") or {}).get("level")
     _void = (f", void on a close {'below' if is_buy else 'above'} {_fmt_level(_lvl)}"
              if isinstance(_lvl, (int, float)) and not isinstance(_lvl, bool) else "")
@@ -2962,6 +2964,7 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
         _dv_info = context.get(f"div_info_{side}")
         _extra = {
             "tier": tier, "j2_age": pick.get("age"), "ppo_div": pick.get("ppo_div"), "rsi_div": pick.get("rsi_div"),
+            "vol_div": pick.get("vol_div"),
             "level": pick.get("level"), "kind": pick.get("kind"),
             "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr)),
         }
@@ -2997,7 +3000,8 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
         is_buy = side == "buy"
         word = "BUY" if is_buy else "SELL"
         dot = "🔵" if is_buy else "🟣"
-        osc = "+".join(n for n, f in (("PPO", pick.get("ppo_div")), ("RSI", pick.get("rsi_div"))) if f) or "oscillator"
+        osc = "+".join(n for n, f in (("PPO", pick.get("ppo_div")), ("RSI", pick.get("rsi_div")),
+                                      ("volume", pick.get("vol_div"))) if f) or "oscillator"
         level_void = pick.get("level") if tier == "watch" else pick.get("stop_level")
         div_txt = (f"Hidden {'bullish' if is_buy else 'bearish'} divergence ({osc}): price made a "
                    f"{'higher low' if is_buy else 'lower high'} {pick.get('age')} candles ago while the indicator made a "
@@ -3632,7 +3636,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     _hs_scan = _hidden_div_trigger_scan(
                         data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
                         gr.atr_short_arr, _hs_ppohist, smooth_rsi, i15, _hs_buy, cfg, _hs_rev,
-                        want_fresh=bool(cfg.HIDDEN_DIV_SEND_TRIGGER))
+                        want_fresh=bool(cfg.HIDDEN_DIV_SEND_TRIGGER), vol=data_15m.volume)
                     if _hs_buy:
                         hid_scan_buy = _hs_scan
                     else:
@@ -3645,7 +3649,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                             hidden_div_buy = True
                         else:
                             hidden_div_sell = True
-                        _hs_osc = "+".join(n for n, f in (("PPO", _hs_conf.get("ppo_div")), ("RSI", _hs_conf.get("rsi_div"))) if f)
+                        _hs_osc = "+".join(n for n, f in (("PPO", _hs_conf.get("ppo_div")), ("RSI", _hs_conf.get("rsi_div")),
+                                                          ("volume", _hs_conf.get("vol_div"))) if f)
                         hidden_div_reason = (
                             f"Hidden {'bullish' if _hs_buy else 'bearish'} divergence ({_hs_osc}, "
                             f"{'higher low' if _hs_buy else 'lower high'} {_hs_conf.get('age')} candles old); trigger candle "
@@ -3853,7 +3858,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 for _side, _is_buy in (("buy", True), ("sell", False)):
                     context[f"hid_info_{_side}"] = _hidden_divergence_state(
                         data_15m.open, data_15m.high, data_15m.low, data_15m.close,
-                        gr.atr_short_arr, _hd_ppohist, smooth_rsi, i15, _is_buy, cfg,
+                        gr.atr_short_arr, _hd_ppohist, smooth_rsi, i15, _is_buy, cfg, data_15m.volume,
                     )
             except Exception as _hd_err:
                 logger_pair.warning(f"[{pair_name}] hidden divergence state failed: {_hd_err}", exc_info=cfg.DEBUG_MODE)
@@ -5798,7 +5803,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             "alerts": 0,
                             "future_cloud": "green" if cloud_up else "red" if cloud_down else "neutral",
                             "hist_rma": round(hist_curr, 4),
-                            "suppression": "Mark price check inconclusive after retries — unconfirmed notice sent, no alert",
+                            "suppression": "Mark price check inconclusive after retries �� unconfirmed notice sent, no alert",
                         },
                     }, None
 

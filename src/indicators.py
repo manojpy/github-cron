@@ -2886,11 +2886,12 @@ def _divergence_pullback_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: n
 
 def _hidden_divergence_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
     atr: np.ndarray, ppohist: np.ndarray, rsi: np.ndarray, i15: int,
-    is_buy: bool, cfg_obj: BotConfig) -> Dict[str, Any]:
+    is_buy: bool, cfg_obj: BotConfig, vol: Optional[np.ndarray] = None) -> Dict[str, Any]:
     """Stateless: is there a CONFIRMED hidden (continuation) divergence in force on closed candle i15?
 
     is_buy=True: two consecutive confirmed swing lows j1 < j2 where price makes a HIGHER low while the
-    PPO histogram and/or the smoothed RSI makes a LOWER low (HIDDEN_DIV_MIN_VOTES of them), inside a rising
+    PPO histogram and/or the smoothed RSI makes a LOWER low, and (HIDDEN_DIV_USE_VOLUME) volume is quieter at the
+    second swing: HIDDEN_DIV_MIN_VOTES of those three votes, at least one of them an oscillator, inside a rising
     structure (HIDDEN_DIV_REQUIRE_TREND: the last two confirmed swing highs also rising). is_buy=False is the
     exact mirror (lower high in price, higher high in the oscillator).
 
@@ -2932,11 +2933,21 @@ def _hidden_divergence_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
             lows.append(j)
         if hi[j] > np.max(hi[j - swing:j]) and hi[j] >= np.max(hi[j + 1:j + swing + 1]):
             highs.append(j)
-    min_votes = int(cfg_obj.HIDDEN_DIV_MIN_VOTES)
+    use_vol = bool(cfg_obj.HIDDEN_DIV_USE_VOLUME) and vol is not None and len(vol) > i15
+    min_votes = min(int(cfg_obj.HIDDEN_DIV_MIN_VOTES), 3 if use_vol else 2)
+    vol_ratio = float(cfg_obj.HIDDEN_DIV_VOL_RATIO)
     rsi_min = float(cfg_obj.EXHAUSTION_RSI_DIV_MIN)
     min_sep = int(cfg_obj.HIDDEN_DIV_MIN_SEP_BARS)
     max_sep = int(cfg_obj.HIDDEN_DIV_MAX_SEP_BARS)
-    found: Optional[Tuple[int, int, bool, bool]] = None
+
+    def _vol_around(j: int) -> float:
+        # Average volume of the candles that confirmed swing j (j - swing .. j + swing, all closed); nan if unusable.
+        if vol is None:
+            return float("nan")
+        w = np.asarray(vol[max(0, j - swing):j + swing + 1], dtype=float)
+        return float(np.mean(w)) if len(w) and bool(np.all(np.isfinite(w))) else float("nan")
+
+    found: Optional[Tuple[int, int, bool, bool, bool]] = None
     expired = False
     for k in range(len(lows) - 1, 0, -1):
         j1, j2 = lows[k - 1], lows[k]
@@ -2947,14 +2958,18 @@ def _hidden_divergence_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
             continue
         ppo_div = bool(np.isfinite(ph[j1]) and np.isfinite(ph[j2]) and ph[j2] < ph[j1])
         rsi_div = bool(np.isfinite(rr[j1]) and np.isfinite(rr[j2]) and rr[j2] < rr[j1] - rsi_min)
-        if int(ppo_div) + int(rsi_div) >= min_votes:
-            found = (j1, j2, ppo_div, rsi_div)
+        vol_div = False
+        if use_vol:
+            _v1, _v2 = _vol_around(j1), _vol_around(j2)
+            vol_div = bool(np.isfinite(_v1) and np.isfinite(_v2) and _v1 > 0 and _v2 <= _v1 * vol_ratio)
+        if (ppo_div or rsi_div) and int(ppo_div) + int(rsi_div) + int(vol_div) >= min_votes:
+            found = (j1, j2, ppo_div, rsi_div, vol_div)
             break
     if found is None:
         if expired:
             out["state"], out["release"] = "released", "ttl"
         return out
-    j1, j2, ppo_div, rsi_div = found
+    j1, j2, ppo_div, rsi_div, vol_div = found
     if bool(cfg_obj.HIDDEN_DIV_REQUIRE_TREND):
         if len(highs) < 2 or not hi[highs[-1]] > hi[highs[-2]]:
             out["release"] = "no_trend"
@@ -2962,7 +2977,8 @@ def _hidden_divergence_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
     sign = 1.0 if is_buy else -1.0
     out.update({
         "j2_age": int(i15 - j2), "sep": int(j2 - j1), "ppo_div": int(ppo_div), "rsi_div": int(rsi_div),
-        "votes": int(ppo_div) + int(rsi_div), "level": round(sign * float(lo[j2]), 8),
+        "vol_div": int(vol_div), "votes": int(ppo_div) + int(rsi_div) + int(vol_div),
+        "level": round(sign * float(lo[j2]), 8),
     })
     after = cc[j2 + 1:i15 + 1]
     if len(after) and float(np.min(after)) < float(lo[j2]):
@@ -2975,9 +2991,8 @@ def _hidden_divergence_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
 def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
     atr: np.ndarray, ppohist: np.ndarray, rsi: np.ndarray, i15: int, is_buy: bool, cfg_obj: BotConfig,
     rev_fn: Optional[Callable[[int], Tuple[bool, bool]]] = None,
-    want_fresh: bool = True) -> Dict[str, Any]:
-    """Stateless three-step read of a hidden (continuation) divergence for the candle i15 that has just closed.
-
+    want_fresh: bool = True, vol: Optional[np.ndarray] = None) -> Dict[str, Any]:
+    """Stateless three-step read of a hidden (continuation) divergence
     Returns {"info", "watch", "fresh", "confirmed"}:
       info       the _hidden_divergence_state verdict for i15 (nothing below is filled unless state is "active")
       watch      the divergence is in force and its second swing is at most HIDDEN_DIV_WATCH_MAX_AGE_BARS old
@@ -2991,7 +3006,7 @@ def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
                  gate and the wick-or-reversal test to candle i15.
     Everything is judged on closed candles <= i15, so a later run reaches the same verdict for the same candles."""
     out: Dict[str, Any] = {"info": {}, "watch": None, "fresh": None, "confirmed": None}
-    info = _hidden_divergence_state(o, h, l, c, atr, ppohist, rsi, i15, is_buy, cfg_obj)
+    info = _hidden_divergence_state(o, h, l, c, atr, ppohist, rsi, i15, is_buy, cfg_obj, vol)
     out["info"] = info
     if info.get("status") != "ok" or info.get("state") != "active":
         return out
@@ -3010,7 +3025,7 @@ def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
         out["watch"] = {
             "is_buy": bool(is_buy), "idx": int(i15), "ts": int(ts[i15]), "j2_ts": int(ts[j2]), "age": age,
             "sep": int(info.get("sep", 0)), "ppo_div": int(info.get("ppo_div", 0)), "rsi_div": int(info.get("rsi_div", 0)),
-            "level": void,
+            "vol_div": int(info.get("vol_div", 0)), "level": void, 
         }
 
     def _trigger_at(k: int) -> Optional[Dict[str, Any]]:
@@ -3034,8 +3049,8 @@ def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
             "is_buy": bool(is_buy), "idx": int(k), "ts": int(ts[k]), "j2_ts": int(ts[j2]), "kind": kind,
             "level": float(sign * hh[k]), "stop_level": void, "trigger_far": float(sign * ll[k]),
             "age": age, "ppo_div": int(info.get("ppo_div", 0)), "rsi_div": int(info.get("rsi_div", 0)),
+            "vol_div": int(info.get("vol_div", 0)),
         }
-
     if want_fresh:
         out["fresh"] = _trigger_at(i15)
     if not (np.isfinite(cc[i15]) and np.isfinite(oo[i15]) and np.isfinite(hh[i15])) or not cc[i15] > oo[i15]:

@@ -155,7 +155,7 @@ def _attach_divergence(pd_15m: Any, res: Analysis) -> None:
     if not res.setups:
         return
     infos = divergence_contexts(pd_15m.open, pd_15m.high, pd_15m.low, pd_15m.close,
-                                [int(s.signal_idx) for s in res.setups])
+                                [int(s.signal_idx) for s in res.setups], pd_15m.volume)
     for s in res.setups:
         dctx = infos.get(int(s.signal_idx))
         if not dctx:
