@@ -3960,7 +3960,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         )
         raw_alerts: List[Tuple[str, str, str]] = []
 
-        # ── Registry for cross-based alerts (same pattern as _build_resets) ─��
+        # ── Registry for cross-based alerts (same pattern as _build_resets) ─
         _CROSS_HANDLERS: Dict[str, Dict[str, Any]] = {
             "vwap": {
                 "keys": {"vwap_up", "vwap_down"},
