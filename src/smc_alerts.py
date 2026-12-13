@@ -41,7 +41,7 @@ from alert_registry import get_spec, is_elliott_key, is_smc_key
 from alerts import (
     DIVIDER, _format_bias_header, _format_price, _record_status_line, escape_markdown_v2,
     queue_failed_alert, divergence_block_reason, divergence_contexts, divergence_message_line,
-    divergence_trade_fields, merge_into_confluence, send_stage_message,
+    divergence_trade_fields, merge_into_confluence, send_stage_message, queue_stage_reversal_trigger,
 )
 from bot_config import cfg, format_ist_time, json_dumps, logger
 from fetcher import PriceData, detect_reversal_candle_pattern, get_last_closed_index_from_array
@@ -741,6 +741,35 @@ async def run_smc_scan(
         log.error(f"SMC scan failed (legacy alerts unaffected): {exc!r}", exc_info=True)
         return stats
 
+async def _reversal_headsups(cands, why_not, parsed_cache, reference_time, sdb, log) -> None:
+    """REVERSAL_TRIGGER_MODE: an SMC Order Block reversal on the newest closed candle that only the
+    shared trend gate holds back gets the same early heads-up as the legacy reversal alerts (see
+    alerts.queue_stage_reversal_trigger). Display only; the signal itself is handled exactly as before."""
+    for pair, s, m in cands:
+        try:
+            if (not s.key.startswith("smc_ob_reversal_") or s.late or not s.deliverable
+                    or not str(why_not.get(_eid(pair, s), "")).startswith("legacy_gate:")
+                    or why_not.get(_eid(pair, s)) == "legacy_gate:gate_unavailable"):
+                continue
+            pd_15m = (parsed_cache.get(pair) or (None, None, None))[0]
+            if pd_15m is None or len(pd_15m) == 0:
+                continue
+            idx = int(np.searchsorted(pd_15m.ts, int(s.ts)))
+            if (idx >= len(pd_15m) or int(pd_15m.ts[idx]) != int(s.ts)
+                    or idx != get_last_closed_index_from_array(pd_15m.ts, INTERVAL_MIN, reference_time, pair)):
+                continue
+            hi, lo = float(pd_15m.high[idx]), float(pd_15m.low[idx])
+            buy = s.direction == "buy"
+            await queue_stage_reversal_trigger(
+                sdb, pair, s.direction, int(s.ts), hi if buy else lo, lo if buy else hi, float(pd_15m.close[idx]),
+                f"SMC Order Block reversal {s.direction.upper()} signal", m.get("div_line"),
+                "divergence_reversal_off" if m.get("div_block") == "divergence_reversal_off" else None,
+                {"families": ["smc_ob_reversal"], "kind": "smc_signal", "gate": why_not.get(_eid(pair, s))}, log)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(f"[{pair}] SMC reversal heads-up failed: {exc!r}")
+
 
 async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
                global_budget, bias_context, stats) -> Dict[str, int]:
@@ -820,9 +849,10 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress,
             why_not[eid] = "delivery_off"
         else:
             deliverable.append((pair, s, m))
+    if cfg.REVERSAL_TRIGGER_MODE != "off":
+        await _reversal_headsups(cands, why_not, parsed_cache, reference_time, sdb, log)
     deliverable.sort(key=lambda t: (t[1].priority, -TIER_RANK.get(t[1].tier, 0),
                                     t[1].late, t[0], t[1].key))
-
     cap = max(0, int(cfg.SMC_MAX_PER_RUN))
     if global_budget is not None:
         cap = min(cap, max(0, int(global_budget)))

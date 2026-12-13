@@ -67,7 +67,7 @@ from alerts import (
     DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
     escape_markdown_v2, format_cloud_votes, queue_failed_alert, divergence_block_reason,
     divergence_contexts, divergence_message_line, divergence_trade_fields, merge_into_confluence,
-    send_stage_message,
+    send_stage_message, queue_stage_reversal_trigger,
 )
 from bot_config import cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
@@ -772,6 +772,38 @@ async def _prefetch_evidence(sdb: RedisStateStore) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
 
+async def _reversal_headsups(all_c, parsed_cache, params, sdb, log) -> None:
+    """REVERSAL_TRIGGER_MODE: an Elliott ABC setup on the newest closed candle that would be eligible
+    but for the shared trend gate gets the early heads-up of the legacy reversal alerts (see
+    alerts.queue_stage_reversal_trigger). Display only; the setup is handled exactly as before."""
+    for pair, s, _primary in all_c:
+        try:
+            if (s.family != "abc" or int(s.age_bars) != 0 or not str(s.reason).startswith("legacy_gate:")
+                    or str(s.reason) == "legacy_gate:gate_unavailable"):
+                continue
+            if (float(s.score) < float(params.min_score) or float(s.entry_distance_atr) > float(params.max_entry_distance_atr)
+                    or not (np.isfinite(s.rr) and float(s.rr) >= float(params.min_rr))):
+                continue                      # not eligible even with the gate open: no heads-up
+            pd_15m = (parsed_cache.get(pair) or (None, None, None))[0]
+            if pd_15m is None or len(pd_15m) == 0:
+                continue
+            idx = int(np.searchsorted(pd_15m.ts, int(s.signal_ts)))
+            if idx >= len(pd_15m) or int(pd_15m.ts[idx]) != int(s.signal_ts):
+                continue
+            hi, lo = float(pd_15m.high[idx]), float(pd_15m.low[idx])
+            buy = s.direction == "buy"
+            await queue_stage_reversal_trigger(
+                sdb, pair, s.direction, int(s.signal_ts), hi if buy else lo, lo if buy else hi, float(pd_15m.close[idx]),
+                f"Elliott ABC correction complete ({s.direction.upper()})", s.features.get("elliott_div_line"),
+                "divergence_reversal_off" if s.features.get("elliott_div_block") == "divergence_reversal_off" else None,
+                {"families": ["elliott_abc"], "kind": "elliott_setup", "score": float(s.score),
+                 "gate": str(s.reason)}, log)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(f"[{pair}] Elliott reversal heads-up failed: {exc!r}")
+
+
 async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stats,
                bias_context=None) -> Dict[str, int]:
     if cfg.DRY_RUN_MODE:
@@ -847,6 +879,8 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
         else:
             deliverable.append((pair, s))
 
+    if cfg.REVERSAL_TRIGGER_MODE != "off":
+        await _reversal_headsups(all_c, parsed_cache, params, sdb, log)
     primary_family = str(cfg.ELLIOTT_WAVE_PRIMARY_ENTRY)
     deliverable.sort(key=lambda t: (-t[1].score,
                                     family_rank(t[1].family, primary_family), t[0]))

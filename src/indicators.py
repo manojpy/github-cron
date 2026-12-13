@@ -2881,6 +2881,95 @@ def _divergence_pullback_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: n
         out["state"] = "pending"
         return out
     out["state"], out["veto"] = "active", True
+
+    return out
+
+def _hidden_divergence_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
+    atr: np.ndarray, ppohist: np.ndarray, rsi: np.ndarray, i15: int,
+    is_buy: bool, cfg_obj: BotConfig) -> Dict[str, Any]:
+    """Stateless: is there a CONFIRMED hidden (continuation) divergence in force on closed candle i15?
+
+    is_buy=True: two consecutive confirmed swing lows j1 < j2 where price makes a HIGHER low while the
+    PPO histogram and/or the smoothed RSI makes a LOWER low (HIDDEN_DIV_MIN_VOTES of them), inside a rising
+    structure (HIDDEN_DIV_REQUIRE_TREND: the last two confirmed swing highs also rising). is_buy=False is the
+    exact mirror (lower high in price, higher high in the oscillator).
+
+    state   "active"   in force: second swing not older than HIDDEN_DIV_TTL_BARS and no close beyond it
+            "released" it was found and is over; info["release"] says why: "invalidated" (a close below the
+                       second swing low, above the second swing high for a SELL) or "ttl"
+            "none"     nothing found (info["release"] = "no_trend" when it was found but the structure is not
+                       rising)
+            status "unknown" = missing / non-finite data: callers show and store nothing (fail open).
+    Closed candles <= i15 only; swings are confirmed by EXHAUSTION_SWING_BARS candles on each side (same pivot
+    rule, lookback and RSI threshold as _divergence_pullback_state), so the verdict for a candle never changes
+    when later candles arrive. Nothing is stored anywhere. info["break"] = 1 when a close after the second swing
+    is already beyond the top of the pattern (price has resumed)."""
+    base: Dict[str, Any] = {"status": "unknown", "state": "none", "release": ""}
+    lb = int(cfg_obj.EXHAUSTION_LOOKBACK_CANDLES)
+    swing = int(cfg_obj.EXHAUSTION_SWING_BARS)
+    ttl = int(cfg_obj.HIDDEN_DIV_TTL_BARS)
+    if i15 < 30 or i15 >= len(c):
+        return base
+    start = max(0, i15 - lb)
+    if i15 - start < 30:
+        return base
+    a = float(atr[i15])
+    if not np.isfinite(a) or a <= 0:
+        return base
+    if is_buy:
+        lo, hi, cc, ph, rr = l, h, c, ppohist, rsi
+    else:
+        lo, hi, cc, ph, rr = -h, -l, -c, -ppohist, -rsi
+    if not (np.all(np.isfinite(lo[start:i15 + 1])) and np.all(np.isfinite(hi[start:i15 + 1]))
+            and np.all(np.isfinite(cc[start:i15 + 1]))):
+        return base
+    out = dict(base)
+    out["status"] = "ok"
+    lows: List[int] = []
+    highs: List[int] = []
+    for j in range(start + swing, i15 - swing + 1):
+        if lo[j] < np.min(lo[j - swing:j]) and lo[j] <= np.min(lo[j + 1:j + swing + 1]):
+            lows.append(j)
+        if hi[j] > np.max(hi[j - swing:j]) and hi[j] >= np.max(hi[j + 1:j + swing + 1]):
+            highs.append(j)
+    min_votes = int(cfg_obj.HIDDEN_DIV_MIN_VOTES)
+    rsi_min = float(cfg_obj.EXHAUSTION_RSI_DIV_MIN)
+    min_sep = int(cfg_obj.HIDDEN_DIV_MIN_SEP_BARS)
+    max_sep = int(cfg_obj.HIDDEN_DIV_MAX_SEP_BARS)
+    found: Optional[Tuple[int, int, bool, bool]] = None
+    expired = False
+    for k in range(len(lows) - 1, 0, -1):
+        j1, j2 = lows[k - 1], lows[k]
+        if i15 - j2 > ttl:
+            expired = True
+            break
+        if not (min_sep <= j2 - j1 <= max_sep) or not lo[j2] > lo[j1]:
+            continue
+        ppo_div = bool(np.isfinite(ph[j1]) and np.isfinite(ph[j2]) and ph[j2] < ph[j1])
+        rsi_div = bool(np.isfinite(rr[j1]) and np.isfinite(rr[j2]) and rr[j2] < rr[j1] - rsi_min)
+        if int(ppo_div) + int(rsi_div) >= min_votes:
+            found = (j1, j2, ppo_div, rsi_div)
+            break
+    if found is None:
+        if expired:
+            out["state"], out["release"] = "released", "ttl"
+        return out
+    j1, j2, ppo_div, rsi_div = found
+    if bool(cfg_obj.HIDDEN_DIV_REQUIRE_TREND):
+        if len(highs) < 2 or not hi[highs[-1]] > hi[highs[-2]]:
+            out["release"] = "no_trend"
+            return out
+    sign = 1.0 if is_buy else -1.0
+    out.update({
+        "j2_age": int(i15 - j2), "sep": int(j2 - j1), "ppo_div": int(ppo_div), "rsi_div": int(rsi_div),
+        "votes": int(ppo_div) + int(rsi_div), "level": round(sign * float(lo[j2]), 8),
+    })
+    after = cc[j2 + 1:i15 + 1]
+    if len(after) and float(np.min(after)) < float(lo[j2]):
+        out["state"], out["release"] = "released", "invalidated"
+        return out
+    out["break"] = int(bool(len(after) and float(np.max(after)) > float(np.max(hi[j1:j2 + 1]))))
+    out["state"] = "active"
     return out
 
 def _exhaustion_risk(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,

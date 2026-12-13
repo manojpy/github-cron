@@ -70,7 +70,7 @@ import threshold_engine as engine
 from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict, validate_vwap_cross,
     validate_cloud_cross, validate_conversion_cross, validate_equilibrium_cross,
-    _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state,
+    _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state, _hidden_divergence_state,
     calculate_ppo_numpy, calculate_smooth_rsi_numpy, calculate_atr_rma,
 )
 from threshold_engine import hash_config_state
@@ -2562,7 +2562,7 @@ def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int]) -> Dict
     (PPO(7,16,5) histogram, Smoothed RSI(14,9,5)). Stateless: each index sees only candles up to itself.
     {} when both divergence rules are off, there is nothing to evaluate, or anything fails (callers then treat the
     state as unknown and never block)."""
-    if (cfg.DIV_VETO_MODE == "off" and cfg.DIV_REVERSAL_MODE == "off") or not idxs:
+    if (cfg.DIV_VETO_MODE == "off" and cfg.DIV_REVERSAL_MODE == "off" and cfg.HIDDEN_DIV_MODE == "off") or not idxs:
         return {}
     try:
         oo, hh, ll, cc = (np.asarray(x, dtype=float) for x in (o, h, l, c))
@@ -2574,6 +2574,9 @@ def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int]) -> Dict
         for i in sorted({int(x) for x in idxs}):
             out[i] = {f"div_info_{side}": _divergence_pullback_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg)
                       for side, is_buy in (("buy", True), ("sell", False))}
+            if cfg.HIDDEN_DIV_MODE != "off":
+                for side, is_buy in (("buy", True), ("sell", False)):
+                    out[i][f"hid_info_{side}"] = _hidden_divergence_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg)
         return out
     except Exception as exc:
         logger.warning(f"divergence state for SMC / Elliott failed (not blocking): {exc!r}")
@@ -2605,13 +2608,54 @@ def divergence_fields_from_info(info: Optional[Dict[str, Any]], alert_key: str, 
     out["div_would_block"] = int(divergence_would_block(info, alert_key))
     return out
 
+def hidden_divergence_fields(context: Dict[str, Any], direction: str) -> Dict[str, Any]:
+    """Flat hid_* fields stored with a Recorded / Shadowed row (shadow and live), so alerts with and without a
+    hidden divergence can be compared. Only an ACTIVE hidden divergence adds fields: a row without hid_state was
+    not in one (or the data was missing)."""
+    if cfg.HIDDEN_DIV_MODE == "off":
+        return {}
+    info = context.get(f"hid_info_{'buy' if str(direction).lower() == 'buy' else 'sell'}") or {}
+    if info.get("status") != "ok" or info.get("state") != "active":
+        return {}
+    return {"hid_state": "active", "hid_ppo": info["ppo_div"], "hid_rsi": info["rsi_div"], "hid_age": info["j2_age"],
+            "hid_sep": info["sep"], "hid_break": info.get("break", 0)}
+
+def hidden_divergence_line(context: Dict[str, Any], direction: str) -> Optional[str]:
+    """The line on a DELIVERED alert (HIDDEN_DIV_MODE live only) for an active hidden divergence in the alert's
+    own direction. Information only."""
+    if cfg.HIDDEN_DIV_MODE != "live":
+        return None
+    f = hidden_divergence_fields(context, direction)
+    if not f:
+        return None
+    is_buy = str(direction).lower() == "buy"
+    osc = "+".join(n for n, k in (("PPO", "hid_ppo"), ("RSI", "hid_rsi")) if f[k])
+    _lvl = (context.get(f"hid_info_{'buy' if is_buy else 'sell'}") or {}).get("level")
+    return (f"🔥 Hidden divergence: {'bullish' if is_buy else 'bearish'} {osc}, "
+            f"{'higher low' if is_buy else 'lower high'} {f['hid_age']} candles ago. Trend continuation support, "
+            f"void on a close {'below' if is_buy else 'above'} {_fmt_level(_lvl)}")
+
+def without_hidden_line(line: Optional[str]) -> Optional[str]:
+    """A divergence line without its hidden-divergence line (heads-ups never carry it: their swing is not confirmed yet)."""
+    if not line:
+        return line
+    kept = [x for x in str(line).split("\n") if not x.startswith("🔥")]
+    return "\n".join(kept) if kept else None
+
 def divergence_trade_fields(context: Dict[str, Any], direction: str, alert_key: str) -> Dict[str, Any]:
     side = "buy" if str(direction).lower() == "buy" else "sell"
     out = divergence_fields_from_info(context.get(f"div_info_{side}"), alert_key, context.get(f"pullback_state_{side}"))
     out.update(reversal_divergence_fields(context, alert_key))
+    out.update(hidden_divergence_fields(context, direction))
     return out
 
-def divergence_message_line(context: Dict[str, Any], direction: str, keys: List[str]) -> Optional[str]:
+def divergence_message_line(context: Dict[str, Any], direction: str, keys: List[str], hidden: bool = True) -> Optional[str]:
+    """The divergence lines of a DELIVERED alert: the regular-divergence warning / support line, then (HIDDEN_DIV_MODE
+    live, hidden=True) the hidden-divergence line. The 🚨 warning stays first, so callers that look for it still work."""
+    _reg = _regular_divergence_line(context, direction, keys)
+    return _join_lines(_reg, hidden_divergence_line(context, direction) if hidden else None)
+
+def _regular_divergence_line(context: Dict[str, Any], direction: str, keys: List[str]) -> Optional[str]:
     """Warning line on a DELIVERED alert that sits in an active or pending against-trend divergence
     (shadow mode, or a pending structure break). A live-vetoed alert is never delivered."""
     for _k in keys:
@@ -2740,7 +2784,7 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
 
             f"Waits for a 15m close beyond the trigger. Price {_format_price(gr.close_curr)}",
         ]
-        _dv_line = divergence_message_line(context, side, [_dv_key])
+        _dv_line = divergence_message_line(context, side, [_dv_key], hidden=False)
         if _dv_line:
             if _dv_line.startswith("🚨"):
                 lines.insert(0, _dv_line)      # the risk warning is the first line
@@ -2845,7 +2889,7 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                         else f"the common-relaxed gate failed ({_blk.get('why')})")
             lines.insert(1, f"ℹ️ The previous trigger's level {_fmt_level(_blk['level'])} was broken on this candle, "
                             f"but NO entry was taken: {_why_txt}.")
-        _dv_line = divergence_message_line(context, side, [_dv_key])
+        _dv_line = divergence_message_line(context, side, [_dv_key], hidden=False)
         if _dv_line:
             if _dv_line.startswith("🚨"):
                 lines.insert(0, _dv_line)      # the risk warning is the first line ...
@@ -2949,7 +2993,7 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
             f"within the next {n} candle{'s' if n > 1 else ''}. The regular alert still waits for the trend gates.",
             f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(stop)}. Price {_format_price(gr.close_curr)}",
         ]
-        _dv_line = divergence_message_line(context, side, _keys)
+        _dv_line = divergence_message_line(context, side, _keys, hidden=False)
         if _dv_line:
             if _dv_line.startswith("🚨"):
                 lines.insert(0, _dv_line)      # the risk warning is the first line ...
@@ -2968,6 +3012,66 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
         )
         queued += 1
     return queued
+
+async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: str, ts: int,
+        level: Any, stop: Any, price: Any, what: str, div_line: Optional[str], div_off: Optional[str],
+        extra: Dict[str, Any], logger_pair: logging.Logger) -> bool:
+    """Reversal heads-up for a signal of the SMC or Elliott stage (SMC Order Block reversal, Elliott ABC)
+    whose ONLY missing condition on its candle is the shared trend gate (the gate that holds the
+    regular alert back). Same rules and the same message as send_reversal_trigger (REVERSAL_TRIGGER_MODE,
+    never recorded, shared dedup claim per pair, side and candle, shared per-run cap, one-trade rule,
+    divergence off-switch via div_off), queued for flush_pullback_watch. level / stop are the signal
+    candle's high / low (SELL: low / high). Returns True when queued. Never raises into the caller."""
+    mode = str(cfg.REVERSAL_TRIGGER_MODE)
+    if mode == "off" or cfg.DRY_RUN_MODE or not sdb or sdb.degraded:
+        return False
+    for _v in (level, stop):
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not np.isfinite(_v) or _v <= 0:
+            logger_pair.warning(f"[{pair}] reversal {side.upper()} heads-up not sent: bad levels {level!r}/{stop!r}")
+            return False
+    _extra = dict(extra)
+    _extra.update({"level": float(level), "stop_level": float(stop)})
+    if mode == "shadow":
+        _extra["div_off"] = div_off
+        await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts), "reversal_trigger_shadow", _extra)
+        return False
+    if div_off:
+        logger_pair.info(f"[{pair}] reversal {side.upper()} heads-up not sent: carries the divergence "
+                         f"warning and ALERT_DIV_REVERSAL_ENABLED is off")
+        await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts), str(div_off), _extra)
+        return False
+    if cfg.ENABLE_SINGLE_ACTIVE_TRADE and cfg.ENABLE_WIN_RATE_FILTER:
+        _open = await sdb.get_active_trade(pair)
+        if _open:
+            _extra["open_key"] = _open.get("alert_key")
+            await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts),
+                                          "reversal_trigger_suppressed_open_trade", _extra)
+            return False
+    if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
+        return False
+    dedup_key = f"revtrig_{side}_{int(ts)}"
+    claim = await sdb.claim_recent_alert(pair, dedup_key, int(ts), window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC))
+    if claim is not True:
+        return False
+    is_buy = side == "buy"
+    dot = "🔵" if is_buy else "🟣"
+    n = int(cfg.PBT_CONFIRM_BARS)
+    lines = [
+        f"🔁{dot} {pair} — {'BUY' if is_buy else 'SELL'} REVERSAL TRIGGER (heads-up, not an entry yet)",
+        f"{what} on the closed candle; the shared trend gate has not agreed yet.",
+        f"Early-entry level (your call, not a bot alert): a close {'above' if is_buy else 'below'} {_fmt_level(level)} "
+        f"within the next {n} candle{'s' if n > 1 else ''}. The regular alert still waits for the trend gate.",
+        f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(stop)}. Price {_format_price(price)}",
+    ]
+    div_line = without_hidden_line(div_line)
+    if div_line:
+        if str(div_line).startswith("🚨"):
+            lines.insert(0, str(div_line))
+            lines[1] = lines[1].replace("🔁", "", 1)
+        else:
+            lines.append(str(div_line))
+    _PULLBACK_WATCH_QUEUE.append((pair, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines), side, int(ts)))
+    return True
 
 async def _log_watch_suppressed(sdb: RedisStateStore, pair: str, context: Dict[str, Any],
                                 open_trade: Dict[str, Any], ts: int, logger_pair: logging.Logger,
@@ -3557,6 +3661,17 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 _DIV_STATE[pair_name] = (int(gr.ts_curr), {"buy": context["div_info_buy"], "sell": context["div_info_sell"]})
             except Exception as _dv_err:
                 logger_pair.warning(f"[{pair_name}] divergence state failed: {_dv_err}", exc_info=cfg.DEBUG_MODE)
+        context["hid_info_buy"] = context["hid_info_sell"] = {}
+        if cfg.HIDDEN_DIV_MODE != "off" and gr.atr_short_arr is not None:
+            try:
+                _hd_ppohist = np.asarray(ppo, dtype=float) - np.asarray(ppo_signal, dtype=float)
+                for _side, _is_buy in (("buy", True), ("sell", False)):
+                    context[f"hid_info_{_side}"] = _hidden_divergence_state(
+                        data_15m.open, data_15m.high, data_15m.low, data_15m.close,
+                        gr.atr_short_arr, _hd_ppohist, smooth_rsi, i15, _is_buy, cfg,
+                    )
+            except Exception as _hd_err:
+                logger_pair.warning(f"[{pair_name}] hidden divergence state failed: {_hd_err}", exc_info=cfg.DEBUG_MODE)
         # Reversal heads-up (REVERSAL_TRIGGER_MODE): the candle is a TURN candle (gates.py) AND at least one
         # reversal family has its RAW event on it, i.e. the setup without its trend / cloud gate. The same
         # raw tests the regular alerts apply, minus the gate that has not agreed yet.
