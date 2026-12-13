@@ -1,0 +1,104 @@
+name: 🧪 TEMP Hidden divergence replay
+
+# Temporary: runs scripts/hidden_div_replay.py on fresh Delta candles and publishes the report.
+# Manual only. Delete this file once the reports are generated.
+on:
+  workflow_dispatch:
+    inputs:
+      pairs:
+        description: 'Space-separated Delta symbols to fetch'
+        required: false
+        default: 'BTCUSD ETHUSD SOLUSD XRPUSD BNBUSD AVAXUSD LTCUSD ADAUSD LINKUSD XAUTUSD'
+        type: string
+      days:
+        description: 'Days of 15m history per pair (the bot keeps about 55 days of outcomes; more history = more events)'
+        required: false
+        default: '90'
+        type: string
+      lookahead_check:
+        description: 'Candles per pair re-checked on truncated history to prove no lookahead (0 = skip)'
+        required: false
+        default: '30'
+        type: string
+      cost:
+        description: 'Round-trip cost in percent (the Brain report measured 0.18)'
+        required: false
+        default: '0.18'
+        type: string
+
+concurrency:
+  group: tmp-hidden-div-replay
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # Only satisfy the bot's config import; nothing connects to Telegram or Redis.
+      TELEGRAM_BOT_TOKEN: "123456:REPLAY_DUMMY_TOKEN"
+      TELEGRAM_CHAT_ID: "12345"
+      REDIS_URL: "redis://localhost:6379/0"
+      DELTA_API_BASE: "https://api.india.delta.exchange"
+      PYTHONPATH: "src"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+      PYTHONUNBUFFERED: "1"
+      # Inputs go through env, never straight into the shell line.
+      IN_PAIRS: ${{ inputs.pairs }}
+      IN_DAYS: ${{ inputs.days }}
+      IN_LOOKAHEAD: ${{ inputs.lookahead_check }}
+      IN_COST: ${{ inputs.cost }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$IN_PAIRS" =~ ^[A-Z0-9\ ]+$ ]] || { echo "::error::pairs must be upper-case symbols separated by spaces"; exit 1; }
+          [[ "$IN_DAYS" =~ ^[0-9]{1,3}$ ]] || { echo "::error::days must be a whole number up to 999"; exit 1; }
+          [[ "$IN_LOOKAHEAD" =~ ^[0-9]{1,3}$ ]] || { echo "::error::lookahead_check must be a whole number"; exit 1; }
+          [[ "$IN_COST" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::cost must be a number"; exit 1; }
+
+      - name: Run replay
+        run: |
+          set -euo pipefail
+          mkdir -p replay-out
+          ARGS=(--days "$IN_DAYS" --cost "$IN_COST")
+          if [ "$IN_LOOKAHEAD" != "0" ]; then ARGS+=(--lookahead-check "$IN_LOOKAHEAD"); fi
+          # IN_PAIRS is validated above and word-split on purpose (one symbol per word).
+          # shellcheck disable=SC2086
+          python scripts/hidden_div_replay.py --fetch $IN_PAIRS "${ARGS[@]}" --json replay-out/events.json \
+            2>&1 | tee replay-out/report.txt
+
+      - name: Publish report in the run summary
+        if: always()
+        run: |
+          {
+            echo "## Hidden divergence replay"
+            echo
+            echo '```'
+            if [ -f replay-out/report.txt ]; then cat replay-out/report.txt; else echo "no report produced"; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hidden-div-replay-report
+          path: replay-out/
+          retention-days: 14
+          if-no-files-found: warn
