@@ -2631,9 +2631,10 @@ def hidden_divergence_line(context: Dict[str, Any], direction: str) -> Optional[
     is_buy = str(direction).lower() == "buy"
     osc = "+".join(n for n, k in (("PPO", "hid_ppo"), ("RSI", "hid_rsi")) if f[k])
     _lvl = (context.get(f"hid_info_{'buy' if is_buy else 'sell'}") or {}).get("level")
+    _void = (f", void on a close {'below' if is_buy else 'above'} {_fmt_level(_lvl)}"
+             if isinstance(_lvl, (int, float)) and not isinstance(_lvl, bool) else "")
     return (f"🔥 Hidden divergence: {'bullish' if is_buy else 'bearish'} {osc}, "
-            f"{'higher low' if is_buy else 'lower high'} {f['hid_age']} candles ago. Trend continuation support, "
-            f"void on a close {'below' if is_buy else 'above'} {_fmt_level(_lvl)}")
+            f"{'higher low' if is_buy else 'lower high'} {f['hid_age']} candles ago. Trend continuation support{_void}")
 
 def without_hidden_line(line: Optional[str]) -> Optional[str]:
     """A divergence line without its hidden-divergence line (heads-ups never carry it: their swing is not confirmed yet)."""
