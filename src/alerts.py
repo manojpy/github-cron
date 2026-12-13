@@ -5103,7 +5103,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             else:
                                 pass
 
-                        # ���─ ML-EV shadow / hard qualification ─
+                        # ─ ML-EV shadow / hard qualification ─
                         if (
                             (getattr(cfg, "ENABLE_ML_EV_SHADOW", False)
                              or getattr(cfg, "ENABLE_ML_EV_GATE", False))
