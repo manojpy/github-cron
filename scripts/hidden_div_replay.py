@@ -15,6 +15,10 @@ instead of waiting weeks for live rows:
   4. Do the vote variants (any oscillator / PPO+RSI / any two of PPO, RSI and the 15m Momentum Oscillator /
      with volume as a fourth vote) differ?
 
+  5. Same events under the bot's own outcome bracket (stop OUTCOME_MAE_LOSS_PCT, target OUTCOME_RR_TARGET x stop,
+     OUTCOME_LOOKAHEAD_CANDLES, fill OUTCOME_FILL_DELAY_CANDLES later; stop wins a same-candle tie) in R after cost.
+  6. With-trend versus counter-trend (a 15m EMA(200) proxy, see below) for the same events.
+
 Per group it prints n, mean net forward return after costs at +4 / +8 / +16 candles, share positive,
 mean MFE / MAE in ATR over 16 candles and the edge versus random entries of the same pair and side.
 Treat n < 30 as anecdote; events of different pairs overlap in time (crypto moves together), so the
@@ -25,6 +29,11 @@ Limits you should know before trusting a number:
     only a flat round-trip cost (--cost, default 0.18 % = the Brain report's measured cost).
   * The bot's own gates (trend gate, divergence veto, calibration, one-trade rule) are NOT applied: this
     measures the pattern, not the delivered alert. The live Recorded / Shadowed rows measure the alert.
+  * Trend cut: "with" = BUY with close above a rising EMA(200) of the 15m closes (SELL: below a falling one);
+    "counter" = the opposite; "mixed" = everything else. This is a plain proxy, NOT the bot's trend gate.
+    The detector's own swing-structure trend (HIDDEN_DIV_REQUIRE_TREND) is already in every event.
+  * Bracket: no partial exits, no trailing, timeout closes at that candle's close; a same-candle stop and target
+    counts as a stop. Break-even win rate is (1 + cost in R) / (1 + RR).
   * The Momentum Oscillator is the bot's own 15m AlgoAlpha vf (MOMENTUM_OSCILLATOR_LENGTH), the same one the gates use.
   * Vote variants are read from the latest qualifying swing pair found with HIDDEN_DIV_MIN_VOTES 1. The live
     detector with a stricter setting can fall back to an older pair; that rare case is not counted here.
@@ -74,6 +83,9 @@ INTERVAL = 900          # 15m candles
 FETCH_BLOCK = 1000      # candles per history request
 HORIZONS = (4, 8, 16)
 MAXH = max(HORIZONS)
+TREND_EMA = 200
+TREND_SLOPE_BARS = 16
+BR_STEP = 4             # random-entry baseline for the bracket: every 4th candle
 SESSIONS = (("Asia 00-08", 0, 8), ("Europe 08-16", 8, 16), ("US 16-24", 16, 24))
 
 
@@ -132,6 +144,59 @@ def _use_cfg() -> Any:
     return c
 
 
+def _ema(x: np.ndarray, n: int) -> np.ndarray:
+    out = np.full(len(x), np.nan)
+    if len(x) < n:
+        return out
+    k = 2.0 / (n + 1.0)
+    out[n - 1] = float(np.mean(x[:n]))
+    for t in range(n, len(x)):
+        out[t] = out[t - 1] + k * (x[t] - out[t - 1])
+    return out
+
+
+def _trend_tag(ema: np.ndarray, c: np.ndarray, i: int, sgn: float) -> str:
+    if i < TREND_SLOPE_BARS or not np.isfinite(ema[i]) or not np.isfinite(ema[i - TREND_SLOPE_BARS]):
+        return "mixed"
+    slope = ema[i] - ema[i - TREND_SLOPE_BARS]
+    up = c[i] > ema[i] and slope > 0
+    down = c[i] < ema[i] and slope < 0
+    if (sgn > 0 and up) or (sgn < 0 and down):
+        return "with"
+    if (sgn > 0 and down) or (sgn < 0 and up):
+        return "counter"
+    return "mixed"
+
+
+def _bracket(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, i: int, sgn: float, cost: float) -> Optional[Tuple[float, str]]:
+    """The bot's fixed outcome bracket in R after cost, or None when the data ends first."""
+    stop = float(BASE_CFG.OUTCOME_MAE_LOSS_PCT) / 100.0
+    tgt = stop * float(BASE_CFG.OUTCOME_RR_TARGET)
+    delay = int(BASE_CFG.OUTCOME_FILL_DELAY_CANDLES)
+    look = int(BASE_CFG.OUTCOME_LOOKAHEAD_CANDLES)
+    f = i + delay
+    if delay == 0:
+        fill = float(c[i])
+        first = i + 1
+    else:
+        fill = float(o[f])
+        first = f
+    last = first + look - 1
+    if last >= len(c) or fill <= 0:
+        return None
+    sl = fill * (1.0 - sgn * stop)
+    tp = fill * (1.0 + sgn * tgt)
+    cost_r = cost / 100.0 / stop
+    for k in range(first, last + 1):
+        hit_sl = (l[k] <= sl) if sgn > 0 else (h[k] >= sl)
+        hit_tp = (h[k] >= tp) if sgn > 0 else (l[k] <= tp)
+        if hit_sl:
+            return (-1.0 - cost_r, "loss")
+        if hit_tp:
+            return (float(BASE_CFG.OUTCOME_RR_TARGET) - cost_r, "win")
+    return (sgn * (float(c[last]) / fill - 1.0) / stop - cost_r, "timeout")
+
+
 def collect(pair: str, arr: Tuple[np.ndarray, ...], start: int, cooldown: int, cost: float,
             only: Optional[Sequence[int]] = None) -> Dict[str, Any]:
     ts, o, h, l, c, v = arr
@@ -139,6 +204,12 @@ def collect(pair: str, arr: Tuple[np.ndarray, ...], start: int, cooldown: int, c
     idxs = list(only) if only is not None else list(range(start, n))
     ctx = alerts.divergence_contexts(o, h, l, c, idxs, v)
     atr = calculate_atr_rma(h, l, c, int(BASE_CFG.ATR_SHORT))
+    ema = _ema(c, TREND_EMA)
+    br_base: Dict[str, float] = {}
+    for side, sgn in (("buy", 1.0), ("sell", -1.0)):
+        rs = [b[0] for b in (_bracket(o, h, l, c, i, sgn, cost) for i in range(start, n, BR_STEP)) if b is not None]
+        if rs:
+            br_base[side] = float(np.mean(rs))
     events: List[Dict[str, Any]] = []
     last: Dict[str, int] = {}
     seen = set()
@@ -172,6 +243,9 @@ def collect(pair: str, arr: Tuple[np.ndarray, ...], start: int, cooldown: int, c
         r = {hz: sgn * (c[i + hz] / c[i] - 1.0) * 100.0 - cost for hz in HORIZONS}
         fav = (h[i + 1:i + MAXH + 1].max() - c[i]) if sgn > 0 else (c[i] - l[i + 1:i + MAXH + 1].min())
         adv = (c[i] - l[i + 1:i + MAXH + 1].min()) if sgn > 0 else (h[i + 1:i + MAXH + 1].max() - c[i])
+        br = _bracket(o, h, l, c, i, sgn, cost)
+        e.update({"br_r": None if br is None else br[0], "br_out": None if br is None else br[1],
+                  "br_base": br_base.get(e["side"]), "cost": cost, "trend": _trend_tag(ema, c, i, sgn)})
         e.update({"ret": r, "edge": {hz: r[hz] - base.get((e["side"], hz), 0.0) for hz in HORIZONS},
                   "mfe": float(fav / atr[i]), "mae": float(adv / atr[i]), "session": _session(e["ts"])})
         out_events.append(e)
@@ -205,6 +279,20 @@ def _stat(rows: List[Dict[str, Any]]) -> str:
     cells.append(f"edge8 {ed.mean():+6.3f}%")
     cells.append(f"MFE {np.mean([r['mfe'] for r in rows]):4.2f} MAE {np.mean([r['mae'] for r in rows]):4.2f} ATR")
     return "  ".join(cells) + ("   <- anecdote" if n < 30 else "")
+
+
+def _stat_br(rows: List[Dict[str, Any]]) -> str:
+    rows = [r for r in rows if r.get("br_r") is not None]
+    n = len(rows)
+    if n == 0:
+        return "n=0"
+    x = np.array([r["br_r"] for r in rows])
+    se = x.std(ddof=1) / np.sqrt(n) if n > 1 else float("nan")
+    out = [r["br_out"] for r in rows]
+    base = np.mean([r["br_base"] for r in rows if r.get("br_base") is not None]) if any(r.get("br_base") is not None for r in rows) else float("nan")
+    return (f"n={n:<4d} win {100 * out.count('win') / n:3.0f}%  loss {100 * out.count('loss') / n:3.0f}%  "
+            f"timeout {100 * out.count('timeout') / n:3.0f}%  mean {x.mean():+6.3f}R (se {se:5.3f})  "
+            f"random {base:+6.3f}R  edge {x.mean() - base:+6.3f}R" + ("   <- anecdote" if n < 30 else ""))
 
 
 def _vol_flag(e: Dict[str, Any], ratio: float) -> Optional[bool]:
@@ -261,6 +349,34 @@ def report(events: List[Dict[str, Any]], arrs: Dict[str, Tuple[np.ndarray, ...]]
             cells.append(f"<={r}: +{len(pos)} {m(pos):+.3f}% / -{len(neg)} {m(neg):+.3f}%")
         p(f"  baseline {bl:3d}: " + " | ".join(cells) + (f"   [{bad} differ from live]" if bl == int(BASE_CFG.HIDDEN_DIV_VOL_BASELINE_BARS) and bad else ""))
     attach_volume(events, arrs, int(BASE_CFG.HIDDEN_DIV_VOL_BASELINE_BARS))
+    stop = float(BASE_CFG.OUTCOME_MAE_LOSS_PCT)
+    rr = float(BASE_CFG.OUTCOME_RR_TARGET)
+    cost_pct = float(events[0].get("cost", 0.18)) if events else 0.18
+    p(f"\n-- 6. the bot's outcome bracket: stop {stop}%, target {rr}R, {int(BASE_CFG.OUTCOME_LOOKAHEAD_CANDLES)} candles, "
+      f"fill {int(BASE_CFG.OUTCOME_FILL_DELAY_CANDLES)} candle(s) later (R after cost; 'random' = every {BR_STEP}th candle, same side) --")
+    p(f"  break-even win rate with no timeouts = {100 * (1 + cost_pct / stop) / (1 + rr):.0f}%")
+    br_rows = {
+        "all events": lambda e: True,
+        "buy": lambda e: e["side"] == "buy",
+        "sell": lambda e: e["side"] == "sell",
+        "PPO+RSI both (old 2-vote)": lambda e: e["ppo"] and e["rsi"],
+        "2 of 3 oscillators": lambda e: e["ppo"] + e["rsi"] + e["mom"] >= 2,
+        "all 3 oscillators": lambda e: e["ppo"] + e["rsi"] + e["mom"] == 3,
+        "volume read positive": lambda e: bool(e["vf"]),
+        "volume read negative": lambda e: e["vf"] is False,
+    }
+    for name, fn in br_rows.items():
+        p(f"  {name:26s} {_stat_br([e for e in events if fn(e)])}")
+    p("\n-- 7. with-trend vs counter-trend (15m EMA(200) proxy; fixed-horizon return and bracket) --")
+    for tag in ("with", "counter", "mixed"):
+        for side in ("buy", "sell", None):
+            rows = [e for e in events if e["trend"] == tag and (side is None or e["side"] == side)]
+            p(f"  {tag:7s} {side or 'both':5s} {_stat(rows)}")
+            p(f"  {'':13s} bracket {_stat_br(rows)}")
+    p("  with-trend and 2 of 3 oscillators:")
+    rows = [e for e in events if e["trend"] == "with" and e["ppo"] + e["rsi"] + e["mom"] >= 2]
+    p(f"  {_stat(rows)}")
+    p(f"  bracket {_stat_br(rows)}")
     return res
 
 
