@@ -48,7 +48,7 @@ from feedback import load_open_positions, poll_feedback, release_closed_auto_pos
 from alerts import (
     TelegramQueue, _eval_alerts, _apply_and_dispatch_alerts, escape_markdown_v2,
     DEDUP_STATS, reset_dedup_stats, DLQ_STATS, reset_dlq_stats, replay_telegram_dlq, format_dedup_summary,
-    send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch,
+    send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch, send_hidden_div_headsup,
     send_shadow_alert_notice,
 )
 from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key, is_smc_key
@@ -195,6 +195,7 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
     reversal_eligible = (
         (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
          or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT or cfg.ENABLE_FIB_REVERSAL_ALERT
+         or cfg.ENABLE_HIDDEN_DIV_ALERT
          or cfg.ENABLE_TRENDLINE_ALERTS)
         and (gr.buy_trend_common_relaxed or gr.sell_trend_common_relaxed
              or gr.early_trend_buy or gr.early_trend_sell)
@@ -377,6 +378,8 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
             await send_pullback_watch(context, gr, sdb, telegram_queue, logger_pair)
         if cfg.PBT_SEND_TRIGGER:
             await send_pullback_trigger(context, gr, sdb, telegram_queue, logger_pair)
+        if cfg.ENABLE_HIDDEN_DIV_ALERT:
+            await send_hidden_div_headsup(context, gr, sdb, telegram_queue, logger_pair)
         if cfg.REVERSAL_TRIGGER_MODE != "off":
             await send_reversal_trigger(context, gr, sdb, telegram_queue, logger_pair, raw_alerts)
         return await _apply_and_dispatch_alerts(

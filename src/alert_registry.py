@@ -66,6 +66,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("gaussian_cross_", "Confluence"),
     ("cirrus_cross_", "Confluence"),
     ("pullback_confirm_", "Pullback Trigger"),
+    ("hidden_div_", "Hidden Divergence"),
     ("elliott_", "Elliott Wave"),
     ("ema21_retest_", "21 EMA Retest"),
     ("vwap_retest_", "VWAP Retest"),
@@ -103,7 +104,7 @@ TOKEN_NAMES: Dict[str, str] = {
     "smc": "SMC", "eq": "EQ", "reject": "Rejection",
     "liq": "Liquidity", "sweep": "Sweep", "div": "Divergence", "poi": "POI", "tap": "Tap",
     "smt": "SMT", "bull": "BULL", "bear": "BEAR", "breaker": "Breaker", "retest": "Retest",
-    "mitigation": "Mitigation", "create": "Created", "candle": "Candle",
+    "mitigation": "Mitigation", "create": "Created", "candle": "Candle", "hidden": "Hidden",
 }
 
 def pretty_alert(key: str) -> str:
@@ -207,6 +208,9 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
 
     ("pullback_confirm_buy", BUY, "Pullback Trigger", "ENABLE_PULLBACK_CONFIRM_ALERT"),
     ("pullback_confirm_sell", SELL, "Pullback Trigger", "ENABLE_PULLBACK_CONFIRM_ALERT"),
+
+    ("hidden_div_buy", BUY, "Hidden Divergence", "ENABLE_HIDDEN_DIV_ALERT"),
+    ("hidden_div_sell", SELL, "Hidden Divergence", "ENABLE_HIDDEN_DIV_ALERT"),
 
     ("equilibrium_cross_up", BUY, "Pattern", "ENABLE_EQUILIBRIUM_CROSS"),
     ("equilibrium_cross_down", SELL, "Pattern", "ENABLE_EQUILIBRIUM_CROSS"),

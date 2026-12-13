@@ -2972,6 +2972,94 @@ def _hidden_divergence_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
     out["state"] = "active"
     return out
 
+def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
+    atr: np.ndarray, ppohist: np.ndarray, rsi: np.ndarray, i15: int, is_buy: bool, cfg_obj: BotConfig,
+    rev_fn: Optional[Callable[[int], Tuple[bool, bool]]] = None,
+    want_fresh: bool = True) -> Dict[str, Any]:
+    """Stateless three-step read of a hidden (continuation) divergence for the candle i15 that has just closed.
+
+    Returns {"info", "watch", "fresh", "confirmed"}:
+      info       the _hidden_divergence_state verdict for i15 (nothing below is filled unless state is "active")
+      watch      the divergence is in force and its second swing is at most HIDDEN_DIV_WATCH_MAX_AGE_BARS old
+                 (dict: j2_ts, age, sep, level = the level whose close beyond it voids the pattern, oscillators)
+      fresh      i15 itself is a TRIGGER candle: it closes after the second swing, within
+                 HIDDEN_DIV_TRIGGER_MAX_AGE_BARS of it, and is green (red for SELL) AND either closes beyond the
+                 previous opposite-colour candle's high (low) or is a strong reversal candle (rev_fn)
+      confirmed  a trigger candle t, 1..HIDDEN_DIV_CONFIRM_BARS candles before i15, whose level (its high for BUY,
+                 low for SELL) the green (red) candle i15 breaks (by close or by high, HIDDEN_DIV_BREAK_BY) while no
+                 close in between went beyond the trigger candle's far end. The caller applies the legacy common
+                 gate and the wick-or-reversal test to candle i15.
+    Everything is judged on closed candles <= i15, so a later run reaches the same verdict for the same candles."""
+    out: Dict[str, Any] = {"info": {}, "watch": None, "fresh": None, "confirmed": None}
+    info = _hidden_divergence_state(o, h, l, c, atr, ppohist, rsi, i15, is_buy, cfg_obj)
+    out["info"] = info
+    if info.get("status") != "ok" or info.get("state") != "active":
+        return out
+    age = int(info["j2_age"])
+    j2 = i15 - age
+    if j2 < 1 or i15 >= len(c):
+        return out
+    if is_buy:
+        oo, hh, ll, cc = o, h, l, c
+    else:
+        oo, hh, ll, cc = -o, -l, -h, -c
+    sign = 1.0 if is_buy else -1.0
+    void = float(info["level"])
+    max_age = int(cfg_obj.HIDDEN_DIV_TRIGGER_MAX_AGE_BARS)
+    if age <= int(cfg_obj.HIDDEN_DIV_WATCH_MAX_AGE_BARS):
+        out["watch"] = {
+            "is_buy": bool(is_buy), "idx": int(i15), "ts": int(ts[i15]), "j2_ts": int(ts[j2]), "age": age,
+            "sep": int(info.get("sep", 0)), "ppo_div": int(info.get("ppo_div", 0)), "rsi_div": int(info.get("rsi_div", 0)),
+            "level": void,
+        }
+
+    def _trigger_at(k: int) -> Optional[Dict[str, Any]]:
+        if k <= j2 or k < 1 or k - j2 > max_age or k >= len(c):
+            return None
+        vals = (oo[k], cc[k], hh[k], ll[k], oo[k - 1], cc[k - 1], hh[k - 1])
+        if not all(np.isfinite(v) for v in vals):
+            return None
+        if not cc[k] > oo[k]:
+            return None
+        kind = ""
+        if cc[k - 1] < oo[k - 1] and cc[k] > hh[k - 1]:
+            kind = "negates_prev"
+        elif rev_fn is not None:
+            rev_bull, rev_bear = rev_fn(k)
+            if bool(rev_bull if is_buy else rev_bear):
+                kind = "reversal_candle"
+        if not kind:
+            return None
+        return {
+            "is_buy": bool(is_buy), "idx": int(k), "ts": int(ts[k]), "j2_ts": int(ts[j2]), "kind": kind,
+            "level": float(sign * hh[k]), "stop_level": void, "trigger_far": float(sign * ll[k]),
+            "age": age, "ppo_div": int(info.get("ppo_div", 0)), "rsi_div": int(info.get("rsi_div", 0)),
+        }
+
+    if want_fresh:
+        out["fresh"] = _trigger_at(i15)
+    if not (np.isfinite(cc[i15]) and np.isfinite(oo[i15]) and np.isfinite(hh[i15])) or not cc[i15] > oo[i15]:
+        return out
+    by_high = str(cfg_obj.HIDDEN_DIV_BREAK_BY) == "high"
+    for back in range(1, int(cfg_obj.HIDDEN_DIV_CONFIRM_BARS) + 1):
+        t = i15 - back
+        trig = _trigger_at(t)
+        if trig is None:
+            continue
+        trig_hi, trig_lo = float(hh[t]), float(ll[t])
+        between = cc[t + 1:i15]
+        if len(between) and (not np.all(np.isfinite(between)) or float(np.min(between)) < trig_lo):
+            continue                                   # a close beyond the trigger candle's far end voids it
+        if cc[i15] < trig_lo:
+            continue
+        broke = (hh[i15] > trig_hi) if by_high else (cc[i15] > trig_hi)
+        if broke:
+            conf = dict(trig)
+            conf["bars_after"] = int(back)
+            out["confirmed"] = conf
+            break
+    return out
+
 def _exhaustion_risk(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
     atr: np.ndarray, ppohist: np.ndarray, rsi: np.ndarray, i15: int,
     is_buy: bool, cfg_obj: BotConfig) -> Tuple[int, Dict[str, Any]]:

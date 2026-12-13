@@ -70,7 +70,7 @@ import threshold_engine as engine
 from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict, validate_vwap_cross,
     validate_cloud_cross, validate_conversion_cross, validate_equilibrium_cross,
-    _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state, _hidden_divergence_state,
+    _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state, _hidden_divergence_state, _hidden_div_trigger_scan,
     calculate_ppo_numpy, calculate_smooth_rsi_numpy, calculate_atr_rma,
 )
 from threshold_engine import hash_config_state
@@ -981,6 +981,8 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"cirrus_cross_sell","title":"☁️🔴 Cirrus Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('cirrus_cross_reason') or 'Close crossed below the bottom Cirrus line'}","requires":["cirrus_cross"]},
     {"key":"pullback_confirm_buy","title":"↩️🟢 Pullback Trigger BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle high broken'}","requires":[]},
     {"key":"pullback_confirm_sell","title":"↩️🔴 Pullback Trigger SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle low broken'}","requires":[]},
+    {"key":"hidden_div_buy","title":"🔥🟢 Hidden Divergence BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("hidden_div_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('hidden_div_reason') or 'Hidden divergence: trigger candle high broken'}","requires":[]},
+    {"key":"hidden_div_sell","title":"🔥🔴 Hidden Divergence SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("hidden_div_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('hidden_div_reason') or 'Hidden divergence: trigger candle low broken'}","requires":[]},
     {"key":"equilibrium_cross_up","title":"⚖️🟢 Equilibrium Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Equilibrium {ctx.get('equilibrium_curr',0) or 0:.2f} | PPO {ppo.get('curr',0):.2f} RSI {rsi.get('curr',0):.1f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":[]},
     {"key":"equilibrium_cross_down","title":"⚖️🔴 Equilibrium Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Equilibrium {ctx.get('equilibrium_curr',0) or 0:.2f} | PPO {ppo.get('curr',0):.2f} RSI {rsi.get('curr',0):.1f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":[]},
 ]
@@ -1164,6 +1166,12 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
 
     # ── Pullback trigger confirmation ──
     for k, ok_key in ((AlertKey.PULLBACK_CONFIRM_BUY, "pullback_confirm_buy"), (AlertKey.PULLBACK_CONFIRM_SELL, "pullback_confirm_sell")):
+        rk = ALERT_KEYS.get(k)
+        if rk and conditional_states.get(rk, False) and not context.get(ok_key):
+            resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
+
+    # ── Hidden divergence continuation ──
+    for k, ok_key in ((AlertKey.HIDDEN_DIV_BUY, "hidden_div_buy"), (AlertKey.HIDDEN_DIV_SELL, "hidden_div_sell")):
         rk = ALERT_KEYS.get(k)
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
@@ -1650,6 +1658,9 @@ _SHADOW_REASON_TEXT = {
     "divergence_trigger_off": "divergence-flagged pullback trigger (switched off)",
     "pbt_confirm_gate": "pullback trigger broke, legacy gate refused",
     "pbt_confirm_wick": "pullback trigger broke, wick/reversal test failed",
+    "hidden_div_shadow": "hidden divergence alert (shadow, not delivered)",
+    "hidden_div_gate": "hidden divergence trigger broke, legacy gate refused",
+    "hidden_div_wick": "hidden divergence trigger broke, wick/reversal test failed",
     "confluence_gate": "confluence gate",
 }
 
@@ -2910,6 +2921,124 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
         queued += 1
     return queued
 
+async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger) -> int:
+    """WATCH and TRIGGER heads-ups for a hidden (continuation) divergence. Never an entry, never recorded.
+
+    WATCH    the hidden divergence has just been confirmed (second swing at most HIDDEN_DIV_WATCH_MAX_AGE_BARS old).
+    TRIGGER  the closed candle is the trigger candle off the second swing; the message names the level whose
+             break (the real alert hidden_div_buy / hidden_div_sell) is the entry, and the level that voids it.
+    One tier per pair, side and candle (TRIGGER beats WATCH), none when the real alert fires on this very candle.
+    HIDDEN_DIV_DELIVER false: nothing is queued, each tier is logged as a candidate event (hidden_div_shadow).
+    Same queue, claim, per-run cap, one-trade rule and regular-divergence veto as the pullback trigger heads-up;
+    flush_pullback_watch() sends the entries together after the real alerts."""
+    if not cfg.ENABLE_HIDDEN_DIV_ALERT or cfg.HIDDEN_DIV_MODE == "off" or cfg.DRY_RUN_MODE:
+        return 0
+    if not sdb or sdb.degraded:
+        return 0
+    if not (context.get("hid_scan_buy") or context.get("hid_scan_sell")):
+        return 0
+    deliver = bool(cfg.HIDDEN_DIV_DELIVER)
+    queued = 0
+    for side in ("buy", "sell"):
+        scan = context.get(f"hid_scan_{side}") or {}
+        watch, trig = scan.get("watch"), scan.get("fresh")
+        if not (watch or trig):
+            continue
+        j2_ts = int((trig or watch or {}).get("j2_ts", 0))
+        watch_key = f"hidwatch_{side}_{j2_ts}"
+        if context.get(f"hidden_div_{side}"):
+            # the real alert speaks on this candle: take the WATCH claim so a WATCH cannot follow it
+            await sdb.claim_recent_alert(gr.pair_name, watch_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC))
+            continue
+        if context.get("sell_trend_common_relaxed" if side == "buy" else "buy_trend_common_relaxed"):
+            continue            # the opposite trend is fully on: not a continuation setup
+        tier = ("trigger" if (trig and cfg.HIDDEN_DIV_SEND_TRIGGER)
+                else "watch" if (watch and cfg.HIDDEN_DIV_SEND_WATCH) else None)
+        if tier is None:
+            continue
+        pick = trig if tier == "trigger" else watch
+        assert pick is not None
+        _hd_key = f"hidden_div_{side}"
+        _dv_info = context.get(f"div_info_{side}")
+        _extra = {
+            "tier": tier, "j2_age": pick.get("age"), "ppo_div": pick.get("ppo_div"), "rsi_div": pick.get("rsi_div"),
+            "level": pick.get("level"), "kind": pick.get("kind"),
+            "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr)),
+        }
+        if cfg.DIV_VETO_MODE != "off" and divergence_would_block(_dv_info, _hd_key):
+            logger_pair.info(f"[{gr.pair_name}] hidden divergence {tier} {side.upper()} "
+                             + ("held back" if cfg.DIV_VETO_MODE == "live" else "would be held back (shadow)")
+                             + " by the regular-divergence veto")
+            await sdb.log_candidate_event(
+                gr.pair_name, f"hidden_div_{tier}", side, int(gr.ts_curr),
+                "divergence_pullback_veto" if cfg.DIV_VETO_MODE == "live" else "divergence_would_suppress", _extra)
+            if divergence_vetoes(context, _hd_key):
+                continue
+        if deliver and cfg.ENABLE_SINGLE_ACTIVE_TRADE and cfg.ENABLE_WIN_RATE_FILTER:
+            _open = await sdb.get_active_trade(gr.pair_name)
+            if _open:
+                _extra["open_key"] = _open.get("alert_key")
+                await sdb.log_candidate_event(gr.pair_name, f"hidden_div_{tier}", side, int(gr.ts_curr),
+                                              "hidden_div_suppressed_open_trade", _extra)
+                continue
+        if deliver and len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
+            break               # no claim taken, so the heads-up is offered again next run
+        dedup_key = f"hidtrig_{side}_{pick.get('ts')}" if tier == "trigger" else watch_key
+        claim = await sdb.claim_recent_alert(
+            gr.pair_name, dedup_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC))
+        if claim is not True:
+            continue
+        if tier == "trigger":
+            await sdb.claim_recent_alert(gr.pair_name, watch_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC))
+        if not deliver:
+            await sdb.log_candidate_event(gr.pair_name, f"hidden_div_{tier}", side, int(gr.ts_curr),
+                                          "hidden_div_shadow", _extra)
+            continue
+        is_buy = side == "buy"
+        word = "BUY" if is_buy else "SELL"
+        dot = "🔵" if is_buy else "🟣"
+        osc = "+".join(n for n, f in (("PPO", pick.get("ppo_div")), ("RSI", pick.get("rsi_div"))) if f) or "oscillator"
+        level_void = pick.get("level") if tier == "watch" else pick.get("stop_level")
+        div_txt = (f"Hidden {'bullish' if is_buy else 'bearish'} divergence ({osc}): price made a "
+                   f"{'higher low' if is_buy else 'lower high'} {pick.get('age')} candles ago while the indicator made a "
+                   f"{'lower low' if is_buy else 'higher high'}. The {'uptrend' if is_buy else 'downtrend'} may be resuming.")
+        n = int(cfg.HIDDEN_DIV_CONFIRM_BARS)
+        by_high = str(cfg.HIDDEN_DIV_BREAK_BY) == "high"
+        if tier == "watch":
+            lines = [
+                f"🔥{dot} {gr.pair_name} — {word} HIDDEN DIVERGENCE WATCH (heads-up, not an entry yet)",
+                div_txt,
+                f"Waits for a {'green' if is_buy else 'red'} trigger candle, then a break of its {'high' if is_buy else 'low'}. "
+                f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(float(level_void))}. Price {_format_price(gr.close_curr)}",
+            ]
+        else:
+            if pick.get("kind") == "negates_prev":
+                shape = ("closed above the previous red candle's high" if is_buy
+                         else "closed below the previous green candle's low")
+            else:
+                shape = "is a strong " + ("bullish" if is_buy else "bearish") + " reversal candle"
+            _lv = float(pick["level"])
+            lines = [
+                f"🔥{dot} {gr.pair_name} — {word} HIDDEN DIVERGENCE TRIGGER (heads-up, not an entry yet)",
+                div_txt + f" The trigger candle {shape}.",
+                f"Entry only if one of the next {n} candle{'s' if n > 1 else ''} "
+                + (f"{'trades above' if by_high else 'closes above'} {_fmt_level(_lv)}" if is_buy
+                   else f"{'trades below' if by_high else 'closes below'} {_fmt_level(_lv)}")
+                + " and passes the common-relaxed gate with a strong / low-wick candle.",
+                f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(float(level_void))}. Price {_format_price(gr.close_curr)}",
+            ]
+        if cfg.ENABLE_WIN_RATE_FILTER:
+            _cd_hit = await sdb.in_trade_cooldown(gr.pair_name, int(gr.ts_curr), direction=side)
+            if _cd_hit is not None:
+                lines.append(
+                    "⏸ Cooldown — recording paused until the "
+                    f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
+        _PULLBACK_WATCH_QUEUE.append(
+            (gr.pair_name, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines), side, int(gr.ts_curr))
+        )
+        queued += 1
+    return queued
+
 async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger, raw_alerts: Optional[List[Tuple[str, str, str]]] = None) -> int:
     """Early heads-up on the close of a TURN candle while a reversal setup (Strong Reversal, Fib Pivot
     Reversal, Order Block Reversal) is present on it (see _reversal_trigger_at and the 'rev_trigger_*'
@@ -3485,6 +3614,57 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     "why": str(_pb_why), "level": _pbc_raw.get("level"), "trigger_ts": _pbc_raw.get("ts"),
                     "bars_after": _pbc_raw.get("bars_after"),
                 }
+        hidden_div_buy, hidden_div_sell = False, False
+        hidden_div_reason: Optional[str] = None
+        hid_scan_buy: Optional[Dict[str, Any]] = None
+        hid_scan_sell: Optional[Dict[str, Any]] = None
+        hidden_div_blocked: Dict[str, Dict[str, Any]] = {}
+        if cfg.ENABLE_HIDDEN_DIV_ALERT and cfg.HIDDEN_DIV_MODE != "off" and gr.atr_short_arr is not None:
+            try:
+                _hs_ppohist = np.asarray(ppo, dtype=float) - np.asarray(ppo_signal, dtype=float)
+
+                def _hs_rev(_k: int) -> Tuple[bool, bool]:
+                    _b, _s, _n, _l = detect_reversal_candle_pattern_with_context(data_15m, int(_k))
+                    return bool(_b), bool(_s)
+
+                for _hs_buy, _hs_ok in ((True, buy_common_relaxed_wick), (False, sell_common_relaxed_wick)):
+                    _hs_side = "buy" if _hs_buy else "sell"
+                    _hs_scan = _hidden_div_trigger_scan(
+                        data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
+                        gr.atr_short_arr, _hs_ppohist, smooth_rsi, i15, _hs_buy, cfg, _hs_rev,
+                        want_fresh=bool(cfg.HIDDEN_DIV_SEND_TRIGGER))
+                    if _hs_buy:
+                        hid_scan_buy = _hs_scan
+                    else:
+                        hid_scan_sell = _hs_scan
+                    _hs_conf = _hs_scan.get("confirmed")
+                    if not _hs_conf:
+                        continue
+                    if _hs_ok:
+                        if _hs_buy:
+                            hidden_div_buy = True
+                        else:
+                            hidden_div_sell = True
+                        _hs_osc = "+".join(n for n, f in (("PPO", _hs_conf.get("ppo_div")), ("RSI", _hs_conf.get("rsi_div"))) if f)
+                        hidden_div_reason = (
+                            f"Hidden {'bullish' if _hs_buy else 'bearish'} divergence ({_hs_osc}, "
+                            f"{'higher low' if _hs_buy else 'lower high'} {_hs_conf.get('age')} candles old); trigger candle "
+                            f"{format_ist_time(_hs_conf['ts'], '%H:%M')} "
+                            f"({'closed beyond the previous opposite candle' if _hs_conf.get('kind') == 'negates_prev' else 'strong reversal candle'}); "
+                            f"its {'high' if _hs_buy else 'low'} {_fmt_level(_hs_conf['level'])} broken {_hs_conf.get('bars_after')} candle(s) later "
+                            f"(void beyond {_fmt_level(_hs_conf['stop_level'])})")
+                    else:
+                        _hs_why = "gate"
+                        try:
+                            _hs_why = legacy_common_wick_check(pair_name, data_15m, i15)[_hs_side][1] or "gate"
+                        except Exception as _hsw_err:
+                            logger_pair.debug(f"[{pair_name}] hidden divergence blocked-reason lookup failed: {_hsw_err}")
+                        hidden_div_blocked[_hs_side] = {"why": str(_hs_why), "level": _hs_conf.get("level"), "trigger_ts": _hs_conf.get("ts")}
+            except Exception as _hs_err:
+                logger_pair.warning(f"[{pair_name}] hidden divergence scan failed: {_hs_err}", exc_info=cfg.DEBUG_MODE)
+                hidden_div_buy = hidden_div_sell = False
+                hid_scan_buy = hid_scan_sell = None
+                hidden_div_blocked = {}
 
         fib_reversal_buy, fib_reversal_sell = False, False
         fib_reversal_reason = None
@@ -3616,6 +3796,10 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             "pullback_confirm_reason": pullback_confirm_reason,
             "pbt_trigger_buy": gr.pbt_trigger_buy, "pbt_trigger_sell": gr.pbt_trigger_sell,
             "pbt_confirm_blocked": pullback_confirm_blocked,
+            "hidden_div_buy": hidden_div_buy, "hidden_div_sell": hidden_div_sell,
+            "hidden_div_reason": hidden_div_reason,
+            "hid_scan_buy": hid_scan_buy, "hid_scan_sell": hid_scan_sell,
+            "hid_confirm_blocked": hidden_div_blocked,
         }
         context["pullback_state_buy"] = context["pullback_state_sell"] = "none"
         context["pullback_info_buy"] = context["pullback_info_sell"] = {}
@@ -3709,6 +3893,11 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             context.setdefault("pbt_blocked_wick_hits" if _pbb["why"] == "wick" else "pbt_blocked_gate_hits", []).append((
                 f"↩️{'🟢' if _pbs == 'buy' else '🔴'} Pullback Trigger {_pbs.upper()}",
                 f"Trigger level broken, entry blocked: {_pbb['why']}", f"pullback_confirm_{_pbs}"))
+        for _hss, _hsb in (context.get("hid_confirm_blocked") or {}).items():
+            context.setdefault("divergence_off_hits", {}).setdefault(
+                "hidden_div_wick" if _hsb["why"] == "wick" else "hidden_div_gate", []).append((
+                f"🔥{'🟢' if _hss == 'buy' else '🔴'} Hidden Divergence {_hss.upper()}",
+                f"Trigger level broken, entry blocked: {_hsb['why']}", f"hidden_div_{_hss}"))
         ppo_ctx = {"curr": ppo_curr, "prev": ppo_prev}
         ppo_sig_ctx = {"curr": ppo_sig_curr, "prev": ppo_sig_prev}
         rsi_ctx = {"curr": rsi_curr, "prev": rsi_prev, "ema_curr": rsi_ema_curr, "ema_prev": rsi_ema_prev}
@@ -3771,7 +3960,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         )
         raw_alerts: List[Tuple[str, str, str]] = []
 
-        # ── Registry for cross-based alerts (same pattern as _build_resets) ──
+        # ── Registry for cross-based alerts (same pattern as _build_resets) ─��
         _CROSS_HANDLERS: Dict[str, Dict[str, Any]] = {
             "vwap": {
                 "keys": {"vwap_up", "vwap_down"},
@@ -3830,8 +4019,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 gaussian_cross_exception = (alert_key == "gaussian_cross_buy" and gaussian_cross_buy)
                 cirrus_cross_exception = (alert_key == "cirrus_cross_buy" and cirrus_cross_buy)
                 pullback_confirm_exception = (alert_key == "pullback_confirm_buy" and pullback_confirm_buy)
+                hidden_div_exception = (alert_key == "hidden_div_buy" and hidden_div_buy)
                 fib_reversal_exception = (alert_key == "fib_reversal_buy" and fib_reversal_buy)
-                if not (is_valid_for_buy or reversal_bullish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or pullback_confirm_exception or fib_reversal_exception):
+                if not (is_valid_for_buy or reversal_bullish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or pullback_confirm_exception or hidden_div_exception or fib_reversal_exception):
                     if cfg.DEBUG_MODE:
                         logger_pair.debug(f"Skipping {alert_key}: not valid for buy (wick/body fail, no reversal pattern)")
                     continue
@@ -3850,8 +4040,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 gaussian_cross_exception = (alert_key == "gaussian_cross_sell" and gaussian_cross_sell)
                 cirrus_cross_exception = (alert_key == "cirrus_cross_sell" and cirrus_cross_sell)
                 pullback_confirm_exception = (alert_key == "pullback_confirm_sell" and pullback_confirm_sell)
+                hidden_div_exception = (alert_key == "hidden_div_sell" and hidden_div_sell)
                 fib_reversal_exception = (alert_key == "fib_reversal_sell" and fib_reversal_sell)
-                if not (is_valid_for_sell or reversal_bearish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or pullback_confirm_exception or fib_reversal_exception):
+                if not (is_valid_for_sell or reversal_bearish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or pullback_confirm_exception or hidden_div_exception or fib_reversal_exception):
                     if cfg.DEBUG_MODE:
                         logger_pair.debug(f"Skipping {alert_key}: not valid for sell (wick/body fail, no reversal pattern)")
                     continue
@@ -3990,6 +4181,14 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         logger_pair.debug(f"Skipping {alert_key}: {_dv_off} (divergence off-switch)")
                     if not _brain_disabled:
                         context.setdefault("divergence_off_hits", {}).setdefault(_dv_off, []).append(
+                            (def_.title, extra, def_.key)
+                        )
+                    continue
+                if alert_key.startswith("hidden_div_") and not cfg.HIDDEN_DIV_DELIVER:
+                    # Hidden-divergence alert in shadow: never sent, shadow-tracked at dispatch as
+                    # "hidden_div_shadow" so its results can be reviewed before it goes live.
+                    if not _brain_disabled:
+                        context.setdefault("divergence_off_hits", {}).setdefault("hidden_div_shadow", []).append(
                             (def_.title, extra, def_.key)
                         )
                     continue
