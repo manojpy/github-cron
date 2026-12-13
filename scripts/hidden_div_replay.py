@@ -38,7 +38,8 @@ Usage
 
 CSV columns (header required, any order, case-insensitive): time|timestamp|ts|t (seconds or
 milliseconds), open, high, low, close, volume. The pair name is the file name.
-Needs numpy and numba (the bot's requirements); --fetch also needs network.
+Needs numpy and numba (the bot's requirements); --fetch also needs network. A pair whose download fails is
+reported and skipped; the run stops only when nothing could be fetched.
 """
 from __future__ import annotations
 
@@ -47,6 +48,10 @@ import json
 import os
 import random
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -65,9 +70,53 @@ import elliott_replay as er  # noqa: E402  (candle loaders)
 from bot_config import cfg as BASE_CFG  # noqa: E402
 from indicators import _leg_volume, calculate_atr_rma  # noqa: E402
 
+INTERVAL = 900          # 15m candles
+FETCH_BLOCK = 1000      # candles per history request
 HORIZONS = (4, 8, 16)
 MAXH = max(HORIZONS)
 SESSIONS = (("Asia 00-08", 0, 8), ("Europe 08-16", 8, 16), ("US 16-24", 16, 24))
+
+
+def fetch_candles(symbol: str, days: int, api_base: str, resolution: str = "15") -> Tuple[np.ndarray, ...]:
+    """Delta chart-history endpoint exactly as the bot's fetcher calls it (resolution "15", symbol such as BTCUSD),
+    paged in FETCH_BLOCK-candle blocks. Only CLOSED candles are returned. Raises RuntimeError with the server's reply."""
+    end = int(time.time())
+    t0 = end - days * 86400
+    rows: Dict[int, Tuple[float, ...]] = {}
+    while t0 < end:
+        t1 = min(end, t0 + FETCH_BLOCK * INTERVAL)
+        q = urllib.parse.urlencode({"resolution": resolution, "symbol": symbol, "from": t0, "to": t1})
+        url = f"{api_base.rstrip('/')}/v2/chart/history?{q}"
+        req = urllib.request.Request(url, headers={"User-Agent": "hidden-div-replay/1.0", "Accept": "application/json"})
+        body = ""
+        for attempt in range(1, 4):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    body = r.read().decode("utf-8")
+                break
+            except urllib.error.HTTPError as e:
+                reply = e.read()[:300].decode("utf-8", "replace")
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(2.0 * attempt)
+                    continue
+                raise RuntimeError(f"{symbol}: HTTP {e.code} for {url} -> {reply}") from None
+            except urllib.error.URLError as e:
+                if attempt < 3:
+                    time.sleep(2.0 * attempt)
+                    continue
+                raise RuntimeError(f"{symbol}: cannot reach {url}: {e.reason}") from None
+        res = (json.loads(body).get("result") or {}) if body else {}
+        for ts, o, h, l, c, v in zip(res.get("t", []), res.get("o", []), res.get("h", []),
+                                     res.get("l", []), res.get("c", []), res.get("v", [])):
+            if int(ts) + INTERVAL <= end:
+                rows[int(ts)] = (float(o), float(h), float(l), float(c), float(v))
+        t0 = t1
+        time.sleep(0.25)
+    if not rows:
+        raise RuntimeError(f"{symbol}: the API returned no candles (check the symbol name and --resolution)")
+    keys = sorted(rows)
+    a = np.asarray([rows[k] for k in keys], dtype=np.float64).reshape(-1, 5)
+    return (np.asarray(keys, dtype=np.int64), a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4])
 
 
 def _session(ts: int) -> str:
@@ -241,6 +290,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--csv", nargs="*", default=[], help="candle CSV files, one per pair")
     ap.add_argument("--fetch", nargs="*", default=[], help="symbols to download (needs network)")
     ap.add_argument("--days", type=int, default=60)
+    ap.add_argument("--resolution", default="15", help="chart-history resolution; the bot sends 15 for 15m")
     ap.add_argument("--api-base", default=os.environ.get("DELTA_API_BASE", "https://api.india.delta.exchange"))
     ap.add_argument("--start", type=int, default=400, help="first candle index replayed (warm-up before it)")
     ap.add_argument("--cost", type=float, default=0.18, help="round-trip cost in percent")
@@ -253,8 +303,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     arrs: Dict[str, Tuple[np.ndarray, ...]] = {}
     for path in a.csv:
         arrs[os.path.splitext(os.path.basename(path))[0]] = er.load_csv(path)
+    failed: List[str] = []
     for sym in a.fetch:
-        arrs[sym.split(":")[-1]] = er.fetch_pair(sym, a.days, a.api_base)
+        try:
+            arrs[sym.split(":")[-1]] = fetch_candles(sym, a.days, a.api_base, a.resolution)
+        except (RuntimeError, ValueError) as e:
+            failed.append(sym)
+            print(f"FETCH FAILED {e}")
+    if a.fetch and not arrs:
+        raise SystemExit("no candles could be fetched, see the FETCH FAILED lines above")
     if not arrs:
         raise SystemExit("give --csv files and/or --fetch symbols")
     _use_cfg()
