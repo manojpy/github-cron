@@ -71,7 +71,7 @@ from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict, validate_vwap_cross,
     validate_cloud_cross, validate_conversion_cross, validate_equilibrium_cross,
     _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state, _hidden_divergence_state, _hidden_div_trigger_scan,
-    calculate_ppo_numpy, calculate_smooth_rsi_numpy, calculate_atr_rma,
+    calculate_ppo_numpy, calculate_smooth_rsi_numpy, calculate_atr_rma, calculate_momentum_oscillator_numpy,
 )
 from threshold_engine import hash_config_state
 from feature_store import FEATURE_SET_VERSION
@@ -2564,10 +2564,23 @@ def reversal_divergence_fields(context: Dict[str, Any], alert_key: str) -> Dict[
     info = r["info"]
     out: Dict[str, Any] = {"rdiv_support": int(r["verdict"] == "yes"), "rdiv_state": info.get("state", "none")}
     if "votes" in info:
-        out.update({"rdiv_ppo": info["ppo_div"], "rdiv_rsi": info["rsi_div"], "rdiv_age": info["j2_age"]})
+        out.update({"rdiv_ppo": info["ppo_div"], "rdiv_rsi": info["rsi_div"], "rdiv_mom": info.get("mom_div", 0),
+                    "rdiv_age": info["j2_age"]})
         if info.get("vol_ratio") is not None:
             out.update({"rdiv_vol_ratio": info["vol_ratio"], "rdiv_vol_clx": info.get("vol_clx")})
     return out
+
+def _div_momentum(h: Any, l: Any, c: Any) -> Optional[np.ndarray]:
+    """15m Momentum Oscillator (AlgoAlpha vf, the one the gates already use) for the divergence votes. None when no
+    divergence rule asks for it or anything fails (the vote is then simply absent)."""
+    if not (cfg.DIV_USE_MOMENTUM or cfg.HIDDEN_DIV_USE_MOMENTUM):
+        return None
+    try:
+        return np.asarray(calculate_momentum_oscillator_numpy(
+            np.asarray(h, dtype=float), np.asarray(l, dtype=float), np.asarray(c, dtype=float),
+            int(cfg.MOMENTUM_OSCILLATOR_LENGTH)), dtype=float)
+    except Exception:
+        return None
 
 def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int], v: Any = None) -> Dict[int, Dict[str, Any]]:
     """For the modules that run outside _eval_alerts (SMC, Elliott): {closed-candle index: {"div_info_buy": ...,
@@ -2580,17 +2593,18 @@ def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int], v: Any 
     try:
         oo, hh, ll, cc = (np.asarray(x, dtype=float) for x in (o, h, l, c))
         vv = np.asarray(v, dtype=float) if v is not None else None
+        mmv = _div_momentum(hh, ll, cc)
         ppo_a, ppo_s = calculate_ppo_numpy(cc, cfg.PPO_FAST, cfg.PPO_SLOW, cfg.PPO_SIGNAL)
         srsi, _srsi_ema = calculate_smooth_rsi_numpy(cc, cfg.SRSI_RSI_LEN, cfg.SRSI_KALMAN_LEN, cfg.SRSI_EMA_LEN)
         atr = calculate_atr_rma(hh, ll, cc, int(cfg.ATR_SHORT))
         hist = np.asarray(ppo_a, dtype=float) - np.asarray(ppo_s, dtype=float)
         out: Dict[int, Dict[str, Any]] = {}
         for i in sorted({int(x) for x in idxs}):
-            out[i] = {f"div_info_{side}": _divergence_pullback_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg, vv)
+            out[i] = {f"div_info_{side}": _divergence_pullback_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg, vv, mmv)
                       for side, is_buy in (("buy", True), ("sell", False))}
             if cfg.HIDDEN_DIV_MODE != "off":
                 for side, is_buy in (("buy", True), ("sell", False)):
-                    out[i][f"hid_info_{side}"] = _hidden_divergence_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg, vv)
+                    out[i][f"hid_info_{side}"] = _hidden_divergence_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg, vv, mmv)
         return out
     except Exception as exc:
         logger.warning(f"divergence state for SMC / Elliott failed (not blocking): {exc!r}")
@@ -2617,8 +2631,8 @@ def divergence_fields_from_info(info: Optional[Dict[str, Any]], alert_key: str, 
     if info.get("release"):
         out["div_release"] = info["release"]
     if "votes" in info:
-        out.update({"div_ppo": info["ppo_div"], "div_rsi": info["rsi_div"], "div_age": info["j2_age"],
-                    "div_struct": info.get("struct_break", 0)})
+        out.update({"div_ppo": info["ppo_div"], "div_rsi": info["rsi_div"], "div_mom": info.get("mom_div", 0),
+                    "div_age": info["j2_age"], "div_struct": info.get("struct_break", 0)})
         if info.get("vol_ratio") is not None:
             out.update({"div_vol_ratio": info["vol_ratio"], "div_vol_clx": info.get("vol_clx")})
     out["div_would_block"] = int(divergence_would_block(info, alert_key))
@@ -2634,7 +2648,7 @@ def hidden_divergence_fields(context: Dict[str, Any], direction: str) -> Dict[st
     if info.get("status") != "ok" or info.get("state") != "active":
         return {}
     out = {"hid_state": "active", "hid_ppo": info["ppo_div"], "hid_rsi": info["rsi_div"],
-           "hid_vol": info.get("vol_vote", 0), "hid_vol_div": info.get("vol_div", 0), "hid_age": info["j2_age"],
+           "hid_mom": info.get("mom_div", 0), "hid_vol": info.get("vol_vote", 0), "hid_vol_div": info.get("vol_div", 0), "hid_age": info["j2_age"],
            "hid_sep": info["sep"], "hid_break": info.get("break", 0)}
     if info.get("vol_ratio") is not None:
         out["hid_vol_ratio"] = info["vol_ratio"]
@@ -2649,7 +2663,7 @@ def hidden_divergence_line(context: Dict[str, Any], direction: str) -> Optional[
     if not f:
         return None
     is_buy = str(direction).lower() == "buy"
-    osc = "+".join(n for n, k in (("PPO", "hid_ppo"), ("RSI", "hid_rsi"), ("volume", "hid_vol")) if f.get(k))
+    osc = "+".join(n for n, k in (("PPO", "hid_ppo"), ("RSI", "hid_rsi"), ("momentum", "hid_mom"), ("volume", "hid_vol")) if f.get(k))
     _lvl = (context.get(f"hid_info_{'buy' if is_buy else 'sell'}") or {}).get("level")
     _void = (f", void on a close {'below' if is_buy else 'above'} {_fmt_level(_lvl)}"
              if isinstance(_lvl, (int, float)) and not isinstance(_lvl, bool) else "")
@@ -2683,7 +2697,7 @@ def _regular_divergence_line(context: Dict[str, Any], direction: str, keys: List
         _r = reversal_divergence_support(context, _k)
         if _r and _r["verdict"] == "yes":
             _i = _r["info"]
-            _osc = "+".join(n for n, f in (("PPO", _i.get("ppo_div")), ("RSI", _i.get("rsi_div"))) if f)
+            _osc = "+".join(n for n, f in (("PPO", _i.get("ppo_div")), ("RSI", _i.get("rsi_div")), ("momentum", _i.get("mom_div"))) if f)
             return (f"{'↗' if direction == 'buy' else '↘'} Divergence support: "
                     f"{'bullish' if direction == 'buy' else 'bearish'} {_osc} divergence {_i.get('j2_age')} candles ago")
     _rev_only = bool(cfg.DIV_WARN_ON_REVERSALS) and not any(_div_applies(k) for k in keys) \
@@ -2697,7 +2711,7 @@ def _regular_divergence_line(context: Dict[str, Any], direction: str, keys: List
             or int(info.get("votes", 0)) < int(cfg.DIV_VETO_SHOW_MIN_VOTES):
         return None
     kind = "bearish" if side == "buy" else "bullish"
-    osc = "+".join(n for n, f in (("PPO", info.get("ppo_div")), ("RSI", info.get("rsi_div"))) if f)
+    osc = "+".join(n for n, f in (("PPO", info.get("ppo_div")), ("RSI", info.get("rsi_div")), ("momentum", info.get("mom_div"))) if f)
     tail = ("structure break pending" if info.get("state") == "pending"
             else "not blocked (shadow)" if cfg.DIV_VETO_MODE == "shadow" else "not blocked")
     if _rev_only:
@@ -2971,7 +2985,7 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
         _dv_info = context.get(f"div_info_{side}")
         _extra = {
             "tier": tier, "j2_age": pick.get("age"), "ppo_div": pick.get("ppo_div"), "rsi_div": pick.get("rsi_div"),
-            "vol_div": pick.get("vol_div"), "vol_ratio": pick.get("vol_ratio"),
+            "mom_div": pick.get("mom_div"), "vol_div": pick.get("vol_div"), "vol_ratio": pick.get("vol_ratio"),
             "level": pick.get("level"), "kind": pick.get("kind"),
             "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr)),
         }
@@ -3007,7 +3021,7 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
         is_buy = side == "buy"
         word = "BUY" if is_buy else "SELL"
         dot = "🔵" if is_buy else "🟣"
-        osc = "+".join(n for n, f in (("PPO", pick.get("ppo_div")), ("RSI", pick.get("rsi_div")),
+        osc = "+".join(n for n, f in (("PPO", pick.get("ppo_div")), ("RSI", pick.get("rsi_div")), ("momentum", pick.get("mom_div")),
                                       ("volume", pick.get("vol_vote"))) if f) or "oscillator"
         level_void = pick.get("level") if tier == "watch" else pick.get("stop_level")
         div_txt = (f"Hidden {'bullish' if is_buy else 'bearish'} divergence ({osc}): price made a "
@@ -3643,7 +3657,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     _hs_scan = _hidden_div_trigger_scan(
                         data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
                         gr.atr_short_arr, _hs_ppohist, smooth_rsi, i15, _hs_buy, cfg, _hs_rev,
-                        want_fresh=bool(cfg.HIDDEN_DIV_SEND_TRIGGER), vol=data_15m.volume)
+                        want_fresh=bool(cfg.HIDDEN_DIV_SEND_TRIGGER), vol=data_15m.volume,
+                        mom=_div_momentum(data_15m.high, data_15m.low, data_15m.close))
                     if _hs_buy:
                         hid_scan_buy = _hs_scan
                     else:
@@ -3656,7 +3671,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                             hidden_div_buy = True
                         else:
                             hidden_div_sell = True
-                        _hs_osc = "+".join(n for n, f in (("PPO", _hs_conf.get("ppo_div")), ("RSI", _hs_conf.get("rsi_div")),
+                        _hs_osc = "+".join(n for n, f in (("PPO", _hs_conf.get("ppo_div")), ("RSI", _hs_conf.get("rsi_div")), ("momentum", _hs_conf.get("mom_div")),
                                                           ("volume", _hs_conf.get("vol_vote"))) if f)
                         hidden_div_reason = (
                             f"Hidden {'bullish' if _hs_buy else 'bearish'} divergence ({_hs_osc}, "
@@ -3854,6 +3869,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     context[f"div_info_{_side}"] = _divergence_pullback_state(
                         data_15m.open, data_15m.high, data_15m.low, data_15m.close,
                         gr.atr_short_arr, _dv_ppohist, smooth_rsi, i15, _is_buy, cfg, data_15m.volume,
+                        _div_momentum(data_15m.high, data_15m.low, data_15m.close),
                     )
                 _DIV_STATE[pair_name] = (int(gr.ts_curr), {"buy": context["div_info_buy"], "sell": context["div_info_sell"]})
             except Exception as _dv_err:
@@ -3866,6 +3882,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     context[f"hid_info_{_side}"] = _hidden_divergence_state(
                         data_15m.open, data_15m.high, data_15m.low, data_15m.close,
                         gr.atr_short_arr, _hd_ppohist, smooth_rsi, i15, _is_buy, cfg, data_15m.volume,
+                        _div_momentum(data_15m.high, data_15m.low, data_15m.close),
                     )
             except Exception as _hd_err:
                 logger_pair.warning(f"[{pair_name}] hidden divergence state failed: {_hd_err}", exc_info=cfg.DEBUG_MODE)
@@ -5086,7 +5103,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             else:
                                 pass
 
-                        # ── ML-EV shadow / hard qualification ─
+                        # ���─ ML-EV shadow / hard qualification ─
                         if (
                             (getattr(cfg, "ENABLE_ML_EV_SHADOW", False)
                              or getattr(cfg, "ENABLE_ML_EV_GATE", False))
