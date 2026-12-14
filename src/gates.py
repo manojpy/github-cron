@@ -18,7 +18,7 @@ from indicators import (
     calculate_gate_indicators_numpy, get_atr_percentile, get_adx_percentile,
     get_volume_percentile, get_adaptive_rvol_threshold,
     _order_block_gate_reason,
-    _oi_funding_gate_reason, get_adaptive_adx_threshold_smoothed, _get_smoothed_pctl,
+    _oi_funding_gate_reason, _get_smoothed_pctl,
     _choch_gate_reason, _trendline_events, calculate_smc_equilibrium,
     _pullback_trigger_scan, _reversal_trigger_at,
 )
@@ -910,7 +910,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
         gaussian_gate_ok_sell = cloud_down
 
         adx_val = adx_arr[i15] if not np.isnan(adx_arr[i15]) else 0.0
-        adx_adaptive_threshold = get_adaptive_adx_threshold_smoothed(adx_arr, i15, cfg)
+        adx_adaptive_threshold = float(cfg.ADX_MIN_THRESHOLD)   # static; field name kept so stored rows / Brain features stay comparable
         adx_raw_check = adx_val >= adx_adaptive_threshold
         adx_ok = adx_raw_check if cfg.ENABLE_ADX_FILTER else True
         adx_bypass_ok = adx_raw_check
