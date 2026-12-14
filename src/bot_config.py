@@ -675,7 +675,9 @@ class BotConfig(BaseModel):
     ADAPTIVE_MULT_VOLATILE: float = Field(default=1.4, ge=0.5, le=3.0)
     ADX_DI_LENGTH: int = Field(default=14, ge=5, le=30)
     ADX_SMOOTHING_LENGTH: int = Field(default=14, ge=5, le=30)
-    ADX_ADAPTIVE_TARGET_PCTL: float = Field(default=60.0, ge=1.0, le=99.0, description="ADX threshold = this percentile of the pair's own trailing ADX history")
+    ADX_ADAPTIVE_ENABLED: bool = Field(default=False, description="False = one static ADX gate threshold (ADX_STATIC_THRESHOLD) for every pair, from the first candle. True = per-pair adaptive threshold at ADX_ADAPTIVE_TARGET_PCTL of the pair's own trailing ADX history (also needs ATR_ADAPTIVE_ENABLED=True; warm-up uses ADX_ADAPTIVE_FALLBACK)")
+    ADX_STATIC_THRESHOLD: float = Field(default=18.0, ge=5.0, le=50.0, description="Static ADX gate threshold used when ADX_ADAPTIVE_ENABLED=False: adx_ok = ADX >= this value, same number for all pairs")
+    ADX_ADAPTIVE_TARGET_PCTL: float = Field(default=60.0, ge=1.0, le=99.0, description="Adaptive-mode only (ADX_ADAPTIVE_ENABLED=True): ADX threshold = this percentile of the pair's own trailing ADX history")
     ENABLE_ADX_STRENGTH_VOTE: bool = Field(default=False, description="Confluence vote: ADX in top ADX_STRENGTH_PCTL of its own history  a stricter secondary bar on top of the existing adx_ok gate, not a duplicate of it")
     ADX_STRENGTH_PCTL: float = Field(default=80.0, ge=1.0, le=99.0, description="Percentile threshold for the adx_strength confluence vote. Should be set meaningfully above ADX_ADAPTIVE_TARGET_PCTL so this vote and the base 'adx' vote aren't answering the same question")
     ENABLE_ATR_PCTL_VOTE: bool = Field(default=False, description="Confluence vote: current volatility (ATR) in top ATR_PCTL_VOTE_MIN of its own history — a volatility-regime check, distinct from the existing rvol vote which checks short/long ATR expansion trend")
@@ -685,7 +687,7 @@ class BotConfig(BaseModel):
     VOLUME_PCTL_LOOKBACK: int = Field(default=96, ge=20, le=500, description="Rolling window (in 15m candles) for volume percentile ranking")
     VOLUME_PCTL_MIN_HISTORY: int = Field(default=50, ge=10, le=400, description="Min warm-up samples before volume percentile activates; fails open (vote excluded) until then")
     ADX_ADAPTIVE_BAND_WIDTH: float = Field(default=0.0, ge=0.0, le=40.0)
-    ADX_ADAPTIVE_FALLBACK: float = Field(default=18.0, ge=5.0, le=50.0, description="ADX threshold used during warm-up or when ATR_ADAPTIVE_ENABLED=False")
+    ADX_ADAPTIVE_FALLBACK: float = Field(default=18.0, ge=5.0, le=50.0, description="Adaptive-mode only (ADX_ADAPTIVE_ENABLED=True): ADX threshold during warm-up or when ATR_ADAPTIVE_ENABLED=False. Ignored in static mode — ADX_STATIC_THRESHOLD applies instead")
     MAX_CANDLE_STALENESS_SEC: int = Field(default=1200, ge=600, le=3600)  # Max candle age in seconds (10-60 min)
     LAST_CANDLE_STALE_AFTER_SEC: int = Field(default=2700, ge=900, le=86400, description="Run summary flags a pair as STALE when its last successfully evaluated 15m candle opened more than this many seconds ago (default 2700 = 3 candles).")
     RATE_LIMIT_PER_MINUTE: int = Field(default=400, ge=90, le=600)
@@ -917,7 +919,8 @@ class BotConfig(BaseModel):
                 f'VOLUME_PCTL_MIN_HISTORY ({self.VOLUME_PCTL_MIN_HISTORY}) must be < '
                 f'VOLUME_PCTL_LOOKBACK ({self.VOLUME_PCTL_LOOKBACK})'
             )
-        if self.ENABLE_ADX_STRENGTH_VOTE and self.ADX_STRENGTH_PCTL <= self.ADX_ADAPTIVE_TARGET_PCTL:
+        if (self.ENABLE_ADX_STRENGTH_VOTE and self.ADX_ADAPTIVE_ENABLED
+                and self.ADX_STRENGTH_PCTL <= self.ADX_ADAPTIVE_TARGET_PCTL):
             raise ValueError(
                 f'ADX_STRENGTH_PCTL ({self.ADX_STRENGTH_PCTL}) should be > '
                 f'ADX_ADAPTIVE_TARGET_PCTL ({self.ADX_ADAPTIVE_TARGET_PCTL}), otherwise the '
@@ -928,7 +931,7 @@ class BotConfig(BaseModel):
                 f'ADAPTIVE_MULT_CALM ({self.ADAPTIVE_MULT_CALM}) must be < '
                 f'ADAPTIVE_MULT_VOLATILE ({self.ADAPTIVE_MULT_VOLATILE})'
             )
-        if self.ADX_ADAPTIVE_BAND_WIDTH > 0:
+        if self.ADX_ADAPTIVE_ENABLED and self.ADX_ADAPTIVE_BAND_WIDTH > 0:
             lo = self.ADX_ADAPTIVE_TARGET_PCTL - self.ADX_ADAPTIVE_BAND_WIDTH / 2.0
             hi = self.ADX_ADAPTIVE_TARGET_PCTL + self.ADX_ADAPTIVE_BAND_WIDTH / 2.0
             if lo < 1.0 or hi > 99.0:

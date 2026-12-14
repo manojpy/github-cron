@@ -2400,13 +2400,15 @@ _adx_thresh_cache: "OrderedDict[tuple, float]" = OrderedDict()
 _ADX_CACHE_MISS = object()
 
 def get_adaptive_adx_threshold(adx_arr: np.ndarray, i15: int, cfg: BotConfig) -> float:
-    """Self-referential: ADX threshold = the value at cfg.ADX_ADAPTIVE_TARGET_PCTL of
-    this pair's own trailing ADX history — so each pair gets its own baseline instead
-    of one fixed number for all ~30 pairs. Falls back to ADX_ADAPTIVE_FALLBACK when
-    ATR_ADAPTIVE_ENABLED=False or there isn't enough history yet."""
+    """ADX gate threshold. ADX_ADAPTIVE_ENABLED=False (default): one static number
+    (ADX_STATIC_THRESHOLD) for every pair, no warm-up. True: self-referential — the
+    value at cfg.ADX_ADAPTIVE_TARGET_PCTL of this pair's own trailing ADX history,
+    falling back to ADX_ADAPTIVE_FALLBACK when ATR_ADAPTIVE_ENABLED=False or there
+    isn't enough history yet."""
+    if not cfg.ADX_ADAPTIVE_ENABLED:
+        return cfg.ADX_STATIC_THRESHOLD
     if not cfg.ATR_ADAPTIVE_ENABLED:
         return cfg.ADX_ADAPTIVE_FALLBACK
-
     lookback = cfg.ATR_PCTL_LOOKBACK
     start = i15 - lookback
     if start < 0:
@@ -2445,6 +2447,8 @@ def get_adaptive_adx_threshold(adx_arr: np.ndarray, i15: int, cfg: BotConfig) ->
     return result
 
 def get_adaptive_adx_threshold_smoothed(adx_arr: np.ndarray, i15: int, cfg: BotConfig, ema_period: int = 5) -> float:
+    if not cfg.ADX_ADAPTIVE_ENABLED:
+        return cfg.ADX_STATIC_THRESHOLD  # static: no percentile window, no EMA, no warm-up
     required_depth = cfg.ATR_PCTL_LOOKBACK + ema_period
     if i15 < required_depth:
         return get_adaptive_adx_threshold(adx_arr, i15, cfg)  # unsmoothed fallback

@@ -100,7 +100,7 @@ async def _execute_pipeline(pipe: Any) -> Any:
     return await result
 
 # Signal-time features kept on a candidate row, so that a skipped signal can later be
-# explained: trend strength (adx_val against its adaptive threshold), volatility and
+# explained: trend strength (adx_val against its configured threshold — static or adaptive), volatility and
 # volume rank (atr_pctl, volume_pctl, adx_pctl), oscillator state, cloud position and
 # the cloud / trend votes. The same names the shadow and live feature dicts already use.
 _CAND_SNAP_KEYS: Tuple[str, ...] = (
