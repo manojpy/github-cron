@@ -1792,8 +1792,8 @@ async def run_once() -> Optional[bool]:
     )
     if cfg.ENABLE_CPR:
         logger_run.info(
-            f"CPR gate active | threshold={cfg.CPR_THRESHOLD_PCT} | "
-            f"wide CPR requires move_from_prev_close (see CPR_THRESHOLD_PCT/adaptive)"
+            f"CPR gate active | narrow below {cfg.CPR_THRESHOLD_PCT * 100:.2f}% of prev close | "
+            f"wide CPR requires a move of at least {cfg.CPR_WIDE_MIN_MOVE_PCT:.2f}% from prev close"
         )
     else:
         logger_run.debug("CPR gate disabled")

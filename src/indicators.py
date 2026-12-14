@@ -2464,9 +2464,6 @@ def get_adaptive_threshold(atr_long_arr, i15, cfg, calm_attr: str, volatile_attr
         pctl = _get_smoothed_pctl(atr_long_arr, i15, cfg)
     return _scale_by_pctl(pctl, getattr(cfg, calm_attr), getattr(cfg, volatile_attr))
 
-def get_adaptive_cpr_threshold(atr_long_arr, i15, cfg, pctl: Optional[float] = None) -> float:
-    return get_adaptive_threshold(atr_long_arr, i15, cfg, "CPR_ADAPTIVE_CALM", "CPR_ADAPTIVE_VOLATILE", pctl=pctl)
-
 def _validate_atr_arrays(atr_short: np.ndarray, atr_long: np.ndarray, expected_len: int) -> Tuple[bool, Optional[str]]:
     if atr_short is None or atr_long is None:
         return False, "ATR arrays are None"

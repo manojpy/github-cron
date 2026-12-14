@@ -38,8 +38,6 @@ class BotConfig(BaseModel):
     RMA_50_PERIOD: int = Field(default=50, ge=10, le=200, description="RMA 50 period")
     RMA_200_PERIOD: int = Field(default=200, ge=50, le=500, description="RMA 200 period")
     VOLUME_EMA_LENGTH: int = Field(default=20, ge=2, le=100, description="EMA period for 15m volume, used as wide-CPR confirmation (candle volume > EMA)")
-    CPR_ADAPTIVE_CALM: float = Field(default=1.0, ge=0.1, le=20.0, description="Min % move from prev close for wide-CPR bypass, calm regime")
-    CPR_ADAPTIVE_VOLATILE: float = Field(default=3.5, ge=0.1, le=20.0, description="Min % move from prev close for wide-CPR bypass, volatile regime") 
     ENABLE_PPO_ALERTS: bool = Field(default=True, description="Master switch for PPO cross alerts: signal-line cross, zero-line cross, adaptive-threshold cross (6 alert types)")
     ENABLE_PPOHIST_ALERT: bool = Field(default=True, description="Enable PPO Histogram Reversal alerts (ppohist_buy/sell). Independent of ENABLE_PPO_GATE, which drives the unrelated PPO trend-gate/confluence logic")   
     ENABLE_RSI_ALERTS: bool = Field(default=True, description="Master switch for RSI cross alerts: EMA5 cross, adaptive-threshold cross (4 alert types). Independent of RSI_GUARD_ENABLED, which is an unrelated trend gate")
@@ -83,7 +81,8 @@ class BotConfig(BaseModel):
     ENABLE_VWAP_CROSS_ALERT: bool = Field(default=True, description="Legacy VWAP cross alerts (vwap_up / vwap_down). Retired in favour of the VWAP breakout-retest alert (VWAP_RETEST_ENABLED) when False. Does not affect the VWAP indicator or its use in confluence (ENABLE_VWAP).")
     ENABLE_PIVOT: bool = Field(default=True)
     ENABLE_CPR: bool = Field(default=False)
-    CPR_THRESHOLD_PCT: float = Field(default=0.010, ge=0.001, le=0.10)
+    CPR_THRESHOLD_PCT: float = Field(default=0.010, ge=0.001, le=0.10, description="Narrow-CPR limit as a FRACTION of the previous day's close (0.010 = 1%): CPR width below this is narrow and passes")
+    CPR_WIDE_MIN_MOVE_PCT: float = Field(default=2.0, ge=0.1, le=20.0, description="Wide CPR only: the close must be at least this many PERCENT away from the previous day's close (static, 2.0 = 2%). If the daily candle is not ready the CPR gate fails closed")
     CPR_MOMENTUM_BODY_RATIO_MIN: float = Field(default=0.50, ge=0.0, le=1.0, description="Min |close-open|/range for candle-body-conviction momentum vote")
     PIVOT_LOOKBACK_PERIOD: int = 15
     FAIL_ON_REDIS_DOWN: bool = False
@@ -928,11 +927,6 @@ class BotConfig(BaseModel):
             raise ValueError(
                 f'ADAPTIVE_MULT_CALM ({self.ADAPTIVE_MULT_CALM}) must be < '
                 f'ADAPTIVE_MULT_VOLATILE ({self.ADAPTIVE_MULT_VOLATILE})'
-            )
-        if self.CPR_ADAPTIVE_CALM >= self.CPR_ADAPTIVE_VOLATILE:
-            raise ValueError(
-                f'CPR_ADAPTIVE_CALM ({self.CPR_ADAPTIVE_CALM}) must be < '
-                f'CPR_ADAPTIVE_VOLATILE ({self.CPR_ADAPTIVE_VOLATILE})'
             )
         if self.ADX_ADAPTIVE_BAND_WIDTH > 0:
             lo = self.ADX_ADAPTIVE_TARGET_PCTL - self.ADX_ADAPTIVE_BAND_WIDTH / 2.0

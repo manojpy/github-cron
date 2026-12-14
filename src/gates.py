@@ -17,7 +17,7 @@ from state import RedisStateStore, _blanket_reset_pair
 from indicators import (
     calculate_gate_indicators_numpy, get_atr_percentile, get_adx_percentile,
     get_volume_percentile, get_adaptive_rvol_threshold,
-    get_adaptive_cpr_threshold, _order_block_gate_reason,
+    _order_block_gate_reason,
     _oi_funding_gate_reason, get_adaptive_adx_threshold_smoothed, _get_smoothed_pctl,
     _choch_gate_reason, _trendline_events, calculate_smc_equilibrium,
     _pullback_trigger_scan, _reversal_trigger_at,
@@ -236,7 +236,7 @@ class GateResult:
     # -- CPR --
     cpr_ok: bool; nr_cpr: float
     effective_cpr_ok: bool
-    cpr_adaptive_min_pct_move: float
+    cpr_min_pct_move: float
     move_from_prev_close_ok: bool
 
     # -- final gate decision --
@@ -924,8 +924,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
         atr_ratio = (atr_short_val / atr_long_val) if atr_ratio_valid else float('nan')
         shared_smoothed_pctl = _get_smoothed_pctl(atr_long_arr, i15, cfg)
         adaptive_threshold = get_adaptive_rvol_threshold(atr_long_arr, i15, cfg, pctl=shared_smoothed_pctl)
-        cpr_adaptive_min_pct_move = get_adaptive_cpr_threshold(atr_long_arr, i15, cfg, pctl=shared_smoothed_pctl)
-
+        cpr_min_pct_move = float(cfg.CPR_WIDE_MIN_MOVE_PCT)
         volume_curr = data_15m.volume[i15]
         volume_ema_curr = volume_ema_arr[i15]
         if not np.isnan(volume_curr) and not np.isnan(volume_ema_curr) and volume_ema_curr > 1e-9:
@@ -991,7 +990,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
 
         if not np.isnan(prev_day_close) and prev_day_close > 0:
             pct_move_from_prev_close = abs(close_curr - prev_day_close) / prev_day_close * 100.0
-            move_from_prev_close_ok = pct_move_from_prev_close >= cpr_adaptive_min_pct_move
+            move_from_prev_close_ok = pct_move_from_prev_close >= cpr_min_pct_move
         else:
             pct_move_from_prev_close = float('nan')
             move_from_prev_close_ok = False
@@ -1698,7 +1697,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             atr_pctl=atr_pctl, atr_pctl_ok=atr_pctl_ok,
             volume_pctl=volume_pctl, volume_pctl_ok=volume_pctl_ok,
             cpr_ok=cpr_ok, nr_cpr=nr_cpr, effective_cpr_ok=effective_cpr_ok,
-            cpr_adaptive_min_pct_move=cpr_adaptive_min_pct_move, move_from_prev_close_ok=move_from_prev_close_ok,
+            cpr_min_pct_move=cpr_min_pct_move, move_from_prev_close_ok=move_from_prev_close_ok,
             buy_common=buy_common, sell_common=sell_common,
             buy_trend_common=buy_trend_common, sell_trend_common=sell_trend_common,
             buy_trend_common_relaxed=buy_trend_common_relaxed, sell_trend_common_relaxed=sell_trend_common_relaxed,

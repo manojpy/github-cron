@@ -3365,7 +3365,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
     adx_adaptive_threshold = gr.adx_adaptive_threshold
     momentum_count = gr.momentum_count
     effective_cpr_ok = gr.effective_cpr_ok
-    cpr_adaptive_min_pct_move = gr.cpr_adaptive_min_pct_move
+    cpr_min_pct_move = gr.cpr_min_pct_move
     move_from_prev_close_ok = gr.move_from_prev_close_ok
     buy_common, sell_common = gr.buy_common, gr.sell_common
     buy_trend_common, sell_trend_common = gr.buy_trend_common, gr.sell_trend_common
@@ -3796,7 +3796,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             "cpr_ok": effective_cpr_ok,
             "momentum_count": momentum_count,
             "move_from_prev_close_ok": move_from_prev_close_ok, 
-            "cpr_adaptive_min_pct_move": cpr_adaptive_min_pct_move,
+            "cpr_min_pct_move": cpr_min_pct_move,
             "ob_gate_ok_buy": ob_gate_ok_buy, "ob_gate_ok_sell": ob_gate_ok_sell,
             "ob_gate_reason": ob_gate_reason,
             "strong_reversal_buy": strong_reversal_buy, "strong_reversal_sell": strong_reversal_sell,
