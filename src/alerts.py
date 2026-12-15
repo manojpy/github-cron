@@ -2979,14 +2979,31 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
                 else "watch" if (watch and cfg.HIDDEN_DIV_SEND_WATCH) else None)
         if tier is None:
             continue
+
         pick = trig if tier == "trigger" else watch
         assert pick is not None
+        # A TRIGGER heads-up may only describe a candle that closed in the alert's
+        # direction (green for BUY, red for SELL). _trigger_at() already enforces this;
+        # here it is a fail-closed backstop, checked BEFORE any dedup claim is taken.
+        if tier == "trigger" and gr.data_15m is not None:
+            _k = int(pick["idx"])
+            if 0 <= _k < len(gr.data_15m):
+                _o = float(gr.data_15m.open[_k])
+                _c = float(gr.data_15m.close[_k])
+                if not ((_c > _o) if side == "buy" else (_c < _o)):
+                    logger_pair.error(
+                        f"[{gr.pair_name}] hidden divergence TRIGGER on a non-"
+                        f"{'green' if side == 'buy' else 'red'} candle "
+                        f"(idx {_k}, O={_o:.8g} C={_c:.8g}) - suppressed"
+                    )
+                    continue
         _hd_key = f"hidden_div_{side}"
         _dv_info = context.get(f"div_info_{side}")
         _extra = {
             "tier": tier, "j2_age": pick.get("age"), "ppo_div": pick.get("ppo_div"), "rsi_div": pick.get("rsi_div"),
-            "mom_div": pick.get("mom_div"), "vol_div": pick.get("vol_div"), "vol_ratio": pick.get("vol_ratio"),
-            "level": pick.get("level"), "kind": pick.get("kind"),
+            "mom_div": pick.get("mom_div"), "vol_div": pick.get("vol_div"), "vol_vote": pick.get("vol_vote"),
+            "vol_ratio": pick.get("vol_ratio"),
+            "level": pick.get("level"), "kind": pick.get("kind"), "trigger_ts": pick.get("ts"),
             "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr)),
         }
         if cfg.DIV_VETO_MODE != "off" and divergence_would_block(_dv_info, _hd_key):
@@ -3043,9 +3060,20 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
             else:
                 shape = "is a strong " + ("bullish" if is_buy else "bearish") + " reversal candle"
             _lv = float(pick["level"])
+            _trig_line = ""
+            _k = int(pick["idx"])
+            if gr.data_15m is not None and 0 <= _k < len(gr.data_15m):
+                _ts_k = int(gr.data_15m.ts[_k])
+                _trig_line = (
+                    f"Trigger candle {format_ist_time(_ts_k, '%H:%M')}-"
+                    f"{format_ist_time(_ts_k + 900, '%H:%M IST')} "
+                    f"(O {_fmt_level(float(gr.data_15m.open[_k]))} -> "
+                    f"C {_fmt_level(float(gr.data_15m.close[_k]))})"
+                )
             lines = [
                 f"🔥{dot} {gr.pair_name} — {word} HIDDEN DIVERGENCE TRIGGER (heads-up, not an entry yet)",
                 div_txt + f" The trigger candle {shape}.",
+                *([_trig_line] if _trig_line else []),
                 f"Entry only if one of the next {n} candle{'s' if n > 1 else ''} "
                 + (f"{'trades above' if by_high else 'closes above'} {_fmt_level(_lv)}" if is_buy
                    else f"{'trades below' if by_high else 'closes below'} {_fmt_level(_lv)}")

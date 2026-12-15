@@ -3038,6 +3038,8 @@ def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
         return {
             "is_buy": bool(is_buy), "idx": int(k), "ts": int(ts[k]), "j2_ts": int(ts[j2]), "kind": kind,
             "level": float(sign * hh[k]), "stop_level": void, "trigger_far": float(sign * ll[k]),
+            "age": age, "sep": int(info.get("sep", 0)),
+            "ppo_div": int(info.get("ppo_div", 0)), "rsi_div": int(info.get("rsi_div", 0)),
             "mom_div": int(info.get("mom_div", 0)), "vol_div": int(info.get("vol_div", 0)), "vol_vote": int(info.get("vol_vote", 0)),
             "vol_ratio": info.get("vol_ratio"),
         }
