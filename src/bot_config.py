@@ -737,7 +737,13 @@ class BotConfig(BaseModel):
     CALIBRATION_SLACK: float = Field(default=0.05, ge=0.0, le=0.20) 
     ENABLE_ONLINE_CALIBRATION: bool = Field(default=True, description="Between full rebuilds, fold newly resolved outcomes into the existing calibration buckets.")
     ENABLE_OUTCOME_STREAM_TAIL: bool = Field(default=True, description="When BRAIN_USE_FILE_STORAGE is on, still write each resolved outcome to the capped (2000) Redis outcome/shadow streams. The online calibration fold reads only these streams, so without this it folds nothing. Set False to save Redis memory (online calibration then does nothing; the 2-hourly rebuild still works).")
-    CALIBRATION_REFRESH_MAX_AGE_HOURS: float = Field(default=2.0, ge=0.5, le=48.0) 
+    CALIBRATION_REFRESH_MAX_AGE_HOURS: float = Field(default=2.0, ge=0.5, le=48.0)
+    # Calibration populations / stream retention (all defaults keep current behaviour)
+    CALIBRATION_INCLUDE_MIXED: bool = Field(default=True)                   # store the MIXED_RESEARCH_ONLY copy beside live + shadow
+    CALIBRATION_FOLD_KEY_WINDOW: int = Field(default=2000, ge=200, le=20000)    # recent event keys kept so a row is never folded twice
+    CALIBRATION_LEDGER_MAX_AGE_HOURS: float = Field(default=48.0, ge=2.0, le=336.0)  # shallow-archive runs keep a ledger-built payload this long
+    CALIBRATION_RECONCILE_TOLERANCE_ROWS: int = Field(default=5, ge=0, le=100)   # per-alert-key |curve n - ledger n| allowed before MISMATCH
+    OUTCOME_STREAM_MAXLEN: int = Field(default=1000, ge=200, le=100000)     # approximate XADD MAXLEN of the outcome + shadow streams 
     ENABLE_PORTFOLIO_HEAT_GATE: bool = Field(default=False) 
     ENABLE_DIRECTIONAL_BOOK_CAP: bool = Field(default=True, description="Record-time guard: once MAX_NET_DIRECTIONAL_POSITIONS open Recorded trades (any source except Elliott) point the same way, a new same-direction alert is still sent but labelled 'Ignored — directional book full' and not recorded. Staggered entries count: every open Recorded trade counts, whenever it was opened")
     MAX_CONCURRENT_POSITIONS: int = Field(default=6, ge=1, le=50)

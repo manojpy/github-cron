@@ -1046,16 +1046,35 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
             )
 
     # ── Calibration LIVE gate: build + persist per-alert curves ──
-    calib = engine.build_calibration_curves(
-        real_rows,
+    # Live (recorded) population = the gate's curves; shadow and MIXED ride along
+    # for research and are never used for the gate.
+    calib = engine.build_calibration_populations(
+        real_rows, shadow_rows,
         bucket_pct=getattr(cfg, "CALIBRATION_BUCKET_PCT", 5.0),
         min_sample=getattr(cfg, "CALIBRATION_MIN_SAMPLE", 15),
-        shadow_rows=shadow_rows,
+        include_mixed=bool(getattr(cfg, "CALIBRATION_INCLUDE_MIXED", True)),
     )
     if calib.get("curves"):
+        # Ledger-versus-fold reconciliation: compare the stored, online-folded curves
+        # with the ledger rows BEFORE the stored payload is replaced.
+        reconciliation = await self._reconcile_stored_calibration(real_rows)
+        await self._stamp_calibration_provenance(calib, real_rows, shadow_rows, {}, reread_retained=True)
+        if reconciliation is not None:
+            calib["completeness"]["reconciliation"] = reconciliation
+            ai_metrics["calibration_reconciliation"] = reconciliation["status"]
+            if reconciliation["status"] != "RECONCILED":
+                logging.getLogger("macd_bot").warning(
+                    f"🎯 Calibration ledger reconciliation {reconciliation['status']}: "
+                    f"ledger={reconciliation['ledger_rows']} curve={reconciliation['curve_rows']} "
+                    f"missing_from_curves={reconciliation['rows_missing_from_curves']} "
+                    f"excess={reconciliation['rows_in_excess_of_ledger']} "
+                    f"keys={reconciliation['n_mismatched_keys']}"
+                )
+        ai_metrics["calibration_completeness"] = calib["completeness"]["status"]
         calibration_persisted = await self._persist_calibration_curves(calib)
         ai_metrics["calibration_ece_mean"] = calib.get("ece_mean")
         ai_metrics["calibration_persistence"] = "SUCCESS" if calibration_persisted else "FAILED"
+        ai_metrics["calibration_population"] = calib.get("population")
         if getattr(cfg, "ENABLE_CALIBRATION_GATE", False):
             miscal = sorted(
                 ((ak, c["ece"], c["n"]) for ak, c in calib["curves"].items()
@@ -1075,8 +1094,8 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
                         "the next successful persist. "
                     )
                     + f"Mean per-alert ECE {calib.get('ece_mean', 0):.3f} "
-                    "(historical/in-sample over per-alert-key curves — "
-                    "not a global OOS ECE)."
+                    "(LIVE recorded outcomes only; historical/in-sample over per-alert-key "
+                    "curves — a raw-score discrepancy, not a global OOS ECE)."
                     + (
                         " Most miscalibrated: "
                         + ", ".join(f"{ak} (ECE {ece:.2f}, n={n})" for ak, ece, n in miscal[:5])
@@ -1084,6 +1103,17 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
                     )
                 ),
             })
+
+    # ── Calibration quality: raw-score discrepancy, OOS recalibration (Platt vs isotonic),
+    # Brier, per-alert / equal-weight / pooled ECE. Report only; never feeds a gate. ──
+    try:
+        _wf = engine.walk_forward_recalibration_eval(real_rows)
+        ai_metrics["calibration_quality"] = engine.build_ece_report(
+            real_rows, calib.get("curves") or {},
+            min_sample=getattr(cfg, "CALIBRATION_MIN_SAMPLE", 15), walk_forward=_wf,
+        )
+    except Exception as _cq_exc:
+        logging.getLogger("macd_bot").warning(f"Calibration quality report skipped: {_cq_exc}")
 
 # ── Trade-quality inputs: per-alert EV evidence + regime, persisted
     # for the dispatch-time get_trade_quality() hook (report-only) ──
@@ -1482,6 +1512,12 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
             ml_curve = ms_model.get("ml_calibration")
             if ml_curve and ml_curve.get("buckets"):
                 await self._persist_ml_calibration_curve(ml_curve)
+            if ml_curve and isinstance(ai_metrics.get("calibration_quality"), dict):
+                # The ML model's own calibration, kept apart from the confluence score's.
+                ai_metrics["calibration_quality"]["ml_model"] = {
+                    "label": "ML MODEL calibration (separate from the confluence score)",
+                    "ece": ms_model.get("ml_ece"), "n": ml_curve.get("n"),
+                }
             recommendations.append({
                 "type": "market_state_model_refreshed",
                 "severity": "low",
@@ -1517,8 +1553,7 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
                 _populations_note = (
                     " Underlying populations differ: "
                     "ML uses holdout-only rows from a purge/embargo split; "
-                    "conf_pct uses all real rows plus eligible shadow rows "
-                    "(calibration_gate-rejected rows excluded), fit in-sample."
+                    "the gate's conf_pct curves use recorded (live) rows only, fit in-sample."
                 )
                 if not _same_sample:
                     _caveat = (

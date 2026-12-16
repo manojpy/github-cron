@@ -1030,7 +1030,14 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             raw = await preloads.take("calibration", _calibration_blob)
             if raw:
                 payload = json_loads(raw)
-                calibration_curves = payload.get("curves", {}) or {}
+                # Live gate input = the live (recorded-only) population, nothing else.
+                # A legacy, shadow, mixed or unlabelled payload yields {} -> fail open.
+                calibration_curves, _cal_status = engine.extract_live_gate_curves(payload)
+                if _cal_status != "ok":
+                    logger_main.warning(
+                        f"🎯 Calibration gate has no live curves this run ({_cal_status}); "
+                        f"it fails open until a live-population payload is stored"
+                    )
                 built_at = payload.get("built_at")
                 built_age_hr = (
                     round((time.time() - built_at) / 3600, 1)

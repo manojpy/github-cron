@@ -187,7 +187,9 @@ class BrainCore:
             # The key now exists: forget any "absent" verdict and the stale cached copy so
             # the very next read sees the curves we just wrote.
             self.__dict__.get("_blob_miss_ts", {}).pop(CALIBRATION_CURVES_KEY, None)
-            self._calib_cache = calib.get("curves", {})
+            # The dispatch cache is the live gate's input: only a payload explicitly
+            # labelled as the live population may fill it (else {} = fail open).
+            self._calib_cache = engine.extract_live_gate_curves(calib)[0]
             self._calib_cache_ts = time.time()
             return True
 
@@ -200,8 +202,10 @@ class BrainCore:
     @staticmethod
     def _next_stream_id(stream_id: str) -> str:
         """Smallest stream ID strictly greater than ``stream_id``."""
-        ms, _, seq = str(stream_id).partition("-")
-        return f"{int(ms)}-{int(seq or 0) + 1}"
+        ms, seq = engine.stream_id_tuple(stream_id)
+        if seq >= 18446744073709551615:        # max sequence: Redis has no ID above it within this ms
+            return f"{ms + 1}-0"
+        return f"{ms}-{seq + 1}"
 
     async def _stream_tips(self) -> Dict[str, str]:
         """Newest entry ID of the real and shadow outcome streams ("0-0" when
@@ -223,7 +227,155 @@ class BrainCore:
             tips[kind] = str(entries[0][0]) if entries else "0-0"
         return tips
 
-    async def _fold_new_outcomes_into_calibration(self, calib: Dict[str, Any], logger_run: logging.Logger) -> None:
+    @staticmethod
+    def _prev_stream_id(stream_id: str) -> str:
+        """Largest stream ID strictly smaller than ``stream_id`` (so an XRANGE that
+        starts after it begins exactly at ``stream_id``)."""
+        ms, seq = engine.stream_id_tuple(stream_id)
+        if seq > 0:
+            return f"{ms}-{seq - 1}"
+        return f"{max(ms - 1, 0)}-18446744073709551615" if ms > 0 else "0-0"
+
+    @staticmethod
+    def _ledger_available() -> bool:
+        """True when this run's rows come from the file archive (the authoritative
+        ledger). Alert-only runs set BRAIN_ARCHIVE_SHALLOW: they see a few days of
+        the archive at most and read the capped Redis streams instead."""
+        return not getattr(cfg, "BRAIN_ARCHIVE_SHALLOW", False)
+
+    async def _stream_health(self, kind: str, key: str) -> Dict[str, Any]:
+        """Retention snapshot of one outcome stream: oldest retained / newest /
+        max-deleted IDs and length, via XINFO STREAM (falls back to XRANGE/XREVRANGE
+        when the server lacks it). ``known`` is False if nothing could be read."""
+        out: Dict[str, Any] = {"kind": kind, "known": False, "xinfo": False, "length": None,
+                               "first_id": None, "last_id": None, "max_deleted_id": None,
+                               "oldest_age_hr": None}
+
+        def _s(v: Any) -> Any:
+            return v.decode() if isinstance(v, (bytes, bytearray)) else v
+
+        try:
+            info = await self.sdb._safe_redis_op(
+                lambda: _rc(self.sdb._redis).xinfo_stream(key), 3.0, f"calibration_stream_info:{kind}",
+            )
+        except Exception:
+            info = None
+        if isinstance(info, dict):
+            info = {_s(k): v for k, v in info.items()}
+            first, last = info.get("first-entry"), info.get("last-entry")
+            out.update(
+                xinfo=True, known=True, length=info.get("length"),
+                first_id=_s(first[0]) if first else None,
+                last_id=_s(last[0]) if last else None,
+                max_deleted_id=_s(info.get("max-deleted-entry-id")),
+            )
+        else:
+            try:
+                first = await self.sdb._safe_redis_op(
+                    lambda: _rc(self.sdb._redis).xrange(key, min="-", max="+", count=1), 3.0, f"calibration_stream_first:{kind}")
+                last = await self.sdb._safe_redis_op(
+                    lambda: _rc(self.sdb._redis).xrevrange(key, count=1), 3.0, f"calibration_stream_last:{kind}")
+            except Exception:
+                return out
+            if first is None or last is None:
+                return out
+            out.update(known=True, first_id=_s(first[0][0]) if first else None,
+                       last_id=_s(last[0][0]) if last else None)
+        if out["first_id"]:
+            out["oldest_age_hr"] = round(max(0.0, time.time() - engine.stream_id_tuple(out["first_id"])[0] / 1000.0) / 3600.0, 2)
+        return out
+
+    @staticmethod
+    def _health_summary(h: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: h.get(k) for k in ("known", "length", "first_id", "last_id", "max_deleted_id", "oldest_age_hr")}
+
+    async def _stamp_calibration_provenance(self, calib: Dict[str, Any], real_rows: List[Dict[str, Any]], shadow_rows: List[Dict[str, Any]],
+                                            stream_tips: Dict[str, str], recovered_from_gap: bool = False, stream_only_rows: int = 0,
+                                            reread_retained: bool = False) -> None:
+        """Record where a freshly built payload came from and what the online fold
+        needs to stay duplicate-free: the stream cursors, the event keys of the most
+        recent rows (so a row seen both in the build and later in a stream is folded
+        once) and an explicit completeness status.
+
+        Cursors are the stream tips read BEFORE the rows (``stream_tips``). When the
+        caller could not read tips before its rows (``reread_retained``: the Brain
+        report), they are set just before each stream's oldest retained entry
+        instead: the fold re-reads the retained entries and the event-key dedupe
+        skips those already in the build, so no row is missed and none counts twice.
+        """
+        window = int(getattr(cfg, "CALIBRATION_FOLD_KEY_WINDOW", 2000))
+        ledger = self._ledger_available()
+        calib["fold_keys"] = {
+            "real": engine.seed_fold_keys(real_rows, "real", window),
+            "shadow": engine.seed_fold_keys(shadow_rows, "shadow", window),
+        }
+        healths = await asyncio.gather(
+            self._stream_health("real", RedisKeyPrefix.OUTCOME_LOG_STREAM),
+            self._stream_health("shadow", RedisKeyPrefix.SHADOW_LOG_STREAM),
+        )
+        if reread_retained:
+            cursors = {h["kind"]: (self._prev_stream_id(h["first_id"]) if h["first_id"] else "0-0")
+                       for h in healths if h["known"]}
+            if len(cursors) == 2:
+                calib["stream_cursors"] = cursors
+        elif stream_tips:
+            calib["stream_cursors"] = stream_tips
+        calib["completeness"] = {
+            # ledger  : built from the file archive (authoritative, full history).
+            # stream  : built from the capped Redis streams only; history older than
+            #           each stream's oldest retained entry is NOT in these curves.
+            "status": "COMPLETE" if ledger else "PARTIAL_STREAM_RETENTION",
+            "source": "ledger" if ledger else "stream_capped",
+            "rows": {"real": len(real_rows), "shadow": len(shadow_rows)},
+            "stream_only_rows": int(stream_only_rows),
+            "recovered_from_gap": bool(recovered_from_gap),
+            "streams": {h["kind"]: self._health_summary(h) for h in healths},
+            "stamped_at": int(time.time()),
+        }
+
+    async def _union_retained_stream_rows(self, ledger_real: List[Dict[str, Any]], ledger_shadow: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int]:
+        """Ledger rows plus any retained stream rows the ledger lacks (matched by event
+        key; the ledger wins on conflict). Returns (real, shadow, n_stream_only)."""
+        window_days = getattr(cfg, "BRAIN_ANALYSIS_WINDOW_DAYS", 30)
+        fetch = int(getattr(cfg, "BRAIN_REPORT_STREAM_SAMPLE", 5000))
+        extra_total = 0
+        out: List[List[Dict[str, Any]]] = []
+        for kind, key, ledger in (("real", RedisKeyPrefix.OUTCOME_LOG_STREAM, ledger_real),
+                                  ("shadow", RedisKeyPrefix.SHADOW_LOG_STREAM, ledger_shadow)):
+            try:
+                raw = await self._read_stream(key, fetch)
+                stream_rows = self._parse_rows(raw, window_days=window_days)
+            except Exception:
+                out.append(list(ledger))
+                continue
+            have = {engine.calibration_event_key(r, kind) for r in ledger}
+            extra = [r for r in stream_rows if (engine.calibration_event_key(r, kind) or "") not in have
+                     and engine.calibration_event_key(r, kind) is not None]
+            extra_total += len(extra)
+            out.append(list(ledger) + extra)
+        return out[0], out[1], extra_total
+
+    async def _reconcile_stored_calibration(self, ledger_real_rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Ledger-versus-fold check: compare the stored (online-folded) live curves
+        with the authoritative ledger rows. None when there is nothing to compare."""
+        if not self._ledger_available():
+            return None
+        try:
+            raw = await self.sdb._safe_redis_op(
+                lambda: _rc(self.sdb._redis).get(CALIBRATION_CURVES_KEY), 2.0, "calibration_reconcile_read",
+            )
+            stored = json_loads(raw) if raw else None
+        except Exception:
+            return None
+        if not stored or int(stored.get("schema_version") or 1) < engine.CALIBRATION_SCHEMA_VERSION or not stored.get("curves"):
+            return None
+        return engine.reconcile_calibration_with_ledger(
+            stored["curves"], ledger_real_rows,
+            min_sample=int(getattr(cfg, "CALIBRATION_MIN_SAMPLE", 15)),
+            tolerance_rows=int(getattr(cfg, "CALIBRATION_RECONCILE_TOLERANCE_ROWS", 5)),
+        )
+
+    async def _fold_new_outcomes_into_calibration(self, calib: Dict[str, Any], logger_run: logging.Logger) -> Optional[str]:
         """Fold outcomes appended to the streams since the last fold/rebuild
         into the existing buckets, then re-persist.
 
@@ -231,6 +383,10 @@ class BrainCore:
         counts are written by one SET. If the persist fails the same rows
         are simply folded again next run (no double counting).
         """
+        if int(calib.get("schema_version") or 1) < engine.CALIBRATION_SCHEMA_VERSION:
+            # Legacy payload (live + shadow merged): never fold into it. The caller
+            # rebuilds it as separate populations.
+            return
         cursors = dict(calib.get("stream_cursors") or {})
         if "real" not in cursors or "shadow" not in cursors:
             # Payload predates cursors (e.g. written by a Brain report):
@@ -244,12 +400,70 @@ class BrainCore:
 
         cap = int(getattr(cfg, "CALIBRATION_INCREMENTAL_MAX_ROWS", 80))
         min_sample = int(getattr(cfg, "CALIBRATION_MIN_SAMPLE", 15))
-        folded_total = 0
         advanced = False
         _streams = (
             ("real", RedisKeyPrefix.OUTCOME_LOG_STREAM),
             ("shadow", RedisKeyPrefix.SHADOW_LOG_STREAM),
         )
+
+        # ── Retention check BEFORE reading: has MAXLEN trimming passed a cursor? ──
+        # (The per-run cap only delays folding; trimming is what loses data.)
+        healths = {h["kind"]: h for h in await asyncio.gather(*(self._stream_health(k, key) for k, key in _streams))}
+        gaps: Dict[str, Dict[str, Any]] = {}
+        for kind, h in healths.items():
+            if not h["known"]:
+                continue
+            g = engine.classify_stream_gap(cursors[kind], h["first_id"], h["last_id"], h["max_deleted_id"])
+            if g["status"] != engine.GAP_NONE:
+                gaps[kind] = g
+            elif h["first_id"] and h["oldest_age_hr"]:
+                # Early warning: a cursor that has aged past 80% of the retention
+                # window is about to be trimmed away if the fold keeps lagging.
+                cur_ms = engine.stream_id_tuple(cursors[kind])[0]
+                cur_age = max(0.0, time.time() - cur_ms / 1000.0) / 3600.0
+                if cur_ms > 0 and cur_age > 0.8 * float(h["oldest_age_hr"]):
+                    logger_run.warning(
+                        f"⚠️ Calibration {kind} stream retention headroom low: cursor {cur_age:.1f}h old, "
+                        f"oldest retained entry {h['oldest_age_hr']:.1f}h old (length={h['length']})"
+                    )
+        comp = calib.setdefault("completeness", {})
+        if gaps:
+            events = list(comp.get("gap_events") or [])
+            events.append({"at": int(time.time()), "gaps": {k: {"status": g["status"], "cursor": g["cursor"],
+                                                                   "oldest_retained_id": g["oldest_retained_id"],
+                                                                   "lost_up_to_id": g["lost_up_to_id"]} for k, g in gaps.items()}})
+            comp["gap_events"] = events[-20:]
+            if self._ledger_available():
+                # Recover from the authoritative ledger: the caller rebuilds the curves
+                # from the archive and re-stamps cursors + dedupe keys. Nothing is folded
+                # and no cursor moves until then.
+                comp["status"] = "GAP_RECOVERY_PENDING"
+                logger_run.warning(
+                    f"🚨 Calibration stream gap {{{', '.join(f'{k}:{g['status']}' for k, g in gaps.items())}}}: "
+                    f"entries were trimmed before they were folded; rebuilding from the outcome ledger"
+                )
+                return "rebuild"
+            # No ledger in this run (shallow archive): acknowledge the loss explicitly,
+            # resume at the oldest retained entry and keep the payload flagged until a
+            # ledger rebuild repairs it. Never a silent cursor jump.
+            for kind, g in gaps.items():
+                cursors[kind] = self._prev_stream_id(healths[kind]["first_id"]) if healths[kind]["first_id"] else cursors[kind]
+            comp["status"] = "INCOMPLETE_GAP_UNRECOVERED"
+            comp["note"] = ("outcomes were trimmed from a Redis stream before being folded; the file ledger is "
+                            "unavailable in this run, so the curves stay flagged until a full-archive rebuild")
+            calib["stream_cursors"] = cursors
+            advanced = True
+            logger_run.error(
+                f"🚨 Calibration stream gap {{{', '.join(f'{k}:{g['status']}' for k, g in gaps.items())}}} and no ledger "
+                f"in this run: cursors moved to the oldest retained entry and the payload is flagged "
+                f"{comp['status']} (repaired by the next full-archive rebuild)"
+            )
+        elif healths and all(h["known"] for h in healths.values()):
+            if comp.get("status") not in ("INCOMPLETE_GAP_UNRECOVERED", "PARTIAL_STREAM_RETENTION"):
+                comp["status"] = "COMPLETE"
+        elif comp.get("status") in (None, "COMPLETE"):
+            comp["status"] = "UNVERIFIED"
+        comp["streams"] = {k: self._health_summary(h) for k, h in healths.items()}
 
         async def _read_stream(kind: str, key: str) -> Any:
             start = self._next_stream_id(cursors[kind])
@@ -262,31 +476,50 @@ class BrainCore:
 
         # Both stream reads are independent: one round trip instead of two.
         _read_results = await asyncio.gather(*(_read_stream(k, key) for k, key in _streams))
+        _parsed: Dict[str, List[Dict[str, Any]]] = {"real": [], "shadow": []}
+        _backlog: List[str] = []
+        key_window = int(getattr(cfg, "CALIBRATION_FOLD_KEY_WINDOW", 2000))
+        fold_keys = dict(calib.get("fold_keys") or {})
+        skipped_dups = 0
         for (kind, key), entries in zip(_streams, _read_results):
             if not entries:
                 continue
+            if len(entries) >= cap:
+                _backlog.append(kind)            # lag only: the rest is read next run, nothing is lost
             rows = self._parse_rows([fields for _id, fields in entries])
-            if kind == "shadow":
-                # Same selection-leakage exclusion as build_calibration_curves.
-                rows = [r for r in rows if r.get("rejection_reason") != "calibration_gate"]
-            folded_total += engine.fold_outcomes_into_calibration(
-                calib, rows, min_sample=min_sample,
+            # Skip outcomes already in the build or folded earlier (build/stream overlap,
+            # a later "final" row for the same trade): one trade counts once.
+            _parsed[kind], n_skip, fold_keys[kind] = engine.dedupe_rows_for_fold(
+                rows, kind, fold_keys.get(kind) or [], key_window,
             )
+            skipped_dups += n_skip
             cursors[kind] = str(entries[-1][0])
             advanced = True
 
         if not advanced:
-            return
+            return None
+        # Recorded outcomes -> live curves; shadow outcomes -> shadow curves only
+        # (calibration_gate rejections are dropped inside the fold, as in the build).
+        counts = engine.fold_outcomes_into_calibration_populations(
+            calib, _parsed["real"], _parsed["shadow"], min_sample=min_sample,
+        )
+        folded_total = counts["live"] + counts["shadow"]
         calib["stream_cursors"] = cursors
+        calib["fold_keys"] = fold_keys
+        calib["fold_dedup_skipped"] = int(calib.get("fold_dedup_skipped") or 0) + skipped_dups
+        comp["fold_backlog"] = _backlog
         calib["online_updates"] = int(calib.get("online_updates") or 0) + folded_total
         calib["online_folded_at"] = int(time.time())
         ok = await self._persist_calibration_curves(calib)
         _e = calib.get("ece_mean")
         logger_run.info(
             f"🎯 Online calibration: folded {folded_total} new outcome(s) "
-            f"(persisted={ok}, ECE={f'{_e:.4f}' if isinstance(_e, (int, float)) else 'n/a'}, "
-            f"total online updates={calib['online_updates']})"
+            f"(live={counts['live']}, shadow={counts['shadow']}, dup-skipped={skipped_dups}; "
+            f"persisted={ok}, live ECE={f'{_e:.4f}' if isinstance(_e, (int, float)) else 'n/a'}, "
+            f"total online updates={calib['online_updates']}, completeness={comp.get('status')}"
+            f"{', backlog=' + ','.join(_backlog) if _backlog else ''})"
         )
+        return None
 
     async def maybe_refresh_calibration(self, logger_run: logging.Logger) -> Optional[str]:
         """Keep the live calibration curve fresh, independent of the Brain report.
@@ -307,6 +540,8 @@ class BrainCore:
             logger_run.debug("Calibration refresh skipped: Redis unavailable or degraded")
             return None
         max_age_hr = float(getattr(cfg, "CALIBRATION_REFRESH_MAX_AGE_HOURS", 2.0))
+        legacy_prev: Optional[Dict[str, Any]] = None
+        recovery_from_gap = False
 
         # ── Fresh curve: online fold only ──
         try:
@@ -316,21 +551,40 @@ class BrainCore:
             )
             if raw:
                 existing = json_loads(raw)
+                if int(existing.get("schema_version") or 1) < engine.CALIBRATION_SCHEMA_VERSION:
+                    # Schema-1 payload: its curves pooled live + shadow and cannot be
+                    # split. The gate already fails open on it (extract_live_gate_curves);
+                    # skip the fold and rebuild the populations from the outcome rows.
+                    legacy_prev = engine.migrate_legacy_calibration_payload(existing)
+                    logger_run.warning(
+                        "🎯 Calibration payload is schema 1 (live+shadow merged): live gate fails "
+                        "open on it; rebuilding live/shadow/mixed populations from outcome rows"
+                    )
                 built_at = existing.get("built_at")
-                if built_at is not None and (
+                if legacy_prev is None and built_at is not None and (
                     existing.get("curves")
                     or existing.get("status") == "INSUFFICIENT_SAMPLES"
                 ):
                     age_hr = (time.time() - float(built_at)) / 3600.0
-                    if age_hr < max_age_hr:
+                    eff_max_age = max_age_hr
+                    _prev_comp = existing.get("completeness") or {}
+                    if not self._ledger_available() and _prev_comp.get("source") == "ledger" \
+                            and _prev_comp.get("status") == "COMPLETE":
+                        # A rebuild in this (shallow-archive) run would read only the capped
+                        # streams and REPLACE a full-ledger payload with a truncated one.
+                        # Keep the ledger-built payload and fold into it instead.
+                        eff_max_age = max(max_age_hr, float(getattr(cfg, "CALIBRATION_LEDGER_MAX_AGE_HOURS", 48.0)))
+                    if age_hr < eff_max_age:
                         if getattr(cfg, "ENABLE_ONLINE_CALIBRATION", True):
                             try:
-                                await self._fold_new_outcomes_into_calibration(
+                                _fold_result = await self._fold_new_outcomes_into_calibration(
                                     existing, logger_run,
                                 )
-                                # Fold persisted `existing`; hand the caller exactly
-                                # what is now in Redis so it does not re-GET it.
-                                return json_dumps(existing)
+                                if _fold_result != "rebuild":
+                                    # Fold persisted `existing`; hand the caller exactly
+                                    # what is now in Redis so it does not re-GET it.
+                                    return json_dumps(existing)
+                                recovery_from_gap = True      # fall through to the ledger rebuild
                             except Exception as fold_exc:
                                 logger_run.warning(
                                     f"Online calibration fold failed "
@@ -341,7 +595,8 @@ class BrainCore:
                             logger_run.debug(
                                 f"Calibration curves fresh ({age_hr:.1f}h) — skip refresh"
                             )
-                        return raw
+                        if not recovery_from_gap:
+                            return raw
         except Exception as e:
             logger_run.warning(
                 f"Calibration age check failed (will attempt rebuild): {e}"
@@ -354,21 +609,26 @@ class BrainCore:
                 f"{max_age_hr}h — rebuilding..."
             )
 
-            # Tips are read BEFORE the rows: a row appended in between is in
-            # the rebuild AND folded again next run (a known, bounded overcount
-            # of one in one bucket), whereas reading tips afterwards could
-            # silently skip rows. Counting a row twice is the safer error.
+            # Tips are read BEFORE the rows, so a row appended in between is in the
+            # rebuild AND readable from the stream next run; the fold's event-key
+            # dedupe (seeded by _stamp_calibration_provenance) then skips it, so
+            # it counts once. Reading tips afterwards could silently skip rows.
             stream_tips = await self._stream_tips()
             self._stream_read_failed = False
-            if getattr(cfg, "BRAIN_ARCHIVE_SHALLOW", False):
+            stream_only_rows = 0
+            if not self._ledger_available():
                 # Alert-only runs check out just a few days of the file archive, so
                 # self._get_rows() (archive first) would build the live calibration
-                # curve from a truncated sample (e.g. 166 of 461 real rows) and
-                # persist it for every later run. The Redis streams hold the full
-                # history, so read those instead.
+                # curve from a truncated sample (e.g. 166 of 461 real rows). The
+                # fallback is the Redis streams, but they are capped at
+                # OUTCOME_STREAM_MAXLEN entries each: this is NOT the full history,
+                # and the payload is labelled PARTIAL_STREAM_RETENTION accordingly.
                 real_rows, shadow_rows = await BrainCore._get_rows(self)
             else:
                 real_rows, shadow_rows = await self._get_rows()
+                # The ledger is authoritative, but the file push can lag the stream by a
+                # run: add retained stream rows the ledger doesn't have yet (by event key).
+                real_rows, shadow_rows, stream_only_rows = await self._union_retained_stream_rows(real_rows, shadow_rows)
             if getattr(self, "_stream_read_failed", False):
                 logger_run.warning(
                     "Calibration refresh skipped: an outcome stream could not be read, "
@@ -379,11 +639,21 @@ class BrainCore:
             logger_run.info(
                 f"🎯 Calibration refresh input: {n_real} real, {n_shadow} shadow rows"
             )
-            calib = engine.build_calibration_curves(
-                real_rows,
+            # Live (recorded) curves are the payload's top level and the only thing
+            # the gate reads; shadow and MIXED are stored beside them for research.
+            calib = engine.build_calibration_populations(
+                real_rows, shadow_rows,
                 bucket_pct=getattr(cfg, "CALIBRATION_BUCKET_PCT", 5.0),
                 min_sample=getattr(cfg, "CALIBRATION_MIN_SAMPLE", 15),
-                shadow_rows=shadow_rows,
+                include_mixed=bool(getattr(cfg, "CALIBRATION_INCLUDE_MIXED", True)),
+            )
+            if legacy_prev is not None:
+                calib["migrated_from"] = legacy_prev["migrated_from"]
+            # Cursors, dedupe keys and the completeness status are stamped on every
+            # rebuilt payload (including the "insufficient samples" one below).
+            await self._stamp_calibration_provenance(
+                calib, real_rows, shadow_rows, stream_tips,
+                recovered_from_gap=recovery_from_gap, stream_only_rows=stream_only_rows,
             )
             if not calib.get("curves"):
                 ak_counts = Counter(r.get("alert_key") for r in real_rows)
@@ -395,8 +665,6 @@ class BrainCore:
                     f"real={n_real} shadow={n_shadow} | "
                     f"top alert_keys: {ak_counts.most_common(5)}"
                 )
-                if stream_tips:
-                    calib["stream_cursors"] = stream_tips
 
                 calib["status"] = "INSUFFICIENT_SAMPLES"
                 calib["reason"] = (
@@ -421,9 +689,6 @@ class BrainCore:
 
                 return None
 
-            if stream_tips:
-                calib["stream_cursors"] = stream_tips
-
             ok = await self._persist_calibration_curves(calib)
             n_keys = len(calib["curves"])
             _e = calib.get("ece_mean")
@@ -431,7 +696,9 @@ class BrainCore:
             if ok:
                 logger_run.info(
                     f"✅ Calibration curves rebuilt & persisted "
-                    f"({n_keys} alert_key(s), mean-per-alert ECE={ece})"
+                    f"({n_keys} alert_key(s), mean-per-alert ECE={ece}, "
+                    f"completeness={calib['completeness']['status']}, source={calib['completeness']['source']}"
+                    f"{', recovered from stream gap' if recovery_from_gap else ''})"
                 )
                 return json_dumps(calib)
             else:
@@ -596,7 +863,7 @@ class BrainCore:
     async def _load_calibration_curve(self, alert_key: str) -> Optional[Dict[str, Any]]:
         curves = await self._load_json_cached(
             "_calib_cache", "_calib_cache_ts", CALIBRATION_CURVES_KEY,
-            "calibration_load", post=lambda d: d.get("curves", {}),
+            "calibration_load", post=lambda d: engine.extract_live_gate_curves(d)[0],
         )
         return curves.get(alert_key) if curves else None
 
@@ -1309,7 +1576,9 @@ class BrainCore:
                     "effective_required": _to_opt_float(f, "effective_required"),
                     "macro_multiplier": _to_opt_float(f, "macro_multiplier"),
                     "cluster_penalty": _to_opt_float(f, "cluster_penalty"),
-                    "rejection_reason": (row_context or {}).get("rejection_reason"),
+                    # Shadow stream entries carry it as a top-level field (the file
+                    # archive does too); only some rows also embed it in `context`.
+                    "rejection_reason": (row_context or {}).get("rejection_reason") or f.get("rejection_reason") or None,
                 })
             except (KeyError, ValueError) as e:
                 logging.getLogger("macd_bot").debug(f"Brain: dropping malformed outcome row: {e}")

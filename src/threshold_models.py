@@ -3,13 +3,14 @@
 Split out of the original module without logic changes; the original
 module remains as a facade re-exporting every name."""
 from __future__ import annotations
+import hashlib
 import math
 import time
 import random
 import statistics
 import numpy as np
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from bot_config import cfg
 from threshold_stats import (
     Row,
@@ -1151,8 +1152,69 @@ def market_state_novelty(model: Optional[Dict[str, Any]], votes: Optional[Dict[s
         "novel": bool(n_extreme >= max_extreme or missing_frac > max_missing_frac),
     }
 
-def build_calibration_curves(rows: List[Row], bucket_pct: float = 5.0, min_sample: int = 15, shadow_rows: Optional[List[Row]] = None) -> Dict[str, Any]:
+def _tie_safe_chunks(ordered: Sequence[Any], key: Callable[[Any], float], n_bins: int) -> List[List[Any]]:
+    """Split an ASCENDING list into at most ``n_bins`` contiguous chunks without
+    ever separating items that share the same ``key``.
+
+    Each chunk starts at the equal-frequency cut point and is then extended
+    forward over any run of identical keys, so a tied value always lands whole
+    in one chunk. Ties can therefore make the chunks uneven (or fewer than
+    ``n_bins``); an all-identical input yields exactly one chunk.
+    """
+    n = len(ordered)
+    if n == 0:
+        return []
+    chunk_size = math.ceil(n / max(1, int(n_bins)))
+    chunks: List[List[Any]] = []
+    start = 0
+    while start < n:
+        end = min(start + chunk_size, n)
+        while end < n and key(ordered[end]) == key(ordered[end - 1]):
+            end += 1
+        chunks.append(list(ordered[start:end]))
+        start = end
+    return chunks
+
+def _tie_safe_boundaries(chunks: Sequence[Sequence[Any]], key: Callable[[Any], float], lo_edge: float, hi_edge: float, ndigits: int) -> List[float]:
+    """Bucket edges for ``_tie_safe_chunks`` output: ``len(chunks) + 1`` values,
+    first ``lo_edge``, last ``hi_edge``.
+
+    Each inner edge sits between one chunk's max key and the next chunk's min
+    key. Lookups use ``lo <= x < hi``, so an edge must satisfy
+    ``prev_max < edge <= next_min``: the lower chunk's largest value stays in
+    the lower bucket and the upper chunk's smallest in the upper one. The
+    midpoint is rounded to ``ndigits`` for readability only when rounding keeps
+    that property; otherwise the exact midpoint, then ``next_min`` itself, is
+    used, so rounding can never push a stored edge across real data (which
+    would make part of a bucket unreachable).
+    """
+    edges: List[float] = [float(lo_edge)]
+    for i in range(len(chunks) - 1):
+        prev_max = float(key(chunks[i][-1]))
+        next_min = float(key(chunks[i + 1][0]))
+        mid = (prev_max + next_min) / 2.0
+        edge = round(mid, ndigits)
+        if not (prev_max < edge <= next_min):
+            edge = mid
+            if not (prev_max < edge <= next_min):
+                edge = next_min
+        edges.append(edge)
+    edges.append(float(hi_edge))
+    return edges
+
+CALIBRATION_SCHEMA_VERSION = 2
+CAL_POP_LIVE = "live"
+CAL_POP_SHADOW = "shadow"
+CAL_POP_MIXED = "MIXED_RESEARCH_ONLY"
+
+def build_calibration_curves(rows: List[Row], bucket_pct: float = 5.0, min_sample: int = 15, shadow_rows: Optional[List[Row]] = None, population: Optional[str] = None) -> Dict[str, Any]:
     """Per-alert-key calibration: bucketed confluence % → observed win rate.
+
+    The result is stamped with a ``population`` label. ``shadow_rows`` is kept
+    only for backward compatibility: passing it merges the two populations, so
+    the result is labelled MIXED_RESEARCH_ONLY and the live gate refuses it
+    (see ``extract_live_gate_curves``). Production code builds the separate
+    populations with ``build_calibration_populations`` instead.
     A raw confluence score is a weighted vote total, not a probability.
     This maps what the score DISPLAYS (conf_pct, treated as the implied
     probability claim /100) to what actually HAPPENED, per alert key, so
@@ -1172,13 +1234,11 @@ def build_calibration_curves(rows: List[Row], bucket_pct: float = 5.0, min_sampl
     for r in rows:
         by_ak[r["alert_key"]].append(r)
 
-    # ── FIX (Priority 6): Merge shadow rows into the calibration
+    # Legacy merge path (population becomes MIXED): never the live gate's input.
     if shadow_rows:
-        for r in shadow_rows:
-            rejection = r.get("rejection_reason") or (r.get("context") or {}).get("rejection_reason", "")
-            if rejection == "calibration_gate":
-                continue  # Avoid selection leakage
+        for r in filter_shadow_rows_for_calibration(shadow_rows):
             by_ak[r["alert_key"]].append(r)
+        population = population or CAL_POP_MIXED
 
     target_bins = max(1, round(100.0 / bucket_pct)) if bucket_pct > 0 else 20
 
@@ -1188,31 +1248,18 @@ def build_calibration_curves(rows: List[Row], bucket_pct: float = 5.0, min_sampl
             continue
         ordered = sorted(ak_rows, key=lambda r: r["conf_pct"])
         n_bins = max(1, min(target_bins, len(ordered) // min_sample))
-        chunk_size = math.ceil(len(ordered) / n_bins)
 
-        chunks = []
-        _start = 0
-        while _start < len(ordered):
-            _end = min(_start + chunk_size, len(ordered))
-            # Never split rows that share the same conf_pct across two buckets:
-            # conf_pct is a ratio of a few discrete weights, so ties are common
-            # (esp. piled up at the confluence floor). A split leaves zero-width
-            # buckets and makes live lookups see only part of the tied rows.
-            while _end < len(ordered) and ordered[_end]["conf_pct"] == ordered[_end - 1]["conf_pct"]:
-                _end += 1
-            chunks.append(ordered[_start:_end])
-            _start = _end
+        # Never split rows that share the same conf_pct across two buckets:
+        # conf_pct is a ratio of a few discrete weights, so ties are common
+        # (esp. piled up at the confluence floor). A split leaves zero-width
+        # buckets and makes live lookups see only part of the tied rows.
+        chunks = _tie_safe_chunks(ordered, lambda r: r["conf_pct"], n_bins)
 
-        # Contiguous 0-100 coverage: each boundary sits halfway between one
-        # chunk's max conf_pct and the next chunk's min, so a live conf_pct
-        # anywhere in 0-100 lands in exactly one bucket (no gaps for
+        # Contiguous 0-100 coverage: each boundary sits between one chunk's
+        # max conf_pct and the next chunk's min, so a live conf_pct anywhere
+        # in 0-100 lands in exactly one bucket (no gaps for
         # calibration_gate_decision's range lookup to fall through).
-        boundaries = [0.0]
-        for i in range(len(chunks) - 1):
-            boundaries.append(
-                (chunks[i][-1]["conf_pct"] + chunks[i + 1][0]["conf_pct"]) / 2.0
-            )
-        boundaries.append(100.0)
+        boundaries = _tie_safe_boundaries(chunks, lambda r: r["conf_pct"], 0.0, 100.0, 2)
 
         out = []
         for idx, chunk in enumerate(chunks):
@@ -1222,7 +1269,7 @@ def build_calibration_curves(rows: List[Row], bucket_pct: float = 5.0, min_sampl
             lo, hi, _ = wilson_ci(wins, n)
             pred = statistics.mean(r["conf_pct"] for r in chunk) / 100.0
             out.append({
-                "lo": round(boundaries[idx], 2), "hi": round(boundaries[idx + 1], 2),
+                "lo": boundaries[idx], "hi": boundaries[idx + 1],
                 "predicted": round(pred, 4), "observed": round(wr, 4),
                 "n": n, "trusted": n >= min_sample,
                 "wilson_lo": round(lo, 4), "wilson_hi": round(hi, 4),
@@ -1244,6 +1291,109 @@ def build_calibration_curves(rows: List[Row], bucket_pct: float = 5.0, min_sampl
         "ece_mean": round(statistics.fmean(ece_values), 4) if ece_values else None,
         "ece_mean_label": "mean_per_alert_ece",
         "built_at": int(time.time()),
+        "population": population or "unlabelled",
+    }
+
+def filter_shadow_rows_for_calibration(rows: Optional[Sequence[Row]]) -> List[Row]:
+    """Shadow rows eligible for any calibration curve. Rows the calibration gate
+    itself rejected are dropped: they would grade the gate by its own choice."""
+    out: List[Row] = []
+    for r in rows or []:
+        rejection = r.get("rejection_reason") or (r.get("context") or {}).get("rejection_reason", "")
+        if rejection == "calibration_gate":
+            continue
+        out.append(r)
+    return out
+
+def build_calibration_populations(live_rows: List[Row], shadow_rows: Optional[List[Row]] = None, bucket_pct: float = 5.0, min_sample: int = 15, include_mixed: bool = True) -> Dict[str, Any]:
+    """Calibration payload with the populations kept apart.
+
+    Top level (``curves`` / ``ece_mean`` / ``population == "live"``) is built
+    from recorded/delivered outcomes ONLY and is the only thing the live gate
+    may read. ``shadow`` holds counterfactual outcomes with their own buckets,
+    Wilson intervals, sample counts and ECE. ``mixed`` (optional) pools both for
+    research comparison and is labelled MIXED_RESEARCH_ONLY.
+    """
+    shadow_clean = filter_shadow_rows_for_calibration(shadow_rows)
+    live = build_calibration_curves(live_rows, bucket_pct=bucket_pct, min_sample=min_sample, population=CAL_POP_LIVE)
+    shadow = build_calibration_curves(shadow_clean, bucket_pct=bucket_pct, min_sample=min_sample, population=CAL_POP_SHADOW)
+    payload: Dict[str, Any] = {
+        "schema_version": CALIBRATION_SCHEMA_VERSION,
+        "population": CAL_POP_LIVE,
+        "curves": live["curves"],
+        "ece_mean": live["ece_mean"],
+        "ece_mean_label": live["ece_mean_label"],
+        "built_at": live["built_at"],
+        "n_rows": {"live": len(live_rows), "shadow": len(shadow_clean)},
+        "shadow": {
+            "population": CAL_POP_SHADOW,
+            "label": "SHADOW counterfactual outcomes: research only, never used by a gate",
+            "curves": shadow["curves"], "ece_mean": shadow["ece_mean"],
+            "ece_mean_label": shadow["ece_mean_label"], "built_at": shadow["built_at"],
+        },
+    }
+    if include_mixed:
+        mixed = build_calibration_curves(
+            list(live_rows) + shadow_clean, bucket_pct=bucket_pct,
+            min_sample=min_sample, population=CAL_POP_MIXED,
+        )
+        payload["mixed"] = {
+            "population": CAL_POP_MIXED,
+            "label": "MIXED live + shadow: research comparison only, never a production calibration",
+            "curves": mixed["curves"], "ece_mean": mixed["ece_mean"],
+            "ece_mean_label": mixed["ece_mean_label"], "built_at": mixed["built_at"],
+        }
+    return payload
+
+def extract_live_gate_curves(payload: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], str]:
+    """(curves, status) the live calibration gate may use from a stored payload.
+
+    The ONLY sanctioned way for a gate to obtain curves. Returns ``({}, why)``
+    unless the payload is schema >= 2 AND explicitly labelled as the live
+    population, so legacy (live+shadow merged), shadow-only, mixed and
+    unlabelled payloads all fail open instead of acting as a production
+    probability. An empty dict means "no curve": the gate then lets the alert
+    through; a missing curve is never read as evidence.
+    """
+    if not payload or not isinstance(payload, dict):
+        return {}, "no_payload"
+    if int(payload.get("schema_version") or 1) < CALIBRATION_SCHEMA_VERSION:
+        return {}, "legacy_payload_unlabelled"
+    if payload.get("population") != CAL_POP_LIVE:
+        return {}, f"population_not_live:{payload.get('population')}"
+    curves = payload.get("curves")
+    if not isinstance(curves, dict) or not curves:
+        return {}, str(payload.get("status") or "no_curves")
+    return curves, "ok"
+
+def migrate_legacy_calibration_payload(old: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Schema-1 payload (curves built from live + shadow merged) → schema 2.
+
+    The old curves cannot be split back into populations, so they are NOT kept
+    as live curves. The migrated payload has empty live curves, an explicit
+    MIGRATION_REBUILD_REQUIRED status, ``built_at = 0`` (so the age check
+    forces a rebuild from the outcome rows, which are untouched), the old stream
+    cursors (so no entry is skipped or re-read before that rebuild) and a
+    summary of what was replaced for the audit trail.
+    """
+    old = old or {}
+    old_curves = old.get("curves") or {}
+    return {
+        "schema_version": CALIBRATION_SCHEMA_VERSION,
+        "population": CAL_POP_LIVE,
+        "curves": {},
+        "ece_mean": None,
+        "ece_mean_label": "mean_per_alert_ece",
+        "built_at": 0,
+        "status": "MIGRATION_REBUILD_REQUIRED",
+        "stream_cursors": dict(old.get("stream_cursors") or {}),
+        "migrated_from": {
+            "schema_version": int(old.get("schema_version") or 1),
+            "population": "legacy_live_plus_shadow_merged",
+            "n_alert_keys": len(old_curves),
+            "ece_mean": old.get("ece_mean"),
+            "built_at": old.get("built_at"),
+        },
     }
 
 def fold_outcomes_into_calibration(calib: Dict[str, Any], rows: List[Row], min_sample: int = 15) -> int:
@@ -1304,6 +1454,154 @@ def fold_outcomes_into_calibration(calib: Dict[str, Any], rows: List[Row], min_s
         calib["ece_mean"] = round(statistics.fmean(ece_values), 4) if ece_values else None
     return folded
 
+def fold_outcomes_into_calibration_populations(calib: Dict[str, Any], live_rows: Sequence[Row], shadow_rows: Sequence[Row], min_sample: int = 15) -> Dict[str, int]:
+    """Population-aware online fold. Recorded outcomes go to the live curves (and
+    the MIXED research copy); shadow outcomes go to the shadow curves (and the
+    MIXED copy) and NEVER to the live curves. Returns rows folded per population."""
+    shadow_ok = filter_shadow_rows_for_calibration(shadow_rows)
+    counts = {"live": 0, "shadow": 0, "mixed": 0}
+    if live_rows:
+        counts["live"] = fold_outcomes_into_calibration(calib, list(live_rows), min_sample=min_sample)
+    shadow_pop = calib.get("shadow")
+    if shadow_ok and isinstance(shadow_pop, dict):
+        counts["shadow"] = fold_outcomes_into_calibration(shadow_pop, shadow_ok, min_sample=min_sample)
+    mixed_pop = calib.get("mixed")
+    if isinstance(mixed_pop, dict):
+        counts["mixed"] = fold_outcomes_into_calibration(mixed_pop, list(live_rows) + shadow_ok, min_sample=min_sample)
+    return counts
+
+# ── Stream retention, cursor-gap detection, duplicate-safe folding, ledger reconciliation ──
+# The outcome archive/ledger is authoritative. The capped Redis streams are only an
+# incremental transport: everything below exists so that a trimmed stream is reported
+# loudly (and repaired from the ledger) instead of being folded as if it were complete.
+
+GAP_NONE = "none"
+GAP_CONFIRMED = "confirmed"          # Redis says entries after the cursor were trimmed
+GAP_POSSIBLE = "possible"            # cursor entry trimmed; this server can't prove how many were lost
+GAP_CURSOR_AHEAD = "cursor_ahead"    # cursor is newer than the stream's last entry (stream recreated/flushed)
+
+def stream_id_tuple(stream_id: Any) -> Tuple[int, int]:
+    """'1700000000000-3' -> (1700000000000, 3). Malformed IDs sort as (0, 0)."""
+    try:
+        ms, _, seq = str(stream_id).partition("-")
+        return int(ms), int(seq or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+
+def classify_stream_gap(cursor: Optional[str], first_id: Optional[str], last_id: Optional[str], max_deleted_id: Optional[str] = None) -> Dict[str, Any]:
+    """Has the stream lost entries the fold never read?
+
+    ``cursor`` is the ID of the last entry already folded ("0-0" = stream was
+    empty when stamped). ``first_id`` / ``last_id`` are the oldest / newest
+    retained entries (None when empty). ``max_deleted_id`` is the stream's
+    ``max-deleted-entry-id`` from XINFO STREAM (None when the server doesn't
+    report it, e.g. Redis < 7).
+
+    * With ``max_deleted_id``: any deleted ID above the cursor is a confirmed
+      loss (nothing in this system XDELs; deletion is MAXLEN trimming).
+    * Without it: if the cursor entry is itself gone (oldest retained is newer
+      than the cursor) the stream wrapped past the cursor -> "possible".
+      A cursor at/after the oldest retained entry can't have been skipped.
+    """
+    cur = stream_id_tuple(cursor)
+    out: Dict[str, Any] = {"status": GAP_NONE, "cursor": cursor, "oldest_retained_id": first_id,
+                           "newest_id": last_id, "max_deleted_id": max_deleted_id, "lost_up_to_id": None}
+    if last_id is not None and cur > stream_id_tuple(last_id):
+        out["status"] = GAP_CURSOR_AHEAD
+        return out
+    if max_deleted_id is not None:
+        if stream_id_tuple(max_deleted_id) > cur:
+            out["status"] = GAP_CONFIRMED
+            out["lost_up_to_id"] = max_deleted_id
+        return out
+    if first_id is not None and cur != (0, 0) and cur < stream_id_tuple(first_id):
+        out["status"] = GAP_POSSIBLE
+        out["lost_up_to_id"] = first_id
+    return out
+
+def calibration_event_key(row: Row, kind: str) -> Optional[str]:
+    """Short stable identity of one resolved outcome (population + pair + alert
+    key + entry time), or None when the row can't be identified. A later "final"
+    row for the same trade shares the key, so it is never counted twice."""
+    pair, ak, ets = row.get("pair"), row.get("alert_key"), row.get("entry_ts")
+    if not pair or not ak or ets in (None, "", 0):
+        return None
+    raw = f"{kind}|{pair}|{ak}|{int(float(ets))}".encode()
+    return hashlib.blake2b(raw, digest_size=6).hexdigest()
+
+def seed_fold_keys(rows: Sequence[Row], kind: str, window: int) -> List[str]:
+    """Event keys of the ``window`` most recent rows of a (re)build. These are the
+    rows that could be read again from a stream after the build, so the online
+    fold must recognise and skip them."""
+    keyed = [(int(float(r.get("entry_ts") or 0)), calibration_event_key(r, kind)) for r in rows]
+    keyed = [(ts, k) for ts, k in keyed if k]
+    keyed.sort(key=lambda t: t[0])
+    seen: Set[str] = set()
+    out: List[str] = []
+    for _, k in keyed[-max(0, int(window)) * 2:]:      # tolerate duplicate keys, then trim
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out[-max(0, int(window)):]
+
+def dedupe_rows_for_fold(rows: Sequence[Row], kind: str, seen_keys: Sequence[str], window: int) -> Tuple[List[Row], int, List[str]]:
+    """(fresh_rows, n_skipped, updated_seen_keys) for one stream's batch. Rows whose
+    event key is already in ``seen_keys`` (already in the build, or folded earlier)
+    are skipped; unidentifiable rows are kept. The returned key list is trimmed to
+    ``window`` newest entries."""
+    seen: Set[str] = set(seen_keys)
+    ordered = list(seen_keys)
+    fresh: List[Row] = []
+    skipped = 0
+    for r in rows:
+        k = calibration_event_key(r, kind)
+        if k is not None:
+            if k in seen:
+                skipped += 1
+                continue
+            seen.add(k)
+            ordered.append(k)
+        fresh.append(r)
+    return fresh, skipped, ordered[-max(0, int(window)):] if window else []
+
+def reconcile_calibration_with_ledger(curves: Dict[str, Any], ledger_rows: Sequence[Row], min_sample: int = 15, tolerance_rows: int = 0) -> Dict[str, Any]:
+    """Compare per-alert-key sample counts in stored (online-folded) curves with the
+    authoritative ledger. ``curve_n - ledger_n`` < 0 means outcomes the ledger holds
+    never reached the curve (loss, e.g. a trimmed stream); > 0 means more rows in the
+    curve than the ledger has (a duplicate fold, or the ledger lagging the stream).
+    Keys with fewer than ``min_sample`` ledger rows legitimately have no curve."""
+    ledger_n: Dict[str, int] = defaultdict(int)
+    for r in ledger_rows:
+        ledger_n[r["alert_key"]] += 1
+    mismatches: Dict[str, Dict[str, int]] = {}
+    lost = excess = missing_curves = 0
+    for ak in set(ledger_n) | set(curves):
+        want = ledger_n.get(ak, 0)
+        have = int((curves.get(ak) or {}).get("n") or 0)
+        if ak not in curves and want < min_sample:
+            continue
+        if ak not in curves:
+            missing_curves += 1
+        diff = have - want
+        if abs(diff) > tolerance_rows:
+            mismatches[ak] = {"ledger": want, "curve": have, "diff": diff}
+            if diff < 0:
+                lost += -diff
+            else:
+                excess += diff
+    if lost:
+        status = "LOSS_SUSPECTED"
+    elif excess:
+        status = "EXCESS_SUSPECTED"
+    else:
+        status = "RECONCILED"
+    worst = sorted(mismatches.items(), key=lambda kv: -abs(kv[1]["diff"]))[:20]
+    return {"status": status, "ledger_rows": sum(ledger_n.values()),
+            "curve_rows": sum(int(c.get("n") or 0) for c in curves.values()),
+            "rows_missing_from_curves": lost, "rows_in_excess_of_ledger": excess,
+            "keys_without_curve": missing_curves, "n_mismatched_keys": len(mismatches),
+            "mismatches": dict(worst)}
+
 def build_ml_calibration_curve(predictions: List[float], labels: List[bool], n_bins: int = 10, min_sample: int = 15) -> Dict[str, Any]:
     """Calibration curve on model output: bins on raw P(profit), not conf_pct.
 
@@ -1315,18 +1613,27 @@ def build_ml_calibration_curve(predictions: List[float], labels: List[bool], n_b
     if len(predictions) != len(labels) or len(predictions) < min_sample:
         return {"buckets": [], "ece": None, "n": len(predictions)}
 
-    pairs = sorted(zip(predictions, labels), key=lambda t: t[0])
+    # Non-finite predictions have no defined rank (NaN breaks sorting and tie
+    # detection) and no bucket, so they are dropped before the sample-size test.
+    pairs = []
+    for p, y in zip(predictions, labels):
+        try:
+            pf = float(p)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(pf):
+            pairs.append((pf, y))
+    if len(pairs) < min_sample:
+        return {"buckets": [], "ece": None, "n": len(pairs), "n_dropped_nonfinite": len(predictions) - len(pairs)}
+    pairs.sort(key=lambda t: t[0])
     n = len(pairs)
     n_bins = max(1, min(n_bins, n // min_sample))
-    chunk_size = math.ceil(n / n_bins)
-    chunks = [pairs[i:i + chunk_size] for i in range(0, n, chunk_size)]
-    chunks = [c for c in chunks if c]
-    boundaries = [0.0]
-    for i in range(len(chunks) - 1):
-        prev_pred: float = chunks[i][-1][0]
-        next_pred: float = chunks[i + 1][0][0]
-        boundaries.append((prev_pred + next_pred) / 2.0)
-    boundaries.append(1.0)
+
+    # Identical predictions must stay in one bucket (same tie-expansion as
+    # build_calibration_curves). Plain slicing split a tied value across two
+    # chunks, leaving a zero-width bucket and a lookup that only saw part of it.
+    chunks = _tie_safe_chunks(pairs, lambda t: t[0], n_bins)
+    boundaries = _tie_safe_boundaries(chunks, lambda t: t[0], 0.0, 1.0, 4)
     out = []
     for idx, chunk in enumerate(chunks):
         n_c = len(chunk)
@@ -1335,8 +1642,8 @@ def build_ml_calibration_curve(predictions: List[float], labels: List[bool], n_b
         lo, hi, _ = wilson_ci(wins, n_c)
         pred = statistics.mean(p for p, _ in chunk)
         out.append({
-            "lo": round(boundaries[idx], 4),
-            "hi": round(boundaries[idx + 1], 4),
+            "lo": boundaries[idx],
+            "hi": boundaries[idx + 1],
             "predicted": round(pred, 4),
             "observed": round(wr, 4),
             "n": n_c,
@@ -1404,3 +1711,278 @@ def ml_calibration_lookup(curve: Dict[str, Any], p_win: float, min_sample: int =
     if not chosen.get("trusted") or chosen["n"] < min_sample:
         return None, "thin_bucket_fail_open"
     return chosen["observed"], "ok"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Probability recalibration: Platt vs isotonic, evaluated leakage-safe
+# ═══════════════════════════════════════════════════════════════════════
+# A raw confluence score (conf_pct) is a weighted vote share, NOT a probability.
+# These functions learn a mapping score -> P(win) from resolved outcomes and judge
+# it ONLY on later, unseen outcomes. Nothing here changes any gate: the result is
+# a report, and `auto_enable_probability_gate` is always False.
+
+def _sigmoid_np(z: Any) -> Any:
+    return 1.0 / (1.0 + np.exp(-np.clip(z, -35.0, 35.0)))
+
+def fit_platt(scores: Sequence[float], labels: Sequence[Any], l2: float = 1e-3, max_iter: int = 60) -> Dict[str, Any]:
+    """Platt scaling: P(win) = sigmoid(a * z + b), z = standardised score. Fit by
+    damped Newton steps on cross-entropy with Platt's smoothed targets (never
+    exactly 0/1) and a tiny ridge on the slope. Degenerate input (one class or a
+    constant score) returns a constant at the smoothed base rate."""
+    x = np.asarray(scores, dtype=float)
+    y = (np.asarray(labels, dtype=float) > 0.5).astype(float)
+    n, n_pos = len(x), float(y.sum())
+    n_neg = n - n_pos
+    if n < 2 or n_pos == 0 or n_neg == 0 or float(np.ptp(x)) < 1e-12:
+        base = (n_pos + 1.0) / (n + 2.0)
+        return {"kind": "platt", "a": 0.0, "b": float(np.log(base / (1.0 - base))), "mu": 0.0, "sd": 1.0, "degenerate": True, "n": n}
+    t = np.where(y > 0.5, (n_pos + 1.0) / (n_pos + 2.0), 1.0 / (n_neg + 2.0))
+    mu, sd = float(x.mean()), float(x.std()) or 1.0
+    X = np.column_stack([(x - mu) / sd, np.ones(n)])
+    ridge = np.diag([l2, 0.0])
+    w = np.zeros(2)
+    for _ in range(max_iter):
+        p = _sigmoid_np(X @ w)
+        grad = X.T @ (p - t) + ridge @ w
+        hess = (X.T * (p * (1.0 - p) + 1e-9)) @ X + ridge + 1e-9 * np.eye(2)
+        step = np.linalg.solve(hess, grad)
+        w = w - step
+        if float(np.abs(step).max()) < 1e-9:
+            break
+    return {"kind": "platt", "a": float(w[0]), "b": float(w[1]), "mu": mu, "sd": sd, "degenerate": False, "n": n}
+
+def predict_platt(model: Dict[str, Any], scores: Sequence[float]) -> Any:
+    z = (np.asarray(scores, dtype=float) - model["mu"]) / (model["sd"] or 1.0)
+    return _sigmoid_np(model["a"] * z + model["b"])
+
+def fit_isotonic(scores: Sequence[float], labels: Sequence[Any]) -> Dict[str, Any]:
+    """Isotonic regression (pool-adjacent-violators) of win on score: the best
+    non-decreasing step function. Equal scores are pooled first, so a tied score
+    always gets one value. Predictions outside the fitted score range clamp to the
+    nearest end value."""
+    x = np.asarray(scores, dtype=float)
+    y = (np.asarray(labels, dtype=float) > 0.5).astype(float)
+    if len(x) == 0:
+        return {"kind": "isotonic", "x": [], "y": [], "n": 0}
+    order = np.argsort(x, kind="mergesort")
+    x, y = x[order], y[order]
+    ux, start = np.unique(x, return_index=True)
+    ends = np.append(start[1:], len(x))
+    w = (ends - start).astype(float)
+    m = np.array([y[s:e].mean() for s, e in zip(start, ends)])
+    # blocks of [sum of w*m, total weight, number of unique scores covered]
+    blocks: List[List[float]] = []
+    for mi, wi in zip(m, w):
+        blocks.append([mi * wi, wi, 1])
+        while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] > blocks[-1][0] / blocks[-1][1]:
+            s2, w2, c2 = blocks.pop()
+            blocks[-1][0] += s2
+            blocks[-1][1] += w2
+            blocks[-1][2] += c2
+    fitted: List[float] = []
+    for s_, w_, c_ in blocks:
+        fitted.extend([s_ / w_] * int(c_))
+    return {"kind": "isotonic", "x": [float(v) for v in ux], "y": [float(v) for v in fitted], "n": int(len(x))}
+
+def predict_isotonic(model: Dict[str, Any], scores: Sequence[float]) -> Any:
+    if not model["x"]:
+        return np.full(len(scores), 0.5)
+    return np.interp(np.asarray(scores, dtype=float), model["x"], model["y"])
+
+def fit_recalibrators(scores: Sequence[float], labels: Sequence[Any]) -> Dict[str, Any]:
+    """Both recalibrators fitted on the same resolved outcomes (scores are raw
+    probabilities-of-sorts in 0..1, i.e. conf_pct / 100)."""
+    return {"platt": fit_platt(scores, labels), "isotonic": fit_isotonic(scores, labels),
+            "base_rate": float(np.mean(np.asarray(labels, dtype=float) > 0.5)) if len(labels) else None}
+
+def apply_recalibrators(models: Dict[str, Any], raw: float) -> Dict[str, Any]:
+    """Calibrated probabilities with the RAW score retained beside them."""
+    return {"raw_score": float(raw),
+            "platt": round(float(predict_platt(models["platt"], [raw])[0]), 4),
+            "isotonic": round(float(predict_isotonic(models["isotonic"], [raw])[0]), 4)}
+
+def _brier_np(p: Any, y: Any) -> float:
+    return float(np.mean((np.asarray(p, dtype=float) - np.asarray(y, dtype=float)) ** 2))
+
+def _ece_np(p: Any, y: Any, n_bins: int = 10) -> Optional[float]:
+    """Equal-frequency, tie-safe ECE of predicted probabilities p against 0/1 y."""
+    pairs = sorted(zip(map(float, p), map(float, y)), key=lambda t: t[0])
+    n = len(pairs)
+    if n < 2:
+        return None
+    chunks = _tie_safe_chunks(pairs, lambda t: t[0], max(1, min(n_bins, n // 5 or 1)))
+    return float(sum(len(c) / n * abs(sum(v for _, v in c) / len(c) - sum(q for q, _ in c) / len(c)) for c in chunks))
+
+def _block_bootstrap_indices(n: int, block: int, rng: Any) -> Any:
+    n_blocks = int(math.ceil(n / block))
+    starts = rng.integers(0, max(1, n - block + 1), size=n_blocks)
+    return np.concatenate([np.arange(s, s + block) for s in starts])[:n]
+
+def _ci(values: Sequence[float]) -> List[float]:
+    return [round(float(np.percentile(values, 2.5)), 5), round(float(np.percentile(values, 97.5)), 5)]
+
+def walk_forward_recalibration_eval(rows: Sequence[Row], n_folds: int = 4, min_train: int = 60, min_test: int = 15,
+                                    horizon_sec: Optional[int] = None, embargo_sec: int = 900,
+                                    n_boot: int = 200, seed: int = 7, ece_bins: int = 10,
+                                    score_scale: float = 100.0, keep_oos: int = 50) -> Dict[str, Any]:
+    """Platt vs isotonic vs raw score vs base rate, judged on unseen outcomes only.
+
+    Expanding-window walk-forward on ``entry_ts``. For each test block the models are
+    fitted ONLY on earlier rows whose outcome was already known before the block began:
+    a training row is kept only if its resolution time (``resolved_ts`` when present,
+    else entry_ts + horizon_sec, the worst-case outcome horizon) is earlier than the
+    block start minus ``embargo_sec`` (purge: overlapping outcome horizons can't leak).
+    Rows sharing an entry_ts (same candle, correlated) are never split across the
+    train/test boundary, and the first ``embargo_sec`` of each test block is skipped.
+    Test rows are scored by models that never saw them; the pooled out-of-sample
+    predictions are compared by Brier score and ECE, with moving-block bootstrap 95%
+    intervals (paired for differences). A recalibrator is "preferred" only if its
+    Brier is significantly below the raw score's; otherwise the answer is "none".
+    The raw score is kept beside every calibrated value.
+    """
+    if horizon_sec is None:
+        horizon_sec = (max(0, int(getattr(cfg, "OUTCOME_FILL_DELAY_CANDLES", 1))) + int(cfg.OUTCOME_LOOKAHEAD_CANDLES) + 1) * 900
+    base: Dict[str, Any] = {
+        "population": CAL_POP_LIVE, "score_kind": "raw_confluence_score (conf_pct/100, NOT a probability)",
+        "auto_enable_probability_gate": False, "horizon_sec": int(horizon_sec), "embargo_sec": int(embargo_sec),
+        "methods_compared": ["raw_score", "base_rate", "platt", "isotonic"],
+    }
+    clean: List[Dict[str, Any]] = []
+    for r in rows:
+        try:
+            ts, conf = float(r.get("entry_ts") or 0), float(r.get("conf_pct"))
+        except (TypeError, ValueError):
+            continue
+        if ts > 0 and math.isfinite(conf) and r.get("win") is not None:
+            res = r.get("resolved_ts")
+            try:
+                res = float(res) if res is not None and float(res) > ts else ts + horizon_sec
+            except (TypeError, ValueError):
+                res = ts + horizon_sec
+            clean.append({"ts": ts, "res": res, "x": min(1.0, max(0.0, conf / score_scale)), "y": 1.0 if r["win"] else 0.0})
+    clean.sort(key=lambda d: d["ts"])
+    n = len(clean)
+    base["n_rows"] = n
+    first_test = max(int(min_train), n // 2)
+    if n < first_test + n_folds * min_test:
+        return {**base, "status": "INSUFFICIENT_DATA", "n_oos": 0,
+                "reason": f"need >= {first_test + n_folds * min_test} resolved rows for {n_folds} folds, have {n}"}
+    # block edges by count, then pushed forward so equal timestamps stay together
+    edges = [first_test + round(i * (n - first_test) / n_folds) for i in range(n_folds + 1)]
+    for i in range(1, len(edges) - 1):
+        while edges[i] < n and clean[edges[i]]["ts"] == clean[edges[i] - 1]["ts"]:
+            edges[i] += 1
+    edges[0] = first_test
+    while edges[0] < n and clean[edges[0]]["ts"] == clean[edges[0] - 1]["ts"]:
+        edges[0] += 1
+    edges[-1] = n
+    oos: Dict[str, List[float]] = {k: [] for k in ("x", "y", "platt", "isotonic", "base_rate", "ts", "fold")}
+    folds_used, folds_skipped = [], []
+    for f in range(n_folds):
+        lo, hi = edges[f], edges[f + 1]
+        if lo >= hi:
+            continue
+        t0 = clean[lo]["ts"]
+        train = [d for d in clean[:lo] if d["res"] < t0 - embargo_sec]
+        test = [d for d in clean[lo:hi] if d["ts"] >= t0 + embargo_sec]
+        if len(train) < min_train or len(test) < min_test:
+            folds_skipped.append({"fold": f, "train": len(train), "test": len(test)})
+            continue
+        xs, ys = [d["x"] for d in train], [d["y"] for d in train]
+        mdl = fit_recalibrators(xs, ys)
+        tx = np.array([d["x"] for d in test])
+        oos["x"] += list(tx)
+        oos["y"] += [d["y"] for d in test]
+        oos["ts"] += [d["ts"] for d in test]
+        oos["platt"] += list(predict_platt(mdl["platt"], tx))
+        oos["isotonic"] += list(predict_isotonic(mdl["isotonic"], tx))
+        oos["base_rate"] += [mdl["base_rate"]] * len(test)
+        oos["fold"] += [f] * len(test)
+        folds_used.append({"fold": f, "train": len(train), "test": len(test), "test_start_ts": int(t0)})
+    m = len(oos["y"])
+    base.update(n_folds_requested=n_folds, folds_used=folds_used, folds_skipped=folds_skipped, n_oos=m)
+    if not folds_used or m < min_test:
+        return {**base, "status": "INSUFFICIENT_DATA", "reason": "no fold had enough purged training rows and unseen test rows"}
+    y = np.array(oos["y"])
+    preds = {"raw_score": np.array(oos["x"]), "base_rate": np.array(oos["base_rate"]),
+             "platt": np.array(oos["platt"]), "isotonic": np.array(oos["isotonic"])}
+    rng = np.random.default_rng(seed)
+    block = max(5, int(math.sqrt(m)))
+    boots = [_block_bootstrap_indices(m, block, rng) for _ in range(int(n_boot))]
+    methods: Dict[str, Any] = {}
+    for name, p in preds.items():
+        bs = [_brier_np(p[ix], y[ix]) for ix in boots]
+        es = [e for e in (_ece_np(p[ix], y[ix], ece_bins) for ix in boots) if e is not None]
+        methods[name] = {"brier": round(_brier_np(p, y), 5), "brier_ci95": _ci(bs),
+                         "ece": None if _ece_np(p, y, ece_bins) is None else round(_ece_np(p, y, ece_bins), 5),
+                         "ece_ci95": _ci(es) if es else None}
+    sq = {k: (v - y) ** 2 for k, v in preds.items()}
+
+    def _paired(a: str, b: str) -> Dict[str, Any]:       # mean Brier(a) - Brier(b); < 0 means a is better
+        d = sq[a] - sq[b]
+        ci = _ci([float(d[ix].mean()) for ix in boots])
+        return {"brier_diff": round(float(d.mean()), 5), "ci95": ci, "a_significantly_better": ci[1] < 0, "b_significantly_better": ci[0] > 0}
+
+    paired = {f"{a}_vs_raw": _paired(a, "raw_score") for a in ("platt", "isotonic")}
+    paired.update({f"{a}_vs_base_rate": _paired(a, "base_rate") for a in ("platt", "isotonic", "raw_score")})
+    paired["isotonic_vs_platt"] = _paired("isotonic", "platt")
+    fixes_level = [a for a in ("platt", "isotonic") if paired[f"{a}_vs_raw"]["a_significantly_better"]]
+    informative = any(paired[f"{a}_vs_base_rate"]["a_significantly_better"] for a in ("platt", "isotonic", "raw_score"))
+    # A recalibrator is only "preferred" if it adds information: beats the raw score AND the
+    # constant base rate. Beating the raw score alone just means the raw score's level is wrong
+    # (a vote share is not a probability); a constant would do as well.
+    useful = [a for a in fixes_level if paired[f"{a}_vs_base_rate"]["a_significantly_better"]]
+    preferred = min(useful, key=lambda a: methods[a]["brier"]) if useful else "none"
+    if preferred != "none":
+        recommendation = f"{preferred} recalibration beats both the raw score and the base rate out of sample"
+    elif fixes_level:
+        recommendation = ("recalibration fixes the raw score's LEVEL (it beats the raw score) but is not better than "
+                          "the constant base rate out of sample: the score carries no demonstrated ranking information")
+    else:
+        recommendation = "no recalibrator is significantly better than the raw score out of sample"
+    order = np.argsort(oos["ts"])[-int(keep_oos):] if keep_oos else []
+    return {**base, "status": "OK", "methods": methods, "paired": paired, "preferred": preferred,
+            "score_is_informative": bool(informative), "beats_raw_score": fixes_level,
+            "recommendation": recommendation,
+            "uncertainty": f"moving-block bootstrap ({int(n_boot)} resamples, block={block}), 95% interval, n_oos={m}",
+            "oos_sample": [{"entry_ts": int(oos["ts"][i]), "raw_score": round(float(oos["x"][i]), 4),
+                            "platt": round(float(oos["platt"][i]), 4), "isotonic": round(float(oos["isotonic"][i]), 4),
+                            "win": bool(oos["y"][i])} for i in order]}
+
+def build_ece_report(live_rows: Sequence[Row], curves: Dict[str, Any], min_sample: int = 15,
+                     ml_curve: Optional[Dict[str, Any]] = None, walk_forward: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Calibration-quality report with each measurement named for what it is.
+
+    * raw_score_discrepancy: how far the confluence score (conf_pct/100, read AS IF it
+      were a probability) is from the observed win rate. In-sample, descriptive; the
+      score is not a probability, so this is a discrepancy, not a calibration claim.
+      Reported per alert key, equal-weight mean of the keys, n-weighted mean, and pooled
+      over all live rows, plus the Brier score of the raw score.
+    * recalibrated_oos: the walk-forward result (Platt/isotonic, unseen outcomes only).
+    * ml_model: the ML classifier's own calibration, kept apart from the score's.
+    """
+    per_alert = {ak: {"ece": c.get("ece"), "n": int(c.get("n") or 0)} for ak, c in (curves or {}).items() if c.get("ece") is not None}
+    eces = [v["ece"] for v in per_alert.values()]
+    tot_n = sum(v["n"] for v in per_alert.values())
+    pairs = [(min(1.0, max(0.0, float(r["conf_pct"]) / 100.0)), 1.0 if r["win"] else 0.0)
+             for r in live_rows if r.get("conf_pct") is not None and r.get("win") is not None]
+    pooled = brier = None
+    if len(pairs) >= max(2, int(min_sample)):
+        p, yv = np.array([a for a, _ in pairs]), np.array([b for _, b in pairs])
+        pooled = _ece_np(p, yv, 10)
+        brier = _brier_np(p, yv)
+    return {
+        "population": CAL_POP_LIVE,
+        "raw_score_discrepancy": {
+            "label": "RAW SCORE vs OBSERVED WIN RATE: in-sample discrepancy, the score is not a probability",
+            "per_alert_key": per_alert,
+            "equal_weight_mean_per_alert_ece": round(statistics.fmean(eces), 4) if eces else None,
+            "n_weighted_mean_per_alert_ece": round(sum(v["ece"] * v["n"] for v in per_alert.values()) / tot_n, 4) if tot_n else None,
+            "pooled_ece": None if pooled is None else round(pooled, 4),
+            "brier_raw_score": None if brier is None else round(brier, 5),
+            "n_rows": len(pairs), "n_alert_keys": len(per_alert),
+        },
+        "recalibrated_oos": walk_forward if walk_forward is not None else {"status": "NOT_RUN"},
+        "ml_model": ({"label": "ML MODEL calibration (separate from the confluence score)", "ece": ml_curve.get("ece"), "n": ml_curve.get("n")}
+                     if ml_curve else {"label": "ML MODEL calibration (separate from the confluence score)", "ece": None, "n": 0}),
+    }

@@ -4,6 +4,7 @@ Split out of the original module without logic changes; the original
 module remains as a facade re-exporting every name."""
 from __future__ import annotations
 import logging
+import textwrap
 import unicodedata
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -1987,7 +1988,58 @@ def _sec_health(F: Dict[str, Any], cfg) -> List[_Piece]:
         lines.append(f"{icon} {label}")
         lines.extend(textwrap.wrap(detail, 38, initial_indent="   ", subsequent_indent="   "))
     out.extend(_c_split(lines))
+    out.extend(_calibration_quality_block(F))
     out.append(_p("OVERALL: " + _health_overall(rows)))
+    return out
+
+def _calibration_quality_block(F: Dict[str, Any]) -> List[_Piece]:
+    """Calibration quality with every measurement labelled for what it is: the raw
+    confluence score is a vote share, not a probability, so its ECE is a DISCREPANCY
+    against observed win rate; recalibrated probabilities are judged out of sample;
+    the ML model's calibration is a separate line."""
+    out: List[_Piece] = []
+    cq = (F.get("ai") or {}).get("calibration_quality")
+    if not isinstance(cq, dict):
+        return out                                   # nothing computed this run: add no noise
+
+    def _f(v: Any, nd: int = 3) -> str:
+        return f"{v:.{nd}f}" if isinstance(v, (int, float)) else "n/a"
+
+    raw = cq.get("raw_score_discrepancy") or {}
+    lines = [
+        "📐 CALIBRATION QUALITY",
+        "",
+        "RAW SCORE vs OBSERVED WIN RATE",
+        "(confluence score is a vote share, NOT a probability;",
+        " in-sample, recorded/live outcomes only, shadow excluded)",
+        f"  mean per alert (equal weight) : {_f(raw.get('equal_weight_mean_per_alert_ece'))}",
+        f"  mean per alert (n-weighted)   : {_f(raw.get('n_weighted_mean_per_alert_ece'))}",
+        f"  pooled over all rows          : {_f(raw.get('pooled_ece'))}",
+        f"  Brier of raw score            : {_f(raw.get('brier_raw_score'), 4)}",
+        f"  rows / alert keys             : {raw.get('n_rows', 0)} / {raw.get('n_alert_keys', 0)}",
+    ]
+    worst = sorted((raw.get("per_alert_key") or {}).items(), key=lambda kv: -(kv[1].get("ece") or 0))[:3]
+    if worst:
+        lines.append("  worst alerts: " + ", ".join(f"{k} {v['ece']:.2f} (n={v['n']})" for k, v in worst))
+    wf = cq.get("recalibrated_oos") or {}
+    lines += ["", "RECALIBRATED PROBABILITY, OUT OF SAMPLE"]
+    if wf.get("status") != "OK":
+        lines.append(f"  not evaluated: {wf.get('reason') or wf.get('status') or 'n/a'}")
+    else:
+        lines.append(f"  walk-forward, unseen outcomes only: n_oos={wf['n_oos']}, folds={len(wf['folds_used'])}")
+        lines.append("  method      Brier  [95% CI]          ECE")
+        for name in ("raw_score", "base_rate", "platt", "isotonic"):
+            m = (wf.get("methods") or {}).get(name)
+            if m:
+                lo, hi = m["brier_ci95"]
+                lines.append(f"  {name:<11} {m['brier']:.4f} [{lo:.4f},{hi:.4f}]  {_f(m['ece'])}")
+        lines.append(f"  preferred: {wf.get('preferred')}  | score informative vs base rate: {'yes' if wf.get('score_is_informative') else 'no'}")
+        lines.extend(textwrap.wrap(str(wf.get("recommendation") or ""), 52, initial_indent="  -> ", subsequent_indent="     "))
+        lines.append(f"  {wf.get('uncertainty')}")
+    ml = cq.get("ml_model") or {}
+    lines += ["", f"ML MODEL calibration (separate): ECE {_f(ml.get('ece'))} on n={ml.get('n', 0)}",
+              "", "Report only: no probability-based gate is enabled by this section."]
+    out.extend(_c_split(lines))
     return out
 
 _REPORT_SECTIONS = (

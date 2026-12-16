@@ -3759,7 +3759,7 @@ class RedisStateStore:
                             write_pipe.xadd(
                                 RedisKeyPrefix.OUTCOME_LOG_STREAM,
                                 cast(Any, stream_fields),
-                                maxlen=1000,
+                                maxlen=int(getattr(cfg, "OUTCOME_STREAM_MAXLEN", 1000)),
                                 approximate=True,
                             )
                         write_pipe.delete(key)
@@ -4048,7 +4048,7 @@ class RedisStateStore:
                                 write_pipe.xadd(
                                     RedisKeyPrefix.SHADOW_LOG_STREAM,
                                     cast(Any, shadow_stream_fields),
-                                    maxlen=1000,
+                                    maxlen=int(getattr(cfg, "OUTCOME_STREAM_MAXLEN", 1000)),
                                     approximate=True,
                                 )
                             if conf_pct >= hiconf_pct and not is_smc_key(str(alert_key)):
