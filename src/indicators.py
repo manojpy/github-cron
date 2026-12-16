@@ -3014,6 +3014,8 @@ def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
     if age <= int(cfg_obj.HIDDEN_DIV_WATCH_MAX_AGE_BARS):
         out["watch"] = {
             "is_buy": bool(is_buy), "idx": int(i15), "ts": int(ts[i15]), "j2_ts": int(ts[j2]), "age": age,
+            "sep": int(info.get("sep", 0)),
+            "ppo_div": int(info.get("ppo_div", 0)), "rsi_div": int(info.get("rsi_div", 0)),
             "mom_div": int(info.get("mom_div", 0)), "vol_div": int(info.get("vol_div", 0)), "vol_vote": int(info.get("vol_vote", 0)),
             "vol_ratio": info.get("vol_ratio"), "level": void,
         }
