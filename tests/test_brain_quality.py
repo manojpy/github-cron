@@ -556,6 +556,7 @@ class _FakeRedis:
         self.streams = {"outcome_log_stream": [], "shadow_log_stream": []}
         self.kv = {}
         self._seq = 0
+        self.max_deleted = {}
 
     def add(self, stream, fields):
         self._seq += 1
@@ -568,8 +569,24 @@ class _FakeRedis:
         def key_of(i):
             ms, seq = i.split("-")
             return (int(ms), int(seq))
-        out = [e for e in self.streams[key] if key_of(e[0]) >= key_of(min)]
+        out = [e for e in self.streams[key] if min == "-" or key_of(e[0]) >= key_of(min)]
         return out[:count] if count else out
+
+    # -- retention helpers used by the stream-gap tests ---------------------
+    has_xinfo = False
+
+    def trim(self, stream, keep):
+        """MAXLEN-style trim: drop the oldest entries, remember the newest dropped ID."""
+        dropped, self.streams[stream] = self.streams[stream][:-keep], self.streams[stream][-keep:]
+        if dropped:
+            self.max_deleted[stream] = dropped[-1][0]
+
+    async def xinfo_stream(self, key):
+        if not self.has_xinfo:
+            raise AttributeError("XINFO STREAM unsupported")
+        s = self.streams[key]
+        return {"length": len(s), "first-entry": list(s[0]) if s else None, "last-entry": list(s[-1]) if s else None,
+                "max-deleted-entry-id": self.max_deleted.get(key, "0-0")}
 
     async def get(self, k):
         return self.kv.get(k)
@@ -1440,3 +1457,823 @@ def test_win_rate_filter_verdict_leans_on_the_alert_keys_overall_rate(monkeypatc
 
 
 
+
+
+# ======================================================================
+# Calibration audit, batch 1: tie-safe ML calibration buckets
+# ======================================================================
+def _assert_curve_is_sound(curve, preds, hi_edge=1.0):
+    """Ascending, contiguous, no zero-width bucket, and every bucket holds exactly
+    the predictions the lookup range [lo, hi) (last bucket also hi) assigns to it."""
+    b = curve["buckets"]
+    assert b and b[0]["lo"] == 0.0 and b[-1]["hi"] == hi_edge
+    for i, bk in enumerate(b):
+        assert bk["lo"] < bk["hi"]                                   # no zero-width bucket
+        if i:
+            assert bk["lo"] == b[i - 1]["hi"]                        # contiguous, ascending
+            assert bk["predicted"] >= b[i - 1]["predicted"]          # (stored rounded to 4dp)
+    assert sum(bk["n"] for bk in b) == len(preds) == curve["n"]
+    for i, bk in enumerate(b):
+        last = i == len(b) - 1
+        inside = [p for p in preds if bk["lo"] <= p < bk["hi"] or (last and p == bk["hi"])]
+        assert len(inside) == bk["n"]                                # lookup sees ALL of the bucket's rows
+
+
+def test_ml_curve_ties_stay_in_one_bucket():
+    # 12 x 0.2 then 18 x 0.7: equal-frequency slicing (chunk 10) used to cut the 0.2 run 10/2.
+    preds = [0.2] * 12 + [0.7] * 18
+    labels = [i < 3 for i in range(12)] + [i < 12 for i in range(18)]
+    curve = engine.build_ml_calibration_curve(preds, labels, n_bins=3, min_sample=10)
+    assert [bk["n"] for bk in curve["buckets"]] == [12, 18]
+    assert [bk["observed"] for bk in curve["buckets"]] == [0.25, round(12 / 18, 4)]
+    _assert_curve_is_sound(curve, preds)
+
+
+def test_ml_curve_all_identical_predictions_is_one_bucket():
+    preds = [0.4] * 50
+    labels = [i % 2 == 0 for i in range(50)]
+    curve = engine.build_ml_calibration_curve(preds, labels, n_bins=10, min_sample=5)
+    assert len(curve["buckets"]) == 1
+    bk = curve["buckets"][0]
+    assert (bk["lo"], bk["hi"], bk["n"], bk["trusted"]) == (0.0, 1.0, 50, True)
+    assert engine.ml_calibration_lookup(curve, 0.4, min_sample=5) == (0.5, "ok")
+    assert engine.ml_calibration_lookup(curve, 0.0, min_sample=5) == (0.5, "ok")
+    assert engine.ml_calibration_lookup(curve, 1.0, min_sample=5) == (0.5, "ok")
+
+
+def test_ml_curve_random_heavy_ties_invariants():
+    for seed in range(25):
+        rnd = random.Random(seed)
+        levels = [round(rnd.random(), 3) for _ in range(rnd.randint(1, 12))]
+        preds = [rnd.choice(levels) for _ in range(rnd.randint(30, 300))]
+        labels = [rnd.random() < 0.5 for _ in preds]
+        curve = engine.build_ml_calibration_curve(preds, labels, n_bins=10, min_sample=10)
+        assert curve["buckets"], seed
+        _assert_curve_is_sound(curve, preds)
+
+
+def test_ml_lookup_at_exact_bucket_boundaries():
+    preds = [0.2] * 20 + [0.8] * 20
+    labels = [i < 4 for i in range(20)] + [i < 16 for i in range(20)]     # observed 0.2 / 0.8
+    curve = engine.build_ml_calibration_curve(preds, labels, n_bins=2, min_sample=10)
+    edge = curve["buckets"][0]["hi"]
+    assert edge == curve["buckets"][1]["lo"] == 0.5
+    look = lambda p: engine.ml_calibration_lookup(curve, p, min_sample=10)
+    assert look(0.0) == (0.2, "ok")
+    assert look(0.2) == (0.2, "ok")
+    assert look(0.49999) == (0.2, "ok")
+    assert look(edge) == (0.8, "ok")                  # a boundary value belongs to the UPPER bucket
+    assert look(0.8) == (0.8, "ok")
+    assert look(1.0) == (0.8, "ok")                   # top edge is inclusive
+    assert look(1.0001) == (None, "out_of_range_fail_open")
+    assert look(-0.0001) == (None, "out_of_range_fail_open")
+
+
+def test_ml_curve_rounding_never_moves_an_edge_across_data():
+    # 0.12341 / 0.12343 are only 2e-5 apart: a 4-decimal midpoint (0.1234) would sit BELOW 0.12341.
+    preds = [0.12341] * 15 + [0.12343] * 15
+    labels = [i < 5 for i in range(15)] + [i < 10 for i in range(15)]
+    curve = engine.build_ml_calibration_curve(preds, labels, n_bins=2, min_sample=10)
+    assert [bk["n"] for bk in curve["buckets"]] == [15, 15]
+    _assert_curve_is_sound(curve, preds)
+    assert engine.ml_calibration_lookup(curve, 0.12341, 10)[0] == round(5 / 15, 4)
+    assert engine.ml_calibration_lookup(curve, 0.12343, 10)[0] == round(10 / 15, 4)
+
+
+def test_ml_curve_min_sample_and_nonfinite_handling():
+    assert engine.build_ml_calibration_curve([0.5] * 9, [True] * 9, min_sample=10)["buckets"] == []
+    assert engine.build_ml_calibration_curve([0.5] * 10, [True] * 9, min_sample=10)["buckets"] == []   # length mismatch
+    preds = [float("nan")] * 5 + [0.3] * 10 + [0.6] * 10
+    labels = [True] * 5 + [False] * 10 + [True] * 10
+    curve = engine.build_ml_calibration_curve(preds, labels, n_bins=5, min_sample=10)
+    assert curve["n"] == 20 and [bk["n"] for bk in curve["buckets"]] == [10, 10]
+    # NaNs pushing the usable sample under the minimum -> no curve, never a half-built one
+    thin = engine.build_ml_calibration_curve([float("nan")] * 8 + [0.5] * 5, [True] * 13, min_sample=10)
+    assert thin["buckets"] == [] and thin["ece"] is None
+
+
+def test_confluence_curve_ties_all_identical_and_boundaries():
+    rows = [{"alert_key": "k", "conf_pct": 60.0, "win": i % 3 == 0} for i in range(40)]
+    one = engine.build_calibration_curves(rows, bucket_pct=5.0, min_sample=10)["curves"]["k"]
+    assert len(one["buckets"]) == 1 and (one["buckets"][0]["lo"], one["buckets"][0]["hi"]) == (0.0, 100.0)
+    # 12 x 55 then 18 x 70 -> chunk size 10 must not cut the 55 run
+    rows = [{"alert_key": "k", "conf_pct": 55.0, "win": i < 3} for i in range(12)] + \
+           [{"alert_key": "k", "conf_pct": 70.0, "win": i < 12} for i in range(18)]
+    curve = engine.build_calibration_curves(rows, bucket_pct=33.4, min_sample=10)["curves"]["k"]
+    assert [bk["n"] for bk in curve["buckets"]] == [12, 18]
+    ok_lo, wr_lo, _ = calibration_gate_decision(curve, 55.0, target_wr=0.5, min_sample=10)
+    assert wr_lo == 0.25
+    edge = curve["buckets"][0]["hi"]
+    assert calibration_gate_decision(curve, edge, target_wr=0.5, min_sample=10)[1] == round(12 / 18, 4)
+    # near-identical conf_pct values: 2-decimal rounding must not move the edge across data
+    rows = [{"alert_key": "k", "conf_pct": 70.001, "win": True} for _ in range(15)] + \
+           [{"alert_key": "k", "conf_pct": 70.003, "win": False} for _ in range(15)]
+    c2 = engine.build_calibration_curves(rows, bucket_pct=50.0, min_sample=10)["curves"]["k"]
+    assert [bk["n"] for bk in c2["buckets"]] == [15, 15]
+    assert calibration_gate_decision(c2, 70.001, 0.5, min_sample=10)[1] == 1.0
+    assert calibration_gate_decision(c2, 70.003, 0.5, min_sample=10)[1] == 0.0
+
+
+# ======================================================================
+# Calibration audit, batch 2: live / shadow / mixed separation
+# ======================================================================
+def _pop_rows(ak, n, p_win, seed, lo=50.0, hi=90.0, rejection=None):
+    rnd = random.Random(seed)
+    rows = [{"alert_key": ak, "conf_pct": rnd.uniform(lo, hi), "win": rnd.random() < p_win} for _ in range(n)]
+    if rejection:
+        for r in rows:
+            r["rejection_reason"] = rejection
+    return rows
+
+
+def test_populations_are_built_separately_with_live_only_counts_and_wilson():
+    live = _pop_rows("k", 60, 0.20, 1)
+    shadow = _pop_rows("k", 400, 0.80, 2)
+    pay = engine.build_calibration_populations(live, shadow, bucket_pct=50.0, min_sample=15)
+    assert pay["schema_version"] == engine.CALIBRATION_SCHEMA_VERSION and pay["population"] == "live"
+    live_curve = pay["curves"]["k"]
+    assert live_curve["n"] == 60 and sum(b["n"] for b in live_curve["buckets"]) == 60      # no shadow row counted
+    assert pay["shadow"]["curves"]["k"]["n"] == 400
+    assert pay["mixed"]["population"] == "MIXED_RESEARCH_ONLY" and pay["mixed"]["curves"]["k"]["n"] == 460
+    assert pay["n_rows"] == {"live": 60, "shadow": 400}
+    for b in live_curve["buckets"]:                                                         # Wilson from live wins/n only
+        wins = round(b["observed"] * b["n"])
+        lo, hi, _ = engine.wilson_ci(wins, b["n"])
+        assert (b["wilson_lo"], b["wilson_hi"]) == (round(lo, 4), round(hi, 4))
+    assert max(b["observed"] for b in live_curve["buckets"]) < 0.5                          # live 20% WR, not pulled up by shadow 80%
+    assert min(b["observed"] for b in pay["shadow"]["curves"]["k"]["buckets"]) > 0.5
+
+
+def test_shadow_cannot_make_the_live_gate_more_confident_or_create_a_live_curve():
+    # key has only 10 live rows (< min_sample) but 300 shadow rows: no live curve may exist.
+    pay = engine.build_calibration_populations(_pop_rows("thin", 10, 0.9, 3), _pop_rows("thin", 300, 0.9, 4), min_sample=15)
+    assert "thin" not in pay["curves"] and "thin" in pay["shadow"]["curves"]
+    curves, status = engine.extract_live_gate_curves(pay)
+    assert curves == {} and status == "no_curves"                                          # gate sees no curve -> fails open
+    # live data says "bad" (15% WR, n=80); shadow says "great": the gate must still block on the live evidence.
+    pay = engine.build_calibration_populations(_pop_rows("k", 80, 0.15, 5), _pop_rows("k", 800, 0.85, 6), bucket_pct=100.0, min_sample=15)
+    curves, status = engine.extract_live_gate_curves(pay)
+    assert status == "ok"
+    ok, cal_wr, _ = engine.calibration_gate_decision(curves["k"], 70.0, target_wr=0.5, min_sample=15, slack=0.05)
+    assert ok is False and cal_wr < 0.3
+    merged = engine.build_calibration_curves(_pop_rows("k", 80, 0.15, 5), bucket_pct=100.0, min_sample=15,
+                                             shadow_rows=_pop_rows("k", 800, 0.85, 6))
+    assert merged["population"] == "MIXED_RESEARCH_ONLY"                                    # the old merge is now labelled
+    assert engine.calibration_gate_decision(merged["curves"]["k"], 70.0, 0.5, min_sample=15)[0] is True   # old behaviour: gate was bypassed
+
+
+def test_calibration_gate_rejected_shadow_rows_excluded_from_shadow_and_mixed_only():
+    live = _pop_rows("k", 40, 0.5, 7)
+    sh = _pop_rows("k", 50, 0.5, 8) + _pop_rows("k", 30, 0.5, 9, rejection="calibration_gate")
+    pay = engine.build_calibration_populations(live, sh, bucket_pct=100.0, min_sample=15)
+    assert pay["shadow"]["curves"]["k"]["n"] == 50 and pay["mixed"]["curves"]["k"]["n"] == 90 and pay["curves"]["k"]["n"] == 40
+    ctx_only = [{"alert_key": "k", "conf_pct": 60.0, "win": True, "context": {"rejection_reason": "calibration_gate"}}]
+    assert engine.filter_shadow_rows_for_calibration(ctx_only) == []
+
+
+def test_extract_live_gate_curves_fails_open_for_every_non_live_payload():
+    live = _pop_rows("k", 60, 0.5, 1)
+    good = engine.build_calibration_populations(live, _pop_rows("k", 60, 0.5, 2), min_sample=15)
+    assert engine.extract_live_gate_curves(good)[1] == "ok" and "k" in engine.extract_live_gate_curves(good)[0]
+    assert engine.extract_live_gate_curves(None) == ({}, "no_payload")
+    assert engine.extract_live_gate_curves({}) == ({}, "no_payload")
+    legacy = {"curves": good["curves"], "ece_mean": 0.1, "built_at": 1}                    # schema 1: merged, unlabelled
+    assert engine.extract_live_gate_curves(legacy) == ({}, "legacy_payload_unlabelled")
+    for pop in ("shadow", "MIXED_RESEARCH_ONLY", "unlabelled", None):
+        bad = dict(good, population=pop)
+        curves, status = engine.extract_live_gate_curves(bad)
+        assert curves == {} and status.startswith("population_not_live")
+    mixed_as_top = dict(good, curves=good["mixed"]["curves"], population="MIXED_RESEARCH_ONLY")
+    assert engine.extract_live_gate_curves(mixed_as_top)[0] == {}
+    assert engine.extract_live_gate_curves(dict(good, curves={}, status="INSUFFICIENT_SAMPLES")) == ({}, "INSUFFICIENT_SAMPLES")
+    # no curve -> gate lets the alert through and reports no probability
+    assert engine.calibration_gate_decision({}, 70.0, 0.5) == (True, None, "no_curve")
+
+
+def test_legacy_payload_migration_never_promotes_merged_curves_to_live():
+    old = engine.build_calibration_curves(_pop_rows("k", 60, 0.5, 1), min_sample=15, shadow_rows=_pop_rows("k", 60, 0.5, 2))
+    old.pop("population")                                                                    # what a schema-1 blob looks like
+    old["stream_cursors"] = {"real": "5-0", "shadow": "9-0"}
+    mig = engine.migrate_legacy_calibration_payload(old)
+    assert mig["schema_version"] == 2 and mig["curves"] == {} and mig["built_at"] == 0
+    assert mig["status"] == "MIGRATION_REBUILD_REQUIRED"
+    assert mig["stream_cursors"] == {"real": "5-0", "shadow": "9-0"}
+    assert mig["migrated_from"]["n_alert_keys"] == 1 and mig["migrated_from"]["schema_version"] == 1
+    assert engine.extract_live_gate_curves(mig)[0] == {}
+    assert engine.migrate_legacy_calibration_payload(None)["curves"] == {}
+
+
+def test_population_fold_routes_rows_to_the_right_population_only():
+    live = _pop_rows("k", 120, 0.5, 1)
+    pay = engine.build_calibration_populations(live, _pop_rows("k", 120, 0.5, 2), bucket_pct=50.0, min_sample=15)
+    n_live, n_shadow, n_mixed = pay["curves"]["k"]["n"], pay["shadow"]["curves"]["k"]["n"], pay["mixed"]["curves"]["k"]["n"]
+    new_live, new_shadow = _pop_rows("k", 10, 0.5, 3), _pop_rows("k", 25, 0.5, 4)
+    got = engine.fold_outcomes_into_calibration_populations(pay, new_live, new_shadow, min_sample=15)
+    assert got == {"live": 10, "shadow": 25, "mixed": 35}
+    assert pay["curves"]["k"]["n"] == n_live + 10                                            # shadow never touches live
+    assert pay["shadow"]["curves"]["k"]["n"] == n_shadow + 25
+    assert pay["mixed"]["curves"]["k"]["n"] == n_mixed + 35
+    rej = _pop_rows("k", 5, 0.5, 5, rejection="calibration_gate")
+    assert engine.fold_outcomes_into_calibration_populations(pay, [], rej)["shadow"] == 0
+    # a payload without shadow/mixed sections (e.g. migrated) folds live rows only, no crash
+    bare = {"curves": pay["curves"]}
+    assert engine.fold_outcomes_into_calibration_populations(bare, new_live, new_shadow)["shadow"] == 0
+
+
+# ── batch 2 wiring: refresh / fold / cache against a fake Redis ──────────
+def _calib_engine(r):
+    import brain
+    cls = [c for n, c in vars(brain).items() if isinstance(c, type) and hasattr(c, "maybe_refresh_calibration")][0]
+    eng = cls.__new__(cls)
+    eng.sdb = _FakeSDB(r)
+    eng._calib_cache = None
+    eng._calib_cache_ts = 0.0
+    return eng
+
+
+def _shadow_outcome(conf, win, ts, rejection=""):
+    d = _outcome(conf, win, ts)
+    d["rejection_reason"] = rejection
+    return d
+
+
+def test_refresh_builds_separate_populations_and_fold_routes_by_stream(monkeypatch):
+    import brain, logging
+    from bot_config import cfg, json_loads
+    monkeypatch.setattr(brain, "_rc", lambda r: r)
+    monkeypatch.setattr(cfg, "ENABLE_CALIBRATION_GATE", True, raising=False)
+    r, rnd, now = _FakeRedis(), random.Random(21), int(time.time())
+    for i in range(120):
+        r.add("outcome_log_stream", _outcome(rnd.uniform(50, 90), rnd.random() < 0.30, now - 100000 + i))
+    for i in range(200):
+        r.add("shadow_log_stream", _shadow_outcome(rnd.uniform(50, 90), rnd.random() < 0.80, now - 100000 + i))
+    eng, log = _calib_engine(r), logging.getLogger("t")
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        first = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert first["schema_version"] == 2 and first["population"] == "live"
+        assert first["curves"]["ppo_cross_buy"]["n"] == 120                       # recorded rows only
+        assert first["shadow"]["curves"]["ppo_cross_buy"]["n"] == 200
+        assert first["mixed"]["population"] == "MIXED_RESEARCH_ONLY"
+        assert eng._calib_cache == first["curves"]                                # gate cache = live population
+        assert max(b["observed"] for b in first["curves"]["ppo_cross_buy"]["buckets"]) < 0.6
+
+        for i in range(10):
+            r.add("outcome_log_stream", _outcome(rnd.uniform(50, 90), rnd.random() < 0.30, now + i))
+        for i in range(25):
+            r.add("shadow_log_stream", _shadow_outcome(rnd.uniform(50, 90), rnd.random() < 0.80, now + i))
+        r.add("shadow_log_stream", _shadow_outcome(70.0, True, now + 99, rejection="calibration_gate"))
+        await eng.maybe_refresh_calibration(log)
+        second = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert second["curves"]["ppo_cross_buy"]["n"] == 130                      # +10 live, shadow rows never counted
+        assert second["shadow"]["curves"]["ppo_cross_buy"]["n"] == 225           # +25, the gate rejection excluded
+        assert second["built_at"] == first["built_at"]
+        await eng.maybe_refresh_calibration(log)                                  # idempotent
+        third = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert third["curves"]["ppo_cross_buy"]["n"] == 130
+        assert third["shadow"]["curves"]["ppo_cross_buy"]["n"] == 225
+
+    asyncio.run(scenario())
+
+
+def test_legacy_schema1_payload_is_rebuilt_not_folded_and_gate_fails_open(monkeypatch):
+    import brain, logging
+    from bot_config import cfg, json_dumps, json_loads
+    monkeypatch.setattr(brain, "_rc", lambda r: r)
+    monkeypatch.setattr(cfg, "ENABLE_CALIBRATION_GATE", True, raising=False)
+    r, rnd, now = _FakeRedis(), random.Random(22), int(time.time())
+    for i in range(120):
+        r.add("outcome_log_stream", _outcome(rnd.uniform(50, 90), rnd.random() < 0.5, now - 100000 + i))
+    legacy = engine.build_calibration_curves(_rows__calibration_online_and_ablation(120, 1), bucket_pct=20, min_sample=15)
+    legacy.pop("population")                                                       # what a schema-1 blob looks like
+    legacy["stream_cursors"] = {"real": "1001-0", "shadow": "0-0"}
+    r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(legacy)                        # fresh (built_at = now)
+    assert engine.extract_live_gate_curves(legacy) == ({}, "legacy_payload_unlabelled")
+    eng, log = _calib_engine(r), logging.getLogger("t")
+
+    async def scenario():
+        out = await eng.maybe_refresh_calibration(log)
+        new = json_loads(out)
+        assert new["schema_version"] == 2 and new["population"] == "live"          # rebuilt even though it was "fresh"
+        assert new["migrated_from"]["population"] == "legacy_live_plus_shadow_merged"
+        assert new["curves"]["ppo_cross_buy"]["n"] == 120
+        assert json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["schema_version"] == 2
+        # the fold itself refuses a legacy payload outright
+        before = json_dumps(legacy)
+        await eng._fold_new_outcomes_into_calibration(legacy, log)
+        assert json_dumps(legacy) == before
+
+    asyncio.run(scenario())
+
+
+def test_stream_rows_keep_their_top_level_rejection_reason():
+    f = _shadow_outcome(70.0, True, 1700000000, rejection="calibration_gate")
+    assert brain_mod.BrainCore._parse_rows([f])[0]["rejection_reason"] == "calibration_gate"
+    assert brain_mod.BrainCore._parse_rows([_shadow_outcome(70.0, True, 1700000001)])[0]["rejection_reason"] is None
+    g = _shadow_outcome(70.0, True, 1700000002)
+    g["context"] = json.dumps({"rejection_reason": "ood_gate"})
+    assert brain_mod.BrainCore._parse_rows([g])[0]["rejection_reason"] == "ood_gate"
+
+
+# ======================================================================
+# Calibration audit, batch 3: stream retention, cursor gaps, ledger recovery
+# ======================================================================
+def test_classify_stream_gap_cases():
+    g = engine.classify_stream_gap
+    assert g("0-0", None, None)["status"] == "none"                                  # empty stream, nothing lost
+    assert g("1005-0", "1001-0", "1010-0")["status"] == "none"                       # cursor inside retained range
+    assert g("1010-0", "1001-0", "1010-0", "0-0")["status"] == "none"                # caught up, nothing ever trimmed
+    assert g("1005-0", "1006-0", "1010-0", "1004-0")["status"] == "none"            # trim stopped before the cursor
+    assert g("1005-0", "1020-0", "1030-0", "1019-0")["status"] == "confirmed"        # trimmed past the cursor
+    assert g("1005-0", "1020-0", "1030-0", "1019-0")["lost_up_to_id"] == "1019-0"
+    assert g("0-0", "1020-0", "1030-0", "1019-0")["status"] == "confirmed"           # stamped on an empty stream, then trimmed
+    assert g("1005-0", "1020-0", "1030-0")["status"] == "possible"                   # no XINFO: cursor entry is gone
+    assert g("1005-0", "1005-0", "1030-0")["status"] == "none"                       # cursor == oldest retained
+    assert g("2000-0", "1001-0", "1010-0")["status"] == "cursor_ahead"               # stream flushed/recreated
+    assert g("1005-0", "1005-1", "1030-0", "1005-0")["status"] == "none"            # max_deleted == cursor is fine
+
+
+def test_fold_dedupe_and_seed_keys():
+    rows = [{"pair": "BTCUSD", "alert_key": "k", "entry_ts": 1000 + i} for i in range(5)]
+    keys = engine.seed_fold_keys(rows, "real", window=3)
+    assert len(keys) == 3 and keys == [engine.calibration_event_key(r, "real") for r in rows[-3:]]   # newest 3
+    fresh, skipped, upd = engine.dedupe_rows_for_fold(rows, "real", keys, window=10)
+    assert [r["entry_ts"] for r in fresh] == [1000, 1001] and skipped == 3 and len(upd) == 5
+    again, skipped2, _ = engine.dedupe_rows_for_fold(rows, "real", upd, window=10)
+    assert again == [] and skipped2 == 5                                                # second pass folds nothing
+    assert engine.calibration_event_key(rows[0], "real") != engine.calibration_event_key(rows[0], "shadow")
+    anon = [{"alert_key": "k"}, {"alert_key": "k"}]                                    # unidentifiable rows are kept
+    assert engine.dedupe_rows_for_fold(anon, "real", [], 10)[0] == anon
+    assert engine.dedupe_rows_for_fold(rows, "real", [], 2)[2] == upd[-2:] or len(engine.dedupe_rows_for_fold(rows, "real", [], 2)[2]) == 2
+
+
+def test_reconcile_ledger_vs_curves():
+    ledger = _pop_rows("a", 60, 0.5, 1) + _pop_rows("b", 40, 0.5, 2) + _pop_rows("tiny", 5, 0.5, 3)
+    curves = engine.build_calibration_curves(ledger, min_sample=15)["curves"]
+    ok = engine.reconcile_calibration_with_ledger(curves, ledger, min_sample=15)
+    assert ok["status"] == "RECONCILED" and ok["ledger_rows"] == 105 and ok["curve_rows"] == 100
+    lost = engine.reconcile_calibration_with_ledger(curves, ledger + _pop_rows("a", 12, 0.5, 4), min_sample=15, tolerance_rows=5)
+    assert lost["status"] == "LOSS_SUSPECTED" and lost["rows_missing_from_curves"] == 12
+    assert lost["mismatches"]["a"] == {"ledger": 72, "curve": 60, "diff": -12}
+    dup = engine.reconcile_calibration_with_ledger(curves, ledger[:-30], min_sample=15)
+    assert dup["status"] == "EXCESS_SUSPECTED" and dup["rows_in_excess_of_ledger"] > 0
+    within = engine.reconcile_calibration_with_ledger(curves, ledger + _pop_rows("a", 3, 0.5, 5), min_sample=15, tolerance_rows=5)
+    assert within["status"] == "RECONCILED"
+    nocurve = engine.reconcile_calibration_with_ledger({}, ledger, min_sample=15)
+    assert nocurve["keys_without_curve"] == 2 and nocurve["status"] == "LOSS_SUSPECTED"
+
+
+def _evt(pair, conf, win, ts, rejection=""):
+    d = _outcome(conf, win, ts)
+    d["pair"] = pair
+    if rejection:
+        d["rejection_reason"] = rejection
+    return d
+
+
+def _seed(r, n, now, base=0):
+    rnd = random.Random(base + 5)
+    for i in range(n):
+        r.add("outcome_log_stream", _evt(f"P{i}", rnd.uniform(50, 90), rnd.random() < 0.4, now - 90000 + i))
+        r.add("shadow_log_stream", _evt(f"P{i}", rnd.uniform(50, 90), rnd.random() < 0.6, now - 90000 + i))
+
+
+def _setup(monkeypatch, r, shallow=False, ledger=None):
+    import brain, logging
+    from bot_config import cfg
+    monkeypatch.setattr(brain, "_rc", lambda x: x)
+    monkeypatch.setattr(cfg, "ENABLE_CALIBRATION_GATE", True, raising=False)
+    monkeypatch.setattr(cfg, "BRAIN_ARCHIVE_SHALLOW", shallow, raising=False)
+    eng = _calib_engine(r)
+    if ledger is not None:
+        async def _rows():
+            return list(ledger[0]), list(ledger[1])
+        eng._get_rows = _rows
+    return brain, eng, logging.getLogger("t")
+
+
+def test_backlog_beyond_fold_cap_is_lag_not_loss(monkeypatch):
+    from bot_config import cfg, json_loads
+    monkeypatch.setattr(cfg, "CALIBRATION_INCREMENTAL_MAX_ROWS", 80, raising=False)
+    r, now = _FakeRedis(), int(time.time())
+    r.has_xinfo = True
+    _seed(r, 100, now)
+    brain, eng, log = _setup(monkeypatch, r)
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        for i in range(230):                                           # 230 new outcomes > cap of 80 per run
+            r.add("outcome_log_stream", _evt(f"N{i}", 70.0 + (i % 10), i % 2 == 0, now + i))
+        for _ in range(3):
+            await eng.maybe_refresh_calibration(log)
+        p = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert p["curves"]["ppo_cross_buy"]["n"] == 100 + 230                           # nothing lost, just delayed
+        assert p["completeness"]["status"] == "COMPLETE" and not p["completeness"].get("gap_events")
+    asyncio.run(scenario())
+
+
+def test_trimmed_stream_triggers_ledger_recovery_without_duplicates(monkeypatch):
+    from bot_config import json_loads
+    r, now = _FakeRedis(), int(time.time())
+    r.has_xinfo = True
+    _seed(r, 100, now)
+    ledger_real = [dict(pair=f"P{i}", alert_key="ppo_cross_buy", entry_ts=now - 90000 + i, conf_pct=50 + (i % 40), win=i % 2 == 0) for i in range(100)]
+    brain, eng, log = _setup(monkeypatch, r, ledger=(ledger_real, []))
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        before = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        cur = dict(before["stream_cursors"])
+        assert before["completeness"]["status"] == "COMPLETE" and before["completeness"]["source"] == "ledger"
+        # 300 outcomes arrive, resolved into the ledger too, but the stream is trimmed to 50 before any fold
+        for i in range(300):
+            row = _evt(f"N{i}", 55.0 + (i % 30), i % 3 == 0, now + i)
+            r.add("outcome_log_stream", row)
+            ledger_real.append(dict(pair=f"N{i}", alert_key="ppo_cross_buy", entry_ts=now + i, conf_pct=55.0 + (i % 30), win=i % 3 == 0))
+        r.trim("outcome_log_stream", 50)
+        await eng.maybe_refresh_calibration(log)                                         # gap -> rebuild from the ledger
+        after = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert after["curves"]["ppo_cross_buy"]["n"] == 400                              # all 100 + 300, incl. the 250 trimmed ones
+        assert after["completeness"]["recovered_from_gap"] is True and after["completeness"]["status"] == "COMPLETE"
+        assert after["stream_cursors"]["real"] != cur["real"]
+        # the retained stream tail is already in the ledger: folding it again must not double count
+        for _ in range(3):
+            await eng.maybe_refresh_calibration(log)
+        again = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert again["curves"]["ppo_cross_buy"]["n"] == 400
+        # new outcome after recovery is folded exactly once
+        r.add("outcome_log_stream", _evt("LATE", 66.0, True, now + 9999))
+        await eng.maybe_refresh_calibration(log)
+        await eng.maybe_refresh_calibration(log)
+        assert json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["curves"]["ppo_cross_buy"]["n"] == 401
+    asyncio.run(scenario())
+
+
+def test_gap_without_ledger_is_flagged_and_never_silent(monkeypatch):
+    from bot_config import json_loads
+    r, now = _FakeRedis(), int(time.time())
+    r.has_xinfo = True
+    _seed(r, 100, now)
+    brain, eng, log = _setup(monkeypatch, r, shallow=True)
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        first = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert first["completeness"]["status"] == "PARTIAL_STREAM_RETENTION" and first["completeness"]["source"] == "stream_capped"
+        for i in range(200):
+            r.add("outcome_log_stream", _evt(f"N{i}", 60.0 + (i % 25), i % 2 == 0, now + i))
+        r.trim("outcome_log_stream", 40)
+        oldest = r.streams["outcome_log_stream"][0][0]
+        await eng.maybe_refresh_calibration(log)
+        p = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        c = p["completeness"]
+        assert c["status"] == "INCOMPLETE_GAP_UNRECOVERED"                                # loud, persisted flag
+        assert c["gap_events"][-1]["gaps"]["real"]["status"] == "confirmed"
+        assert c["gap_events"][-1]["gaps"]["real"]["oldest_retained_id"] == oldest        # the loss is recorded, with its boundary
+        assert p["stream_cursors"]["real"] == r.streams["outcome_log_stream"][-1][0]      # resumed at the oldest retained and drained it
+        B = brain.BrainCore
+        assert B._prev_stream_id("1360-5") == "1360-4" and B._prev_stream_id("1360-0") == "1359-18446744073709551615"
+        for sid in ("1360-0", "1360-5", "7-0"):                                           # next(prev(x)) == x, never an invalid ID
+            assert B._next_stream_id(B._prev_stream_id(sid)) == sid
+        assert B._prev_stream_id("0-0") == "0-0"
+        assert p["curves"]["ppo_cross_buy"]["n"] == 100 + 40                              # only retained entries folded
+        await eng.maybe_refresh_calibration(log)                                          # no repeated gap once acknowledged
+        assert len(json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["completeness"]["gap_events"]) == 1
+        assert json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["completeness"]["status"] == "INCOMPLETE_GAP_UNRECOVERED"
+    asyncio.run(scenario())
+
+
+def test_possible_gap_detected_on_server_without_xinfo(monkeypatch):
+    from bot_config import json_loads
+    r, now = _FakeRedis(), int(time.time())                                               # has_xinfo False -> XRANGE fallback
+    _seed(r, 100, now)
+    brain, eng, log = _setup(monkeypatch, r, shallow=True)
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        for i in range(120):
+            r.add("outcome_log_stream", _evt(f"N{i}", 62.0 + (i % 20), True, now + i))
+        r.trim("outcome_log_stream", 30)
+        await eng.maybe_refresh_calibration(log)
+        c = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["completeness"]
+        assert c["status"] == "INCOMPLETE_GAP_UNRECOVERED"
+        assert c["gap_events"][-1]["gaps"]["real"]["status"] == "possible"
+    asyncio.run(scenario())
+
+
+def test_shallow_run_keeps_a_ledger_built_payload_instead_of_replacing_it(monkeypatch):
+    from bot_config import cfg, json_loads, json_dumps
+    r, now = _FakeRedis(), int(time.time())
+    _seed(r, 60, now)
+    ledger_real = [dict(pair=f"P{i}", alert_key="ppo_cross_buy", entry_ts=now - 90000 + i, conf_pct=50 + (i % 40), win=i % 2 == 0) for i in range(500)]
+    brain, eng, log = _setup(monkeypatch, r, ledger=(ledger_real, []))
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        full = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert full["completeness"]["source"] == "ledger" and full["curves"]["ppo_cross_buy"]["n"] >= 500
+        full["built_at"] = int(time.time()) - 5 * 3600                                    # 5h old: past the 2h rebuild age
+        r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(full)
+        monkeypatch.setattr(cfg, "BRAIN_ARCHIVE_SHALLOW", True, raising=False)           # an alert-only run
+        await eng.maybe_refresh_calibration(log)
+        kept = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert kept["completeness"]["source"] == "ledger" and kept["curves"]["ppo_cross_buy"]["n"] >= 500   # not truncated to the 60 stream rows
+        full["built_at"] = int(time.time()) - 60 * 3600                                   # beyond CALIBRATION_LEDGER_MAX_AGE_HOURS
+        r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(full)
+        await eng.maybe_refresh_calibration(log)
+        assert json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["completeness"]["source"] == "stream_capped"
+    asyncio.run(scenario())
+
+
+def test_restart_recovery_resumes_from_persisted_cursor_and_keys(monkeypatch):
+    from bot_config import json_loads
+    r, now = _FakeRedis(), int(time.time())
+    r.has_xinfo = True
+    _seed(r, 100, now)
+    brain, eng, log = _setup(monkeypatch, r)
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        for i in range(30):
+            r.add("outcome_log_stream", _evt(f"N{i}", 64.0 + i % 10, i % 2 == 0, now + i))
+        await eng.maybe_refresh_calibration(log)
+        mid = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert mid["curves"]["ppo_cross_buy"]["n"] == 130
+        eng2 = _calib_engine(r)                                                           # process restart: only Redis survives
+        for i in range(30, 45):
+            r.add("outcome_log_stream", _evt(f"N{i}", 64.0 + i % 10, True, now + i))
+        await eng2.maybe_refresh_calibration(log)
+        await eng2.maybe_refresh_calibration(log)
+        end = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert end["curves"]["ppo_cross_buy"]["n"] == 145
+        # a crash after the stream read but before the persist is replayed from the old cursor: same rows, counted once
+        r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps_payload(mid)
+        eng3 = _calib_engine(r)
+        await eng3.maybe_refresh_calibration(log)
+        await eng3.maybe_refresh_calibration(log)
+        assert json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["curves"]["ppo_cross_buy"]["n"] == 145
+    asyncio.run(scenario())
+
+
+def json_dumps_payload(p):
+    from bot_config import json_dumps
+    return json_dumps(p)
+
+
+def test_overlap_between_build_and_stream_counts_once(monkeypatch):
+    """A row that is in the rebuild AND still ahead of the cursor (appended after the tips
+    were read) must be folded zero times, not twice."""
+    from bot_config import json_loads
+    r, now = _FakeRedis(), int(time.time())
+    r.has_xinfo = True
+    _seed(r, 100, now)
+    brain, eng, log = _setup(monkeypatch, r)
+    orig_tips = eng._stream_tips
+
+    async def tips_then_append():
+        tips = await orig_tips()                                    # tips read first ...
+        r.add("outcome_log_stream", _evt("RACE", 71.0, True, now + 500))   # ... a row lands before the rows are read
+        return tips
+    eng._stream_tips = tips_then_append
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        eng._stream_tips = orig_tips
+        built = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert built["curves"]["ppo_cross_buy"]["n"] == 101          # the raced row is in the build
+        await eng.maybe_refresh_calibration(log)
+        await eng.maybe_refresh_calibration(log)
+        end = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert end["curves"]["ppo_cross_buy"]["n"] == 101            # ... and was not folded again
+        assert end["fold_dedup_skipped"] == 1
+    asyncio.run(scenario())
+
+
+# ======================================================================
+# Calibration audit, batch 4a: Brier / ECE / Platt / isotonic / walk-forward
+# ======================================================================
+import numpy as _np
+
+
+def test_brier_and_ece_hand_computed():
+    import threshold_models as tm
+    assert abs(tm._brier_np([0.1, 0.9, 0.8, 0.2], [0, 1, 1, 0]) - 0.025) < 1e-12
+    assert abs(tm._brier_np([1.0, 0.0], [0, 1]) - 1.0) < 1e-12
+    p = [0.2] * 50 + [0.8] * 50
+    y = [1] * 10 + [0] * 40 + [1] * 30 + [0] * 20                   # observed 0.2 and 0.6
+    assert abs(tm._ece_np(p, y, 2) - 0.5 * 0.0 - 0.0 - 0.1) < 1e-12   # .5*|0.2-0.2| + .5*|0.6-0.8|
+    assert tm._ece_np([0.5] * 40, [1, 0] * 20, 10) == 0.0            # all-tied predictions stay one bin
+    assert tm._ece_np([0.3], [1], 10) is None
+
+
+def test_ece_report_separates_every_measurement():
+    rows = [{"conf_pct": 70.0, "win": i < 14} for i in range(20)] + [{"conf_pct": 30.0, "win": i < 2} for i in range(20)]
+    curves = {"a": {"ece": 0.10, "n": 100}, "b": {"ece": 0.30, "n": 300}, "c": {"ece": None, "n": 5}}
+    rep = engine.build_ece_report(rows, curves, min_sample=15, ml_curve={"ece": 0.04, "n": 80})
+    raw = rep["raw_score_discrepancy"]
+    assert raw["equal_weight_mean_per_alert_ece"] == 0.2 and raw["n_weighted_mean_per_alert_ece"] == 0.25
+    assert set(raw["per_alert_key"]) == {"a", "b"} and "not a probability" in raw["label"]
+    assert abs(raw["pooled_ece"] - 0.1) < 1e-4                       # 70% bin wins 70%, 30% bin wins 10%: .5*0 + .5*0.2
+    assert abs(raw["brier_raw_score"] - (14 * 0.09 + 6 * 0.49 + 2 * 0.49 + 18 * 0.09) / 40) < 1e-4
+    assert rep["ml_model"] == {"label": "ML MODEL calibration (separate from the confluence score)", "ece": 0.04, "n": 80}
+    assert rep["recalibrated_oos"] == {"status": "NOT_RUN"} and rep["population"] == "live"
+    assert engine.build_ece_report([], {}, 15)["raw_score_discrepancy"]["pooled_ece"] is None
+
+
+def test_isotonic_pava_known_answers_ties_and_clamping():
+    m = engine.fit_isotonic([1, 2, 3, 4], [0, 1, 0, 1])
+    assert m["x"] == [1.0, 2.0, 3.0, 4.0] and m["y"] == [0.0, 0.5, 0.5, 1.0]
+    m = engine.fit_isotonic([1, 1, 2], [1, 0, 1])                    # tied score pooled to one value
+    assert m["x"] == [1.0, 2.0] and m["y"] == [0.5, 1.0]
+    m = engine.fit_isotonic([3, 1, 2, 4], [1, 0, 0, 1])               # unsorted input
+    assert list(engine.predict_isotonic(m, [0, 1, 2, 3, 4, 9])) == [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]   # sorted: 0,0,1,1
+    assert list(engine.predict_isotonic(engine.fit_isotonic([1, 2, 3], [1, 0, 1]), [1, 2, 3])) == [0.5, 0.5, 1.0]   # 1,0 pooled
+    rnd = random.Random(3)
+    xs = [rnd.random() for _ in range(300)]
+    ys = [rnd.random() < 0.2 + 0.6 * x for x in xs]
+    fit = engine.fit_isotonic(xs, ys)
+    assert all(b >= a - 1e-12 for a, b in zip(fit["y"], fit["y"][1:]))   # non-decreasing
+    try:                                                              # agrees with the reference implementation when available
+        from sklearn.isotonic import IsotonicRegression
+        ref = IsotonicRegression(out_of_bounds="clip").fit(xs, [float(v) for v in ys])
+        probe = [i / 50 for i in range(51)]
+        assert _np.allclose(engine.predict_isotonic(fit, probe), ref.predict(probe), atol=1e-9)
+    except ImportError:
+        pass
+    assert list(engine.predict_isotonic(engine.fit_isotonic([], []), [0.4])) == [0.5]
+
+
+def test_platt_recovers_a_logistic_relationship_and_handles_degenerate_input():
+    rnd = random.Random(5)
+    xs = [rnd.random() for _ in range(4000)]
+    ys = [rnd.random() < 1 / (1 + _np.exp(-(4 * x - 2))) for x in xs]       # true P = sigmoid(4x - 2)
+    m = engine.fit_platt(xs, ys)
+    pred = engine.predict_platt(m, [0.0, 0.5, 1.0])
+    truth = [1 / (1 + _np.exp(-(4 * x - 2))) for x in (0.0, 0.5, 1.0)]
+    assert all(abs(a - b) < 0.05 for a, b in zip(pred, truth)) and m["a"] > 0 and not m["degenerate"]
+    assert all(0.0 < v < 1.0 for v in engine.predict_platt(m, [-5, 5]))      # never exactly 0/1
+    for lab in ([1] * 20, [0] * 20):                                           # one class
+        d = engine.fit_platt(list(range(20)), lab)
+        assert d["degenerate"] and 0.0 < float(engine.predict_platt(d, [3])[0]) < 1.0
+    c = engine.fit_platt([0.5] * 30, [1, 0] * 15)                              # constant score -> base rate
+    assert c["degenerate"] and abs(float(engine.predict_platt(c, [0.5])[0]) - 0.5) < 0.02
+    both = engine.apply_recalibrators(engine.fit_recalibrators(xs, ys), 0.9)
+    assert both["raw_score"] == 0.9 and 0.0 < both["platt"] < 1.0 and 0.0 <= both["isotonic"] <= 1.0
+
+
+def _wf_rows(n, seed, gap=900, informative=True, base_ts=1_700_000_000):
+    rnd = random.Random(seed)
+    out = []
+    for i in range(n):
+        x = rnd.random()
+        p = 0.15 + 0.7 * x if informative else 0.4
+        out.append({"entry_ts": base_ts + i * gap, "conf_pct": 100 * x, "win": rnd.random() < p})
+    return out
+
+
+def test_walk_forward_trains_only_on_purged_history(monkeypatch):
+    import threshold_models as tm
+    n, gap, horizon, embargo = 600, 900, 12600, 900
+    rows = [{"entry_ts": 1_700_000_000 + i * gap, "conf_pct": 100.0 * i / n, "win": i % 2 == 0} for i in range(n)]
+    seen = []
+    real_fit = tm.fit_recalibrators
+
+    def spy(xs, ys):
+        seen.append(list(xs))
+        return real_fit(xs, ys)
+    monkeypatch.setattr(tm, "fit_recalibrators", spy)
+    res = engine.walk_forward_recalibration_eval(rows, n_folds=4, min_train=60, min_test=15, horizon_sec=horizon, embargo_sec=embargo, n_boot=20)
+    assert res["status"] == "OK" and len(seen) == len(res["folds_used"]) == 4
+    for fold, train_x in zip(res["folds_used"], seen):
+        idx = [round(x * n) for x in train_x]                          # x encodes the row index
+        t0 = fold["test_start_ts"]
+        ts = [1_700_000_000 + i * gap for i in idx]
+        assert max(ts) + horizon < t0 - embargo                               # every train outcome resolved before the block
+        assert idx == sorted(idx) and idx == list(range(len(idx)))             # contiguous history, nothing from the future
+        first_test_idx = (t0 - 1_700_000_000) // gap
+        assert len(idx) == first_test_idx - (horizon + embargo) // gap       # exactly the rows resolved before the block (purge)
+    assert res["n_oos"] == sum(f["test"] for f in res["folds_used"])
+    oos_ts = [o["entry_ts"] for o in res["oos_sample"]]
+    assert oos_ts == sorted(oos_ts)
+
+
+def test_walk_forward_honours_resolution_timestamps(monkeypatch):
+    import threshold_models as tm
+    n = 500
+    rows = [{"entry_ts": 1_700_000_000 + i * 900, "conf_pct": 100.0 * i / n, "win": i % 3 == 0} for i in range(n)]
+    for i in range(150, 250):                                                  # these resolved very late (a stuck / reprocessed outcome)
+        rows[i]["resolved_ts"] = 1_700_000_000 + 400 * 900
+    seen = []
+    real_fit = tm.fit_recalibrators
+    monkeypatch.setattr(tm, "fit_recalibrators", lambda xs, ys: (seen.append(list(xs)), real_fit(xs, ys))[1])
+    res = engine.walk_forward_recalibration_eval(rows, n_folds=4, min_train=40, min_test=10, horizon_sec=12600, embargo_sec=900, n_boot=10)
+    assert res["status"] == "OK"
+    for fold, xs in zip(res["folds_used"], seen):
+        if fold["test_start_ts"] <= 1_700_000_000 + 400 * 900 + 900:
+            assert not any(150 <= round(x * n) < 250 for x in xs)      # late-resolving rows excluded until resolved
+
+
+def test_walk_forward_keeps_same_candle_rows_together():
+    rows = []
+    for c in range(160):                                                       # 5 pairs share each candle timestamp
+        for k in range(5):
+            rows.append({"entry_ts": 1_700_000_000 + c * 900, "conf_pct": (c * 5 + k) % 100, "win": (c + k) % 2 == 0})
+    res = engine.walk_forward_recalibration_eval(rows, n_folds=4, min_train=60, min_test=15, horizon_sec=1800, embargo_sec=0, n_boot=10)
+    assert res["status"] == "OK"
+    for f in res["folds_used"]:
+        assert f["test"] % 5 == 0 and f["train"] % 5 == 0                      # whole candles on each side of every cut
+
+
+def test_walk_forward_reports_uncertainty_and_never_enables_a_gate():
+    res = engine.walk_forward_recalibration_eval(_wf_rows(1800, 1), n_folds=4, n_boot=100)
+    assert res["status"] == "OK" and res["auto_enable_probability_gate"] is False
+    assert res["n_oos"] > 400 and res["n_rows"] == 1800 and "n_oos=" in res["uncertainty"]
+    for name in ("raw_score", "base_rate", "platt", "isotonic"):
+        m = res["methods"][name]
+        lo, hi = m["brier_ci95"]
+        assert lo <= m["brier"] <= hi and 0.0 <= m["brier"] <= 1.0
+    assert set(res["paired"]) >= {"platt_vs_raw", "isotonic_vs_raw", "isotonic_vs_platt", "platt_vs_base_rate"}
+    # raw conf/100 here is far from the true P(win) = .15 + .7x only in its slope/intercept: recalibration should help
+    assert res["methods"]["platt"]["brier"] < res["methods"]["raw_score"]["brier"] or res["methods"]["isotonic"]["brier"] < res["methods"]["raw_score"]["brier"]
+    assert res["preferred"] in {"platt", "isotonic", "none"} and res["recommendation"]
+    for o in res["oos_sample"]:
+        assert {"raw_score", "platt", "isotonic", "entry_ts", "win"} <= set(o)         # raw retained beside calibrated
+    assert engine.walk_forward_recalibration_eval(_wf_rows(1800, 1), n_boot=30)["methods"] == \
+        engine.walk_forward_recalibration_eval(_wf_rows(1800, 1), n_boot=30)["methods"]   # deterministic
+
+
+def test_walk_forward_noise_is_not_called_informative_and_thin_data_is_refused():
+    noise = engine.walk_forward_recalibration_eval(_wf_rows(2400, 2, informative=False), n_folds=4, n_boot=150)
+    assert noise["status"] == "OK" and noise["score_is_informative"] is False
+    assert noise["preferred"] == "none"                                         # fixes the level at best; never "preferred"
+    assert "no demonstrated ranking information" in noise["recommendation"] or "no recalibrator" in noise["recommendation"]
+    signal = engine.walk_forward_recalibration_eval(_wf_rows(2400, 3, informative=True), n_folds=4, n_boot=150)
+    assert signal["score_is_informative"] is True and signal["preferred"] in {"platt", "isotonic"}
+    assert signal["paired"][f"{signal['preferred']}_vs_base_rate"]["a_significantly_better"] is True
+    thin = engine.walk_forward_recalibration_eval(_wf_rows(80, 4), n_folds=4)
+    assert thin["status"] == "INSUFFICIENT_DATA" and thin["n_oos"] == 0 and thin["auto_enable_probability_gate"] is False
+    junk = [{"entry_ts": 0, "conf_pct": 50, "win": True}, {"entry_ts": 5, "conf_pct": None, "win": True}, {"entry_ts": 6, "conf_pct": "x", "win": True}]
+    assert engine.walk_forward_recalibration_eval(junk)["n_rows"] == 0
+
+
+# ======================================================================
+# Calibration audit, batch 5: live gate safety + report block
+# ======================================================================
+def _bk(lo, hi, n, wins, trusted=True):
+    lo_w, hi_w, _ = engine.wilson_ci(wins, n)
+    return {"lo": lo, "hi": hi, "n": n, "wins": wins, "observed": round(wins / n, 4), "predicted": 0.7,
+            "wilson_lo": round(lo_w, 4), "wilson_hi": round(hi_w, 4), "trusted": trusted}
+
+
+def test_live_gate_fails_open_whenever_evidence_is_missing_or_thin():
+    gate = engine.calibration_gate_decision
+    assert gate({}, 70.0, 0.5) == (True, None, "no_curve")
+    assert gate({"buckets": []}, 70.0, 0.5) == (True, None, "no_curve")
+    thin = {"buckets": [_bk(0.0, 100.0, 8, 0, trusted=False)]}                 # 0/8 wins but untrusted
+    assert gate(thin, 70.0, 0.5, min_sample=15)[0] is True and gate(thin, 70.0, 0.5)[2] == "thin_bucket_fail_open"
+    small = {"buckets": [_bk(0.0, 100.0, 10, 0, trusted=True)]}                # trusted flag set but n < min_sample
+    assert gate(small, 70.0, 0.5, min_sample=15)[2] == "thin_bucket_fail_open"
+    gap = {"buckets": [_bk(50.0, 80.0, 60, 6)]}
+    assert gate(gap, 95.0, 0.5, min_sample=15)[2] == "out_of_range_fail_open" and gate(gap, 95.0, 0.5)[0] is True
+    # wilson upper bound still reaches the target -> never block on uncertainty alone
+    wide = {"buckets": [_bk(0.0, 100.0, 20, 6)]}                               # 30% observed, wilson_hi > 0.5
+    assert wide["buckets"][0]["wilson_hi"] >= 0.5 and gate(wide, 70.0, 0.5, min_sample=15, slack=0.05)[0] is True
+    sure = {"buckets": [_bk(0.0, 100.0, 200, 40)]}                             # 20% on 200 trades: confidently below
+    assert gate(sure, 70.0, 0.5, min_sample=15)[0] is False
+
+
+def test_live_curves_are_identical_to_the_pre_change_live_only_build():
+    live = _pop_rows("a", 90, 0.4, 11) + _pop_rows("b", 70, 0.55, 12)
+    old_style = engine.build_calibration_curves(live, bucket_pct=10.0, min_sample=15)["curves"]
+    new_live = engine.build_calibration_populations(live, _pop_rows("a", 500, 0.9, 13), bucket_pct=10.0, min_sample=15)["curves"]
+    assert new_live == old_style                                              # shadow rows change nothing the gate reads
+
+
+def test_gate_input_chain_never_returns_shadow_or_mixed_curves():
+    live = _pop_rows("k", 60, 0.5, 1)
+    shadow = _pop_rows("k", 60, 0.5, 2) + _pop_rows("only_shadow", 80, 0.5, 3)
+    pay = engine.build_calibration_populations(live, shadow, min_sample=15)
+    curves, status = engine.extract_live_gate_curves(pay)
+    assert status == "ok" and set(curves) == {"k"}                            # a shadow-only key has no live curve
+    assert "only_shadow" in pay["shadow"]["curves"] and "only_shadow" in pay["mixed"]["curves"]
+    for tampered in (pay["shadow"], pay["mixed"], {"curves": pay["mixed"]["curves"]}):
+        assert engine.extract_live_gate_curves(tampered)[0] == {}
+    assert engine.extract_live_gate_curves(dict(pay, schema_version=1))[0] == {}
+
+
+def test_calibration_quality_block_renders_and_is_silent_when_absent():
+    import brain_report
+    assert brain_report._calibration_quality_block({"ai": {}}) == []
+    assert brain_report._calibration_quality_block({}) == []
+    wf = engine.walk_forward_recalibration_eval(_wf_rows(1500, 9), n_boot=30)
+    rows = [{"conf_pct": 50 + (i % 40), "win": i % 3 == 0, "entry_ts": i} for i in range(200)]
+    cq = engine.build_ece_report(rows, {"k": {"ece": 0.12, "n": 100}}, walk_forward=wf, ml_curve={"ece": 0.05, "n": 60})
+    block = brain_report._calibration_quality_block({"ai": {"calibration_quality": cq}})
+    text = "\n".join(p.raw for p in block)
+    for needle in ("CALIBRATION QUALITY", "NOT a probability", "mean per alert (equal weight)", "pooled over all rows",
+                   "Brier of raw score", "OUT OF SAMPLE", "platt", "isotonic", "preferred:", "ML MODEL calibration (separate)",
+                   "no probability-based gate"):
+        assert needle in text, needle
+    thin = engine.build_ece_report(rows, {}, walk_forward=engine.walk_forward_recalibration_eval(rows[:30]))
+    assert "not evaluated" in "\n".join(p.raw for p in brain_report._calibration_quality_block({"ai": {"calibration_quality": thin}}))
