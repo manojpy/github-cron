@@ -1488,35 +1488,72 @@ def stream_id_tuple(stream_id: Any) -> Tuple[int, int]:
     except (TypeError, ValueError):
         return 0, 0
 
-def classify_stream_gap(cursor: Optional[str], first_id: Optional[str], last_id: Optional[str], max_deleted_id: Optional[str] = None) -> Dict[str, Any]:
+def _id_before(t: Tuple[int, int]) -> Tuple[int, int]:
+    """Largest stream ID tuple strictly smaller than ``t``."""
+    ms, seq = t
+    if seq > 0:
+        return (ms, seq - 1)
+    return (ms - 1, 2 ** 64 - 1) if ms > 0 else (0, 0)
+
+def classify_stream_gap(cursor: Optional[str], first_id: Optional[str], last_id: Optional[str],
+                        max_deleted_id: Optional[str] = None, length: Optional[int] = None,
+                        maxlen: Optional[int] = None) -> Dict[str, Any]:
     """Has the stream lost entries the fold never read?
 
     ``cursor`` is the ID of the last entry already folded ("0-0" = stream was
     empty when stamped). ``first_id`` / ``last_id`` are the oldest / newest
     retained entries (None when empty). ``max_deleted_id`` is the stream's
     ``max-deleted-entry-id`` from XINFO STREAM (None when the server doesn't
-    report it, e.g. Redis < 7).
+    report it, e.g. Redis < 7). ``length`` / ``maxlen`` (optional) are the current
+    stream length and the configured approximate MAXLEN.
 
-    * With ``max_deleted_id``: any deleted ID above the cursor is a confirmed
-      loss (nothing in this system XDELs; deletion is MAXLEN trimming).
-    * Without it: if the cursor entry is itself gone (oldest retained is newer
-      than the cursor) the stream wrapped past the cursor -> "possible".
-      A cursor at/after the oldest retained entry can't have been skipped.
+    The result carries ``status`` (``none`` / ``confirmed`` / ``possible`` /
+    ``cursor_ahead``) and, whenever the status is not ``none``, a ``reason``.
+    "possible" means UNCERTAIN, never "complete": the caller must treat it like a loss.
+
+    * With ``max_deleted_id``: any deleted ID above the cursor is a confirmed loss
+      (nothing here XDELs; deletion is MAXLEN trimming). If the cursor's own entry is
+      absent although the server reports no deletion that reached it, the stream was
+      recreated/flushed under us -> "possible" (the metadata describes the new stream).
+    * Without it: a cursor entry that is gone (oldest retained is newer) -> "possible";
+      a "0-0" cursor (stamped on an empty stream) cannot be proven complete unless the
+      stream is known never to have been trimmed (length below MAXLEN) -> "possible"
+      otherwise; a stream that is now empty although the cursor is past 0-0 -> "possible".
+    * A cursor set to the ID just before the oldest retained entry (how a re-read of the
+      retained entries is arranged) is not a gap.
     """
     cur = stream_id_tuple(cursor)
-    out: Dict[str, Any] = {"status": GAP_NONE, "cursor": cursor, "oldest_retained_id": first_id,
+    out: Dict[str, Any] = {"status": GAP_NONE, "reason": None, "cursor": cursor, "oldest_retained_id": first_id,
                            "newest_id": last_id, "max_deleted_id": max_deleted_id, "lost_up_to_id": None}
+
+    def _flag(status: str, reason: str) -> Dict[str, Any]:
+        out["status"], out["reason"] = status, reason
+        return out
+
+    first_t = stream_id_tuple(first_id) if first_id is not None else None
     if last_id is not None and cur > stream_id_tuple(last_id):
-        out["status"] = GAP_CURSOR_AHEAD
-        return out
+        return _flag(GAP_CURSOR_AHEAD, "cursor_ahead_of_newest_entry_stream_flushed_or_recreated")
     if max_deleted_id is not None:
-        if stream_id_tuple(max_deleted_id) > cur:
-            out["status"] = GAP_CONFIRMED
+        md = stream_id_tuple(max_deleted_id)
+        if md > cur:
             out["lost_up_to_id"] = max_deleted_id
+            return _flag(GAP_CONFIRMED, "entries_trimmed_past_cursor")
+        if first_t is not None and md < cur < _id_before(first_t):
+            out["lost_up_to_id"] = first_id
+            return _flag(GAP_POSSIBLE, "cursor_entry_absent_but_no_deletion_reached_it_stream_recreated")
         return out
-    if first_id is not None and cur != (0, 0) and cur < stream_id_tuple(first_id):
-        out["status"] = GAP_POSSIBLE
+    if first_t is None:
+        if cur != (0, 0):
+            return _flag(GAP_POSSIBLE, "stream_empty_after_cursor_no_deletion_metadata")
+        return out
+    if cur == (0, 0):
+        if length is not None and maxlen is not None and int(length) < int(maxlen):
+            return out                                  # never reached MAXLEN, so never trimmed
         out["lost_up_to_id"] = first_id
+        return _flag(GAP_POSSIBLE, "empty_cursor_stream_may_have_been_trimmed_no_deletion_metadata")
+    if cur < _id_before(first_t):
+        out["lost_up_to_id"] = first_id
+        return _flag(GAP_POSSIBLE, "cursor_entry_trimmed_no_deletion_metadata")
     return out
 
 def calibration_event_key(row: Row, kind: str) -> Optional[str]:
@@ -1824,6 +1861,30 @@ def _block_bootstrap_indices(n: int, block: int, rng: Any) -> Any:
 def _ci(values: Sequence[float]) -> List[float]:
     return [round(float(np.percentile(values, 2.5)), 5), round(float(np.percentile(values, 97.5)), 5)]
 
+def _resolution_time(row: Row, entry_ts: float, horizon_sec: float) -> float:
+    """When the outcome of ``row`` became knowable, for purging the training window.
+
+    1. ``resolved_ts`` (an explicit resolution time) when present and after entry;
+    2. else ``closed_candle_ts`` + one candle (the candle that touched target/stop, or the
+       horizon end, closes 900 s after its open stamp), never later than the worst case;
+    3. else the worst case ``entry_ts + horizon_sec``.
+    Each step can only move the purge boundary earlier than the next one, never past
+    the worst case, so a real timestamp keeps more training rows without admitting leakage."""
+    worst = entry_ts + horizon_sec
+    for key, add in (("resolved_ts", 0.0), ("closed_candle_ts", 900.0)):
+        v = row.get(key)
+        if v is None:
+            continue
+        try:
+            raw = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(raw) and raw > entry_ts:         # a resolution at or before entry is nonsense: ignore it
+            t = raw + add
+            return min(t, worst) if key == "closed_candle_ts" else t
+    return worst
+
+
 def walk_forward_recalibration_eval(rows: Sequence[Row], n_folds: int = 4, min_train: int = 60, min_test: int = 15,
                                     horizon_sec: Optional[int] = None, embargo_sec: int = 900,
                                     n_boot: int = 200, seed: int = 7, ece_bins: int = 10,
@@ -1860,11 +1921,7 @@ def walk_forward_recalibration_eval(rows: Sequence[Row], n_folds: int = 4, min_t
         except (TypeError, ValueError):
             continue
         if ts > 0 and math.isfinite(conf) and r.get("win") is not None:
-            res = r.get("resolved_ts")
-            try:
-                res = float(res) if res is not None and float(res) > ts else ts + horizon_sec
-            except (TypeError, ValueError):
-                res = ts + horizon_sec
+            res = _resolution_time(r, ts, horizon_sec)
             clean.append({"ts": ts, "res": res, "x": min(1.0, max(0.0, conf / score_scale)), "y": 1.0 if r["win"] else 0.0})
     clean.sort(key=lambda d: d["ts"])
     n = len(clean)

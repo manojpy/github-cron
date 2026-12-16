@@ -320,6 +320,8 @@ class BrainCore:
                 calib["stream_cursors"] = cursors
         elif stream_tips:
             calib["stream_cursors"] = stream_tips
+        elif healths and all(h["known"] and not h["first_id"] for h in healths):
+            calib["stream_cursors"] = {h["kind"]: "0-0" for h in healths}     # both streams empty: nothing to fold yet
         calib["completeness"] = {
             # ledger  : built from the file archive (authoritative, full history).
             # stream  : built from the capped Redis streams only; history older than
@@ -375,6 +377,61 @@ class BrainCore:
             tolerance_rows=int(getattr(cfg, "CALIBRATION_RECONCILE_TOLERANCE_ROWS", 5)),
         )
 
+    async def _recover_missing_cursors(self, calib: Dict[str, Any], logger_run: logging.Logger) -> Optional[str]:
+        """A schema-v2 payload without stream cursors has an UNKNOWN processing history:
+        events may have reached the streams after it was built and before now. Starting
+        at the current stream tips would skip them silently, so:
+
+        * ledger available            -> rebuild from the authoritative ledger ("rebuild");
+        * shallow run, payload has the build's event keys -> re-read what the streams
+          still retain (cursor just before the oldest entry; the key dedupe skips rows
+          already in the build). If the oldest retained entry is newer than the payload's
+          ``built_at`` the window in between is unrecoverable and is flagged, not hidden;
+        * otherwise (no keys to dedupe with) -> rebuild from the capped streams.
+
+        A payload built by this code always carries cursors (``_stamp_calibration_provenance``
+        writes them, "0-0" for an empty stream), so this only runs for payloads written
+        by older code or when Redis could not be read at stamp time.
+        """
+        comp = calib.setdefault("completeness", {})
+        if self._ledger_available():
+            comp["status"] = "GAP_RECOVERY_PENDING"
+            comp["note"] = "stream cursors missing (processing history unknown); rebuilding from the outcome ledger"
+            logger_run.warning("🚨 Calibration payload has no stream cursors (unknown processing history): rebuilding from the outcome ledger")
+            return "rebuild"
+        if not calib.get("fold_keys"):
+            logger_run.warning("Calibration payload has no stream cursors and no event keys: rebuilding from the retained streams")
+            return "rebuild"
+        healths = {h["kind"]: h for h in await asyncio.gather(
+            self._stream_health("real", RedisKeyPrefix.OUTCOME_LOG_STREAM),
+            self._stream_health("shadow", RedisKeyPrefix.SHADOW_LOG_STREAM),
+        )}
+        if not all(h["known"] for h in healths.values()):
+            return None                                  # Redis unreadable: change nothing, retry next run
+        built_at = float(calib.get("built_at") or 0)
+        cursors: Dict[str, str] = {}
+        window_lost: List[str] = []
+        for kind, h in healths.items():
+            cursors[kind] = self._prev_stream_id(h["first_id"]) if h["first_id"] else "0-0"
+            if h["first_id"] and engine.stream_id_tuple(h["first_id"])[0] / 1000.0 > built_at:
+                window_lost.append(kind)                # nothing retained reaches back to the build
+        calib["stream_cursors"] = cursors
+        if window_lost:
+            events = list(comp.get("gap_events") or [])
+            events.append({"at": int(time.time()), "gaps": {k: {"status": engine.GAP_POSSIBLE,
+                                                                   "reason": "cursors_missing_oldest_retained_newer_than_build",
+                                                                   "cursor": cursors[k], "oldest_retained_id": healths[k]["first_id"],
+                                                                   "lost_up_to_id": healths[k]["first_id"]} for k in window_lost}})
+            comp["gap_events"] = events[-20:]
+            comp["status"] = "INCOMPLETE_GAP_UNRECOVERED"
+            comp["note"] = ("stream cursors were missing and the streams no longer reach back to the build; events in "
+                            "between cannot be recovered in a shallow run and stay flagged until a full-archive rebuild")
+            logger_run.error(f"🚨 Calibration cursors recovered from retained streams, but {window_lost} streams no longer reach the build: flagged {comp['status']}")
+        else:
+            logger_run.warning("Calibration payload had no stream cursors: re-reading retained stream entries (duplicates skipped by event key)")
+        await self._persist_calibration_curves(calib)
+        return None
+
     async def _fold_new_outcomes_into_calibration(self, calib: Dict[str, Any], logger_run: logging.Logger) -> Optional[str]:
         """Fold outcomes appended to the streams since the last fold/rebuild
         into the existing buckets, then re-persist.
@@ -389,14 +446,7 @@ class BrainCore:
             return None
         cursors = dict(calib.get("stream_cursors") or {})
         if "real" not in cursors or "shadow" not in cursors:
-            # Payload predates cursors (e.g. written by a Brain report):
-            # start folding from "now" instead of guessing what is in it.
-            tips = await self._stream_tips()
-            if tips:
-                calib["stream_cursors"] = tips
-                await self._persist_calibration_curves(calib)
-                logger_run.debug("Online calibration: cursors initialised")
-            return None
+            return await self._recover_missing_cursors(calib, logger_run)
 
         cap = int(getattr(cfg, "CALIBRATION_INCREMENTAL_MAX_ROWS", 80))
         min_sample = int(getattr(cfg, "CALIBRATION_MIN_SAMPLE", 15))
@@ -413,7 +463,10 @@ class BrainCore:
         for kind, h in healths.items():
             if not h["known"]:
                 continue
-            g = engine.classify_stream_gap(cursors[kind], h["first_id"], h["last_id"], h["max_deleted_id"])
+            g = engine.classify_stream_gap(
+                cursors[kind], h["first_id"], h["last_id"], h["max_deleted_id"],
+                length=h["length"], maxlen=int(getattr(cfg, "OUTCOME_STREAM_MAXLEN", 1000)),
+            )
             if g["status"] != engine.GAP_NONE:
                 gaps[kind] = g
             elif h["first_id"] and h["oldest_age_hr"]:
@@ -429,7 +482,8 @@ class BrainCore:
         comp = calib.setdefault("completeness", {})
         if gaps:
             events = list(comp.get("gap_events") or [])
-            events.append({"at": int(time.time()), "gaps": {k: {"status": g["status"], "cursor": g["cursor"],
+            events.append({"at": int(time.time()), "gaps": {k: {"status": g["status"], "reason": g.get("reason"),
+                                                                   "cursor": g["cursor"],
                                                                    "oldest_retained_id": g["oldest_retained_id"],
                                                                    "lost_up_to_id": g["lost_up_to_id"]} for k, g in gaps.items()}})
             comp["gap_events"] = events[-20:]
@@ -439,8 +493,8 @@ class BrainCore:
                 # and no cursor moves until then.
                 comp["status"] = "GAP_RECOVERY_PENDING"
                 logger_run.warning(
-                    f"🚨 Calibration stream gap {{{', '.join(f'{k}:{g['status']}' for k, g in gaps.items())}}}: "
-                    f"entries were trimmed before they were folded; rebuilding from the outcome ledger"
+                    f"🚨 Calibration stream gap {{{', '.join(f'{k}:{g['status']} ({g.get('reason')})' for k, g in gaps.items())}}}: "
+                    f"entries may have been trimmed before they were folded; rebuilding from the outcome ledger"
                 )
                 return "rebuild"
             # No ledger in this run (shallow archive): acknowledge the loss explicitly,
@@ -1579,6 +1633,8 @@ class BrainCore:
                     # Shadow stream entries carry it as a top-level field (the file
                     # archive does too); only some rows also embed it in `context`.
                     "rejection_reason": (row_context or {}).get("rejection_reason") or f.get("rejection_reason") or None,
+                    # earliest moment the outcome was knowable (hit candle / horizon end); None on older rows
+                    "closed_candle_ts": _to_opt_float(f, "closed_candle_ts"),
                 })
             except (KeyError, ValueError) as e:
                 logging.getLogger("macd_bot").debug(f"Brain: dropping malformed outcome row: {e}")

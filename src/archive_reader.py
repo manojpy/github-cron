@@ -186,6 +186,10 @@ def _parse_jsonl_row(raw: dict, *, drop_stale_schema: bool = True, include_ellio
             "win": base_win,
             "pct_move": float(raw.get("pct_move", 0.0)),
             "entry_ts": entry_ts,
+            # Candle at which target/stop was touched (early closes) or the horizon end: the
+            # earliest moment the outcome was knowable. Absent on older rows. Used by the
+            # walk-forward calibration evaluator to purge by real, not worst-case, resolution time.
+            "closed_candle_ts": _opt_ts(raw.get("closed_candle_ts")),
             "session": raw.get("session", "unknown"),
             "mae": mae,
             "mfe": mfe,
@@ -239,6 +243,15 @@ def _opt_fill_price(v: Any) -> Optional[float]:
         return float(v) if v not in (None, "") else None
     except (TypeError, ValueError):
         return None
+
+def _opt_ts(v: Any) -> Optional[int]:
+    """Positive integer timestamp, or None when missing/unparseable (never raises)."""
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
 
 def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = False, *, drop_stale_schema: bool = True, return_stats: bool = False, include_elliott: bool = False, include_smc: bool = False):
     """Load outcomes from archived JSONL files (newest first).
