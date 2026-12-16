@@ -386,7 +386,7 @@ class BrainCore:
         if int(calib.get("schema_version") or 1) < engine.CALIBRATION_SCHEMA_VERSION:
             # Legacy payload (live + shadow merged): never fold into it. The caller
             # rebuilds it as separate populations.
-            return
+            return None
         cursors = dict(calib.get("stream_cursors") or {})
         if "real" not in cursors or "shadow" not in cursors:
             # Payload predates cursors (e.g. written by a Brain report):
@@ -396,7 +396,7 @@ class BrainCore:
                 calib["stream_cursors"] = tips
                 await self._persist_calibration_curves(calib)
                 logger_run.debug("Online calibration: cursors initialised")
-            return
+            return None
 
         cap = int(getattr(cfg, "CALIBRATION_INCREMENTAL_MAX_ROWS", 80))
         min_sample = int(getattr(cfg, "CALIBRATION_MIN_SAMPLE", 15))

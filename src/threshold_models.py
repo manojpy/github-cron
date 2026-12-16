@@ -1524,7 +1524,7 @@ def calibration_event_key(row: Row, kind: str) -> Optional[str]:
     key + entry time), or None when the row can't be identified. A later "final"
     row for the same trade shares the key, so it is never counted twice."""
     pair, ak, ets = row.get("pair"), row.get("alert_key"), row.get("entry_ts")
-    if not pair or not ak or ets in (None, "", 0):
+    if not pair or not ak or ets is None or ets in ("", 0):
         return None
     raw = f"{kind}|{pair}|{ak}|{int(float(ets))}".encode()
     return hashlib.blake2b(raw, digest_size=6).hexdigest()
@@ -1533,8 +1533,11 @@ def seed_fold_keys(rows: Sequence[Row], kind: str, window: int) -> List[str]:
     """Event keys of the ``window`` most recent rows of a (re)build. These are the
     rows that could be read again from a stream after the build, so the online
     fold must recognise and skip them."""
-    keyed = [(int(float(r.get("entry_ts") or 0)), calibration_event_key(r, kind)) for r in rows]
-    keyed = [(ts, k) for ts, k in keyed if k]
+    keyed: List[Tuple[int, str]] = []
+    for r in rows:
+        k = calibration_event_key(r, kind)
+        if k:
+            keyed.append((int(float(r.get("entry_ts") or 0)), k))
     keyed.sort(key=lambda t: t[0])
     seen: Set[str] = set()
     out: List[str] = []
@@ -1850,7 +1853,10 @@ def walk_forward_recalibration_eval(rows: Sequence[Row], n_folds: int = 4, min_t
     clean: List[Dict[str, Any]] = []
     for r in rows:
         try:
-            ts, conf = float(r.get("entry_ts") or 0), float(r.get("conf_pct"))
+            _conf_raw = r.get("conf_pct")
+            if _conf_raw is None:
+                continue
+            ts, conf = float(r.get("entry_ts") or 0), float(_conf_raw)
         except (TypeError, ValueError):
             continue
         if ts > 0 and math.isfinite(conf) and r.get("win") is not None:
@@ -1913,8 +1919,9 @@ def walk_forward_recalibration_eval(rows: Sequence[Row], n_folds: int = 4, min_t
     for name, p in preds.items():
         bs = [_brier_np(p[ix], y[ix]) for ix in boots]
         es = [e for e in (_ece_np(p[ix], y[ix], ece_bins) for ix in boots) if e is not None]
+        _ece_full = _ece_np(p, y, ece_bins)
         methods[name] = {"brier": round(_brier_np(p, y), 5), "brier_ci95": _ci(bs),
-                         "ece": None if _ece_np(p, y, ece_bins) is None else round(_ece_np(p, y, ece_bins), 5),
+                         "ece": None if _ece_full is None else round(_ece_full, 5),
                          "ece_ci95": _ci(es) if es else None}
     sq = {k: (v - y) ** 2 for k, v in preds.items()}
 
