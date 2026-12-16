@@ -1784,7 +1784,8 @@ def test_classify_stream_gap_cases():
     assert g("0-0", None, None)["status"] == "none"                                  # empty stream, nothing lost
     assert g("1005-0", "1001-0", "1010-0")["status"] == "none"                       # cursor inside retained range
     assert g("1010-0", "1001-0", "1010-0", "0-0")["status"] == "none"                # caught up, nothing ever trimmed
-    assert g("1005-0", "1006-0", "1010-0", "1004-0")["status"] == "none"            # trim stopped before the cursor
+    assert g("1005-18446744073709551615", "1006-0", "1010-0", "1004-0")["status"] == "none"   # cursor "just before the oldest" (re-read arrangement)
+    assert g("1005-18446744073709551615", "1006-0", "1010-0")["status"] == "none"             # same, server without XINFO
     assert g("1005-0", "1020-0", "1030-0", "1019-0")["status"] == "confirmed"        # trimmed past the cursor
     assert g("1005-0", "1020-0", "1030-0", "1019-0")["lost_up_to_id"] == "1019-0"
     assert g("0-0", "1020-0", "1030-0", "1019-0")["status"] == "confirmed"           # stamped on an empty stream, then trimmed
@@ -2277,3 +2278,215 @@ def test_calibration_quality_block_renders_and_is_silent_when_absent():
         assert needle in text, needle
     thin = engine.build_ece_report(rows, {}, walk_forward=engine.walk_forward_recalibration_eval(rows[:30]))
     assert "not evaluated" in "\n".join(p.raw for p in brain_report._calibration_quality_block({"ai": {"calibration_quality": thin}}))
+
+
+def test_classify_stream_gap_uncertain_cases_are_never_reported_as_complete():
+    g = engine.classify_stream_gap
+    # cursor "0-0" (stamped on an empty stream), server cannot report deletions
+    r = g("0-0", "1020-0", "1030-0")                                                   # length unknown -> uncertain
+    assert r["status"] == "possible" and r["reason"].startswith("empty_cursor")
+    assert g("0-0", "1020-0", "1030-0", length=1000, maxlen=1000)["status"] == "possible"   # at MAXLEN: trimming may have happened
+    assert g("0-0", "1020-0", "1030-0", length=500, maxlen=1000)["status"] == "none"        # below MAXLEN: provably never trimmed
+    assert g("0-0", None, None)["status"] == "none"                                    # still empty: nothing to lose
+    # stream empty although the cursor is past 0-0 (flushed / recreated empty)
+    assert g("1005-0", None, None)["status"] == "possible"
+    assert g("1005-0", None, None, "1004-0")["status"] == "none"                        # server says nothing deleted past the cursor
+    # recreated stream: the server's metadata describes the NEW stream
+    rec = g("1005-0", "2000-0", "2010-0", "0-0")
+    assert rec["status"] == "possible" and "recreated" in rec["reason"] and rec["lost_up_to_id"] == "2000-0"
+    assert g("0-0", "2000-0", "2010-0", "0-0")["status"] == "none"                      # fresh stream, cursor 0-0: nothing was ever folded
+    assert g("2500-0", "2000-0", "2010-0", "0-0")["status"] == "cursor_ahead"
+    # every non-"none" verdict explains itself
+    for case in (g("1005-0", "1020-0", "1030-0", "1019-0"), g("1005-0", "1020-0", "1030-0"), g("2000-0", "1001-0", "1010-0")):
+        assert case["status"] != "none" and case["reason"]
+    assert g("1005-0", "1001-0", "1010-0")["reason"] is None
+
+
+def test_empty_cursor_then_trimmed_on_server_without_deletion_metadata_is_flagged(monkeypatch):
+    from bot_config import json_loads, json_dumps
+    r, now = _FakeRedis(), int(time.time())                                            # no XINFO: XRANGE fallback, length unknown
+    _seed(r, 60, now)
+    brain, eng, log = _setup(monkeypatch, r, shallow=True)
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        p = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        p["stream_cursors"] = {"real": "0-0", "shadow": "0-0"}                          # payload stamped while the streams were empty
+        r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(p)
+        for i in range(150):
+            r.add("outcome_log_stream", _evt(f"N{i}", 60.0 + (i % 25), i % 2 == 0, now + i))
+        r.trim("outcome_log_stream", 40)                                                # entries lost; the server cannot say so
+        await eng.maybe_refresh_calibration(log)
+        c = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["completeness"]
+        assert c["status"] == "INCOMPLETE_GAP_UNRECOVERED"                              # uncertain is reported, not treated as complete
+        gap = c["gap_events"][-1]["gaps"]["real"]
+        assert gap["status"] == "possible" and gap["reason"].startswith("empty_cursor")
+    asyncio.run(scenario())
+
+
+def test_empty_cursor_gap_with_ledger_is_repaired_from_the_ledger(monkeypatch):
+    from bot_config import json_loads, json_dumps
+    r, now = _FakeRedis(), int(time.time())
+    _seed(r, 60, now)
+    ledger_real = [dict(pair=f"P{i}", alert_key="ppo_cross_buy", entry_ts=now - 90000 + i, conf_pct=50 + (i % 40), win=i % 2 == 0) for i in range(300)]
+    brain, eng, log = _setup(monkeypatch, r, ledger=(ledger_real, []))
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        p = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        p["stream_cursors"] = {"real": "0-0", "shadow": "0-0"}
+        r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(p)
+        for i in range(150):
+            r.add("outcome_log_stream", _evt(f"N{i}", 60.0 + (i % 25), True, now + i))
+        r.trim("outcome_log_stream", 40)
+        await eng.maybe_refresh_calibration(log)
+        q = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert q["completeness"]["source"] == "ledger" and q["completeness"]["status"] == "COMPLETE"
+        assert q["stream_cursors"]["real"] == r.streams["outcome_log_stream"][-1][0]    # re-stamped at the tip
+    asyncio.run(scenario())
+
+
+def test_recreated_stream_is_detected_even_when_the_server_reports_metadata(monkeypatch):
+    from bot_config import json_loads
+    r, now = _FakeRedis(), int(time.time())
+    r.has_xinfo = True
+    _seed(r, 60, now)
+    brain, eng, log = _setup(monkeypatch, r, shallow=True)
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        r.streams["outcome_log_stream"] = []                                            # key deleted and recreated: max-deleted is 0-0 again
+        r.max_deleted.pop("outcome_log_stream", None)
+        r._seq += 50                                                                   # the new stream's IDs are well past the old cursor
+        for i in range(30):
+            r.add("outcome_log_stream", _evt(f"R{i}", 66.0, True, now + i))
+        await eng.maybe_refresh_calibration(log)
+        c = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["completeness"]
+        assert c["status"] == "INCOMPLETE_GAP_UNRECOVERED"
+        assert "recreated" in c["gap_events"][-1]["gaps"]["real"]["reason"]
+    asyncio.run(scenario())
+
+
+def test_reread_arrangement_is_not_mistaken_for_a_gap_on_a_server_without_xinfo(monkeypatch):
+    r, now = _FakeRedis(), int(time.time())
+    _seed(r, 60, now)
+    brain, eng, log = _setup(monkeypatch, r, shallow=True)
+
+    async def scenario():
+        await eng._stamp_calibration_provenance(calib := {"curves": {}}, [], [], {}, reread_retained=True)
+        assert calib["stream_cursors"]["real"] == brain.BrainCore._prev_stream_id(r.streams["outcome_log_stream"][0][0])
+        h = await eng._stream_health("real", "outcome_log_stream")
+        g = engine.classify_stream_gap(calib["stream_cursors"]["real"], h["first_id"], h["last_id"], h["max_deleted_id"], length=h["length"])
+        assert g["status"] == "none"                                                    # re-reading retained entries is not a loss
+    asyncio.run(scenario())
+
+
+def test_stamp_on_empty_streams_writes_zero_cursors(monkeypatch):
+    r = _FakeRedis()
+    brain, eng, log = _setup(monkeypatch, r)
+    calib = {"curves": {}}
+    asyncio.run(eng._stamp_calibration_provenance(calib, [], [], {}))
+    assert calib["stream_cursors"] == {"real": "0-0", "shadow": "0-0"}                  # never left missing (missing => unknown history)
+
+
+def _drop_cursors(r, brain):
+    from bot_config import json_loads, json_dumps
+    p = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+    p.pop("stream_cursors", None)
+    r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(p)
+    return p
+
+
+def test_missing_cursors_with_ledger_rebuild_instead_of_skipping_to_the_tips(monkeypatch):
+    from bot_config import json_loads
+    r, now = _FakeRedis(), int(time.time())
+    _seed(r, 60, now)
+    ledger_real = [dict(pair=f"P{i}", alert_key="ppo_cross_buy", entry_ts=now - 90000 + i, conf_pct=50 + (i % 40), win=i % 2 == 0) for i in range(300)]
+    brain, eng, log = _setup(monkeypatch, r, ledger=(ledger_real, []))
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        _drop_cursors(r, brain)                                                        # unknown processing history
+        for i in range(25):                                                            # events that arrived after the build
+            r.add("outcome_log_stream", _evt(f"N{i}", 66.0, True, now + i))
+        await eng.maybe_refresh_calibration(log)
+        q = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert q["completeness"]["source"] == "ledger" and q["completeness"]["status"] == "COMPLETE"
+        assert q["curves"]["ppo_cross_buy"]["n"] >= 300 + 25                           # the 25 later events are NOT skipped
+        assert q["stream_cursors"]["real"] == r.streams["outcome_log_stream"][-1][0]
+    asyncio.run(scenario())
+
+
+def test_missing_cursors_in_a_shallow_run_reread_retained_entries_without_double_counting(monkeypatch):
+    from bot_config import json_loads
+    r, now = _FakeRedis(), int(time.time())
+    _seed(r, 100, now)
+    brain, eng, log = _setup(monkeypatch, r, shallow=True)
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        n0 = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["curves"]["ppo_cross_buy"]["n"]
+        _drop_cursors(r, brain)
+        for i in range(30):
+            r.add("outcome_log_stream", _evt(f"N{i}", 66.0 + i % 5, i % 2 == 0, now + i))
+        for _ in range(4):                                                             # 130 retained rows > the 80-row fold cap: lag, then caught up
+            await eng.maybe_refresh_calibration(log)
+        q = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        assert q["curves"]["ppo_cross_buy"]["n"] == n0 + 30                            # the 30 new rows once; the 100 built rows not again
+        assert q["stream_cursors"]["real"] == r.streams["outcome_log_stream"][-1][0]
+        assert q["completeness"]["status"] == "PARTIAL_STREAM_RETENTION"
+    asyncio.run(scenario())
+
+
+def test_missing_cursors_flag_the_window_the_streams_no_longer_reach(monkeypatch):
+    from bot_config import json_loads, json_dumps
+    r, now = _FakeRedis(), int(time.time())
+    _seed(r, 60, now)
+    brain, eng, log = _setup(monkeypatch, r, shallow=True)
+
+    async def scenario():
+        await eng.maybe_refresh_calibration(log)
+        p = _drop_cursors(r, brain)
+        p["built_at"] = int(time.time()) - 3600                                          # 1h old: inside the 2h rebuild age
+        r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(p)
+        # the streams only hold entries newer than the build: what came between is gone
+        newer = int((time.time() - 600) * 1000)
+        r.streams["outcome_log_stream"] = [(f"{newer + i}-0", _evt(f"Z{i}", 65.0, True, now + i)) for i in range(20)]
+        await eng.maybe_refresh_calibration(log)
+        c = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["completeness"]
+        assert c["status"] == "INCOMPLETE_GAP_UNRECOVERED"
+        assert c["gap_events"][-1]["gaps"]["real"]["reason"] == "cursors_missing_oldest_retained_newer_than_build"
+    asyncio.run(scenario())
+
+
+def test_resolution_time_prefers_real_timestamps_and_never_exceeds_the_worst_case():
+    import threshold_models as tm
+    f, e, h = tm._resolution_time, 1_000_000.0, 12600.0
+    assert f({}, e, h) == e + h                                                         # nothing known: worst case
+    assert f({"closed_candle_ts": e + 1800}, e, h) == e + 2700                          # hit candle open + one candle
+    assert f({"closed_candle_ts": e + 1800, "resolved_ts": e + 2000}, e, h) == e + 2000 # explicit resolution wins
+    assert f({"closed_candle_ts": e + 10 * h}, e, h) == e + h                           # never past the worst case
+    for bad in (None, "x", float("nan"), e - 5, 0, -3):                                 # unusable values fall back
+        assert f({"closed_candle_ts": bad}, e, h) == e + h
+
+
+def test_walk_forward_keeps_more_training_rows_when_real_resolution_times_exist():
+    rows = _wf_rows(1200, 5, gap=900)
+    with_ts = [dict(r, closed_candle_ts=r["entry_ts"] + 1800) for r in rows]           # outcomes known 45 min after entry
+    a = engine.walk_forward_recalibration_eval(rows, n_folds=4, n_boot=40)
+    b = engine.walk_forward_recalibration_eval(with_ts, n_folds=4, n_boot=40)
+    ta, tb = [f["train"] for f in a["folds_used"]], [f["train"] for f in b["folds_used"]]
+    assert all(y > x for x, y in zip(ta, tb))                                           # less purged: more usable history
+    assert all(y - x <= 14 for x, y in zip(ta, tb))                                     # but only by the purge window (12600s/900s)
+    assert a["n_oos"] == b["n_oos"] and b["auto_enable_probability_gate"] is False
+
+
+def test_archive_reader_passes_the_resolution_candle_through_and_tolerates_its_absence():
+    from archive_reader import _parse_jsonl_row
+    from outcome_storage import OUTCOME_SCHEMA_VERSION
+    raw = {"pair": "BTCUSD", "alert_key": "ppo_cross_buy", "direction": "buy", "entry_ts": 1_700_000_000, "score": 30.0,
+           "total": 50.0, "win": True, "pct_move": 1.2, "mfe": 0.03, "mae": 0.005, "outcome_reason": "target_hit",
+           "tp_first": True, "schema_version": OUTCOME_SCHEMA_VERSION, "session": "ny"}
+    assert _parse_jsonl_row(dict(raw, closed_candle_ts=1_700_001_800))["closed_candle_ts"] == 1_700_001_800
+    assert _parse_jsonl_row(raw)["closed_candle_ts"] is None                            # older rows: absent -> None
+    assert _parse_jsonl_row(dict(raw, closed_candle_ts="garbage"))["closed_candle_ts"] is None
