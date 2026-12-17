@@ -2,7 +2,7 @@
 
 High-performance cryptocurrency trading alert bot with AOT/Cython/Numba compilation, Redis state management, outcome tracking, and Telegram notifications. Runs on GitHub Actions, triggered every 15 minutes by an external scheduler (Cloudflare/Cronjobs.org).
 
-**Version**: 1.8.x | **Python**: 3.11 | **Last audited**: 2026-11-21
+**Version**: 1.8.x | **Python**: 3.15 | **Last audited**: 2026-11-21
 
 ---
 
@@ -149,8 +149,8 @@ Values below match the checked-in `config_macd.json`.
   "RUN_TIMEOUT_SECONDS": 480,
   "FETCH_PHASE_TIMEOUT_SEC": 60,
   "MEMORY_LIMIT_BYTES": 850000000,
-  "MAX_ALERTS_PER_PAIR": 9,
-  "MAX_ALERTS_PER_RUN": 50,
+  "MAX_ALERTS_PER_PAIR": 5,
+  "MAX_ALERTS_PER_RUN": 15,
 
   // Redis
   "REDIS_LOCK_EXPIRY": 600,
@@ -169,7 +169,7 @@ Values below match the checked-in `config_macd.json`.
   "BRAIN_SHADOW_MODE": true,
   "BRAIN_AUTO_APPLY_DYNAMIC_WEIGHTS": false,
   "BRAIN_AUTO_DISABLE_ENABLED": true,
-  "OUTCOME_PRIMARY_METRIC": "mfe",
+  "OUTCOME_PRIMARY_METRIC": "net_pnl_pct",
   "OUTCOME_LOOKAHEAD_CANDLES": 12,
   "ENABLE_SINGLE_ACTIVE_TRADE": true,
   "TRADE_CLOSE_COOLDOWN_CANDLES": 3
@@ -184,7 +184,7 @@ Full option list lives in `config_macd.json` and is validated at startup by `bot
 
 | Component | Technology | Purpose |
 |-----------|------------|---------|
-| Language | Python 3.11 | Core logic |
+| Language | Python 3.15 | Core logic |
 | Compilation | Numba AOT + Cython (JIT fallback only if built with `KEEP_JIT_FALLBACK=1`) | Fast indicator path |
 | Async | asyncio + aiohttp | Concurrent fetches & evaluation |
 | State | Redis / Valkey | Dedup, locks, stats, overrides |
@@ -279,7 +279,7 @@ An independent Smart Money Concepts engine: `smc_engine.py` (pure logic), `smc_a
 ## 🔧 Local Development
 
 ```bash
-python3.11 -m venv venv
+python3.15 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
