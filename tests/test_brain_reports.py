@@ -437,9 +437,9 @@ def test_jsonl_round_trip_filters_signal_only_rows(tmp_path, monkeypatch):
     now = int(time.time())
     monkeypatch.setattr(outcome_storage.time, "time", lambda: now)
     # pre-resolution shadow row (no `win`) + resolved outcome row
-    outcome_storage.append_outcome({"pair": "BTCUSD", "alert_key": "vwap_buy", "entry_ts": now}, shadow=True)
     outcome_storage.append_outcome_batch(
-        [{"pair": "BTCUSD", "alert_key": "vwap_buy", "entry_ts": now, "win": True, "pct_move": 1.2}],
+        [{"pair": "BTCUSD", "alert_key": "vwap_buy", "entry_ts": now},
+         {"pair": "BTCUSD", "alert_key": "vwap_buy", "entry_ts": now, "win": True, "pct_move": 1.2}],
         shadow=True,
     )
     rows = outcome_storage.load_recent_outcomes(days=1, shadow=True)

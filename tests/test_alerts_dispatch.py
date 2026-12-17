@@ -151,7 +151,7 @@ def _msg(**over):
         votes=GOOD_VOTES, required=21, bias_context=DOWN, logger_pair=LOG,
     )
     kw.update(over)
-    return A.build_pair_msg_safe(**kw).replace("\\", "")
+    return A.build_pair_msg_and_verdict(**kw)[0].replace("\\", "")
 
 
 def test_message_shape_header_conviction_and_no_votes():
@@ -183,10 +183,10 @@ def test_formatter_failure_falls_back_to_plain_body(monkeypatch):
 
 
 def test_markdown_v2_special_chars_are_escaped():
-    raw = A.build_pair_msg_safe(**{**dict(
+    raw = A.build_pair_msg_and_verdict(**{**dict(
         pair="LABUSD", direction="sell", price=0.0462, ts=1790826300, score=24, total=27,
         items=[("🟣▼ VWAP Cross", "")], keys=["vwap_down"], tq_by_key={"vwap_down": tq()},
-        votes=GOOD_VOTES, required=21, bias_context=DOWN, logger_pair=LOG)})
+        votes=GOOD_VOTES, required=21, bias_context=DOWN, logger_pair=LOG)})[0]
     for ch in "().-+|":
         assert raw.count(ch) == raw.count("\\" + ch), ch
 
