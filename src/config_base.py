@@ -127,7 +127,7 @@ class Constants:
     RSI_SIGNAL_CROSS_MAX_BUY = 60
     RSI_SIGNAL_CROSS_MIN_SELL = 40
     PPO_CROSS_STATIC = 0.18             # PPO crosses above +0.18 / below -0.18 (fixed, no volatility scaling)
-    PPO__CROSS_LEVEL = 0.11         # PPO cross: buy above +0.11 / sell below -0.11
+    PPO_CROSS_LEVEL = 0.11         # PPO cross: buy above +0.11 / sell below -0.11
     RSI_CROSS_STATIC_BUY = 55           # RSI crosses above this level
     RSI_CROSS_STATIC_SELL = 45          # RSI crosses below this level
     CIRCUIT_BREAKER_MAX_WAIT = 300
