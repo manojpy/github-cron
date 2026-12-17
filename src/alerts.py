@@ -5597,7 +5597,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             else "neutral"
                         ),
                         "hist_rma": round(hist_curr, 4),
-                        "suppression": "Dedup claim failed (Redis) �� candle left open for retry",
+                        "suppression": "Dedup claim failed (Redis) — candle left open for retry",
                     },
                 }, None
             else:
