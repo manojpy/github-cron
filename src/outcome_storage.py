@@ -77,24 +77,6 @@ def _stamp_schema(record: Dict[str, Any]) -> Dict[str, Any]:
     stamped["schema_version"] = OUTCOME_SCHEMA_VERSION
     return stamped
 
-def append_outcome(record: Dict[str, Any], shadow: bool = False) -> None:
-    """Append a single record to today's JSONL file.
-
-    NOTE: nothing in src/ calls this any more (resolved outcomes are written
-    with append_outcome_batch); it is kept as the single-row API and is
-    exercised by tests. A row written here without a `win` field is a
-    signal-only row, not an outcome: archive_reader and load_recent_outcomes
-    filter such rows out by the presence of `win`, not by schema_version. The
-    schema_version stamped here describes the envelope's shape; it does NOT
-    imply the trade has resolved.
-    """
-    subdir = "shadow" if shadow else "outcomes"
-    path = _today_file(subdir)
-    lock = _get_lock(subdir)
-    with lock:
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(_stamp_schema(record), default=str) + "\n")
-
 def append_outcome_batch(records: List[Dict[str, Any]], shadow: bool = False) -> None:
     """Append multiple resolved outcome records in one file open.
     Used by state.py at resolution time to write win/pct_move/mae/mfe."""

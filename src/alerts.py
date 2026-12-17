@@ -853,10 +853,6 @@ async def _evidence_cards_for(brain_engine: Optional[Any], keys: List[str], dire
             out[k] = None
     return out
 
-def build_pair_msg_safe(**kwargs: Any) -> str:
-    """Body-only convenience wrapper around build_pair_msg_and_verdict()."""
-    return build_pair_msg_and_verdict(**kwargs)[0]
-
 def _format_bias_header(bias_context: BiasContext) -> str:
     """Bias bar: dominant bucket first, then the others by size. One square per 10%
     (rounded half-up per bucket), e.g. '▼70% 🟥🟥🟥🟥🟥🟥🟥  ▲20% 🟩🟩  ◽10% ⬜'.

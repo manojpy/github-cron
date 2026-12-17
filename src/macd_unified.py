@@ -2130,11 +2130,6 @@ async def run_once() -> Optional[bool]:
             )
         final_memory_mb = process.memory_info().rss / 1024 / 1024
         memory_delta = final_memory_mb - container_memory_mb
-        try:
-            if sdb:
-                await sdb.flush_candidate_events()      # no-op (0 commands) when the buffer is empty
-        except Exception as e:
-            logger_run.warning(f"Candidate event flush failed (non-fatal, rows are in the file archive): {e}")
         run_duration = time.time() - start_time
         redis_status = "OK" if (sdb and not sdb.degraded) else "DEGRADED"
         valkey_usage_end: Dict[str, Optional[float]] = {}
