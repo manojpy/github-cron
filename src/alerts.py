@@ -1040,7 +1040,8 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
     ps_c,  ps_p  = context["ppo_sig_curr"], context["ppo_sig_prev"]
     thr = Constants.PPO_CROSS_STATIC
     _add(AlertKey.PPO_SIGNAL_UP, AlertKey.PPO_SIGNAL_DOWN, ppo_c, ppo_p, ps_c, ps_p, ps_c, ps_p)
-    _add(AlertKey.PPO_ZERO_UP,   AlertKey.PPO_ZERO_DOWN,   ppo_c, ppo_p, 0.0, 0.0, 0.0, 0.0)
+    zlvl = Constants.PPO_CROSS_LEVEL
+    _add(AlertKey.PPO_UP,   AlertKey.PPO_DOWN,   ppo_c, ppo_p, zlvl, zlvl, -zlvl, -zlvl)
     _add(AlertKey.PPO_ADAPTIVE_UP, AlertKey.PPO_ADAPTIVE_DOWN, ppo_c, ppo_p, thr, thr, -thr, -thr)
 
     #  RSI ──
