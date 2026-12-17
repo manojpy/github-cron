@@ -346,9 +346,6 @@ def _quality_at(inp: SmcInputs, j: int, is_buy: bool, p: SmcParams,
     return q
 
 
-_TIER_LABEL = {"basic": "Basic", "moderate": "Moderate", "strong": "Strong"}
-
-
 def _side(is_buy: bool) -> str:
     return "buy" if is_buy else "sell"
 

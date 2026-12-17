@@ -48,10 +48,6 @@ PLAN_HISTORY_MAX = 100
 # Current lifecycle state of the most recent Brain plan (operator-visible).
 PLAN_STATE_KEY = "brain_plan_state"
 
-PLAN_LIFECYCLE_STATES = (
-    "blocked", "pending", "superseded", "applied", "rolled_back", "monitor_cleared",
-)
-
 # prev state -> states it may move to. None = first event recorded for a plan id
 # (repair:<id> entries start at rolled_back).
 PLAN_LIFECYCLE_TRANSITIONS: Dict[Optional[str], Set[str]] = {

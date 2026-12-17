@@ -84,8 +84,6 @@ __all__ = ["Setup", "Ema21Signal", "LineSpec", "LINES", "evaluate_side", "scan_p
 INTERVAL_MIN = 15
 EMA21_FEATURE_VERSION = "ema21_2"
 FUNNEL_KEY = "ema21_funnel"
-STAGES = ("cross", "retest", "breakout", "signal", "expired", "invalidated", "no_retest",
-          "filtered_legacy_gate")
 
 # (qualification, reversal-pattern name, wick ratio) of a breakout candle; None = does not qualify
 QualFn = Callable[[int], Optional[Tuple[str, str, float]]]

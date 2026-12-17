@@ -30,7 +30,6 @@ from archive_reader import load_archived_outcomes
 from alert_registry import is_smc_key
 
 EXP_LEVELS = ("B", "C", "D", "E", "F")
-EMA21_FAMILY = "ema21_retest"
 LINE_FAMILIES = ("ema21_retest", "vwap_retest", "flow_retest", "cirrus_retest")
 EMA21_FUNNEL_KEY = "ema21_funnel"      # Redis hash written by ema21_alerts.py (same name)
 

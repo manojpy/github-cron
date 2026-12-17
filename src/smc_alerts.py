@@ -5,7 +5,9 @@ any legacy decision. It follows the elliott_alerts.py precedent:
 
   * its own registry (alert_registry.SMC_REGISTRY), its own Redis claims, its own caps
     and its own Telegram message;
-  * it never goes through gates._eval_gate, the confluence gate, the veto pipeline,
+  * it consumes gates._eval_gate's snapshot only through the shared legacy gate
+    (legacy_gate_for -> gates.passes_legacy_common_wick, fail-closed); it never goes
+    through the confluence gate, the veto pipeline,
     the cooldown, or the "one open trade per pair" slot;
   * it never writes a Recorded (OUTCOME_PENDING) row. Every event, delivered or not,
     gets ONE shadow row (SHADOW_PENDING) so its outcome is graded the same way whether

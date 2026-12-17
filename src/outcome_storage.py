@@ -18,53 +18,14 @@ from bot_config import cfg
 
 OUTCOME_SCHEMA_VERSION = 4
 
-# ── Schema field registry ────────────────────────────────────────────
-# Defines which fields were INTRODUCED in each schema version.
-# Used by archive_reader.py's migration layer to determine whether
-# a stale-schema row can be safely mapped forward.
-#
-# A row is migratable if it carries the MINIMUM_VIABLE_FIELDS.
-# Missing fields from later schemas are set to None (never fabricated).
-SCHEMA_FIELD_REGISTRY: Dict[int, List[str]] = {
-    1: [
-        "pair", "alert_key", "direction", "entry_ts", "score", "total",
-        "win", "pct_move", "session", "votes", "context",
-    ],
-    2: [
-        "mae", "mfe", "close_win", "mfe_win", "mae_loss", "tp_first",
-        "outcome_reason",
-    ],
-    3: [
-        "bonus_win", "rr_achieved", "win_weight",
-    ],
-    4: [
-        "signal_price", "fill_price", "fees_paid_pct",
-        "net_pnl_pct", "realized_cost_pct",
-        "adx_val", "effective_score", "effective_required",
-        "macro_multiplier", "cluster_penalty", "gate_passed",
-    ],
-}
-
+# ── Minimum viable fields ────────────────────────────────────────────
+# archive_reader.py's migration layer maps a stale-schema row forward only if it
+# carries these; every other missing field is set to None (never fabricated).
 # The absolute minimum fields a row must carry to be useful for ANY
 # Brain analysis. Without these, the row is genuinely unusable.
 MINIMUM_VIABLE_FIELDS = frozenset({
     "pair", "alert_key", "direction", "entry_ts", "score", "total",
     "win", "pct_move",
-})
-
-# Fields that are safe to default to None when missing from older schemas.
-# These are informational/enrichment fields — their absence degrades
-# specific analyses but doesn't corrupt core WR/EV/threshold math.
-NULLABLE_MIGRATION_FIELDS = frozenset({
-    "mae", "mfe", "close_win", "mfe_win", "mae_loss", "tp_first",
-    "outcome_reason", "bonus_win", "rr_achieved", "win_weight",
-    "signal_price", "fill_price", "fees_paid_pct",
-    "net_pnl_pct", "realized_cost_pct",
-    "adx_val", "effective_score", "effective_required",
-    "macro_multiplier", "cluster_penalty", "gate_passed",
-    "votes", "context", "session",
-    "outcome_class", "tp_candle", "sl_candle", "mfe_candle", "mae_candle",
-    "net_pnl_hold_pct", "plan_sl_pct", "plan_tp_pct", "plan_horizon", "path",
 })
 
 _OUTCOME_DIR = getattr(cfg, "OUTCOME_DATA_DIR", "outcome-data")
@@ -143,9 +104,10 @@ def append_outcome_batch(records: List[Dict[str, Any]], shadow: bool = False) ->
     path = _today_file(subdir)
     lock = _get_lock(subdir)
     with lock:
+        payload = "".join(json.dumps(_stamp_schema(r), default=str) + "\n" for r in records)
         with open(path, "a", encoding="utf-8") as f:
-            for record in records:
-                f.write(json.dumps(_stamp_schema(record), default=str) + "\n")
+            f.write(payload)
+            f.flush()
 
 def append_candidate_batch(records: List[Dict[str, Any]]) -> bool:
     """Append candidate-ledger rows (events and graded results) to
@@ -162,9 +124,10 @@ def append_candidate_batch(records: List[Dict[str, Any]]) -> bool:
         os.makedirs(os.path.join(_OUTCOME_DIR, "candidates"), exist_ok=True)
         path = _today_file("candidates")
         with _get_lock("candidates"):
+            payload = "".join(json.dumps(_stamp_schema(r), default=str) + "\n" for r in records)
             with open(path, "a", encoding="utf-8") as f:
-                for record in records:
-                    f.write(json.dumps(_stamp_schema(record), default=str) + "\n")
+                f.write(payload)
+                f.flush()
         return True
     except Exception as e:
         logging.getLogger("macd_bot").warning(f"candidate archive write failed: {e}")

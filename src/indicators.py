@@ -644,7 +644,10 @@ def calculate_gaussian_45m_maps_numpy(
             float(cfg.GAUSSIAN_CHOP_MULTIPLIER), int(cfg.GAUSSIAN_EFFICIENCY_SMOOTH),
             int(cfg.GAUSSIAN_45M_MIN_BARS), int(cfg.GAUSSIAN_45M_MAX_BARS),
         )
-        cache_key = (hash(ts.tobytes()), hash(c.tobytes()), end, n, params)
+        cache_key = (
+            hash(ts.tobytes()), hash(o.tobytes()), hash(h.tobytes()),
+            hash(l.tobytes()), hash(c.tobytes()), end, n, params,
+        )
         cached = _gaussian_45m_cache.get(cache_key, _GAUSSIAN_45M_CACHE_MISS)
         if cached is not _GAUSSIAN_45M_CACHE_MISS:
             _gaussian_45m_cache.move_to_end(cache_key)
@@ -1629,15 +1632,6 @@ def calculate_smc_equilibrium(h: np.ndarray, l: np.ndarray, swing_len: int) -> n
     with np.errstate(invalid='ignore'):
         return (top + bottom) / 2.0
 
-def smc_zone_levels(top, bottom):
-    """LuxAlgo SMC Premium / Equilibrium / Discount boxes for a trailing top / bottom
-    (scalars or arrays). Each zone is (lower_edge, upper_edge)."""
-    return {
-        'premium': (0.95 * top + 0.05 * bottom, top),
-        'equilibrium': (0.525 * bottom + 0.475 * top, 0.525 * top + 0.475 * bottom),
-        'discount': (bottom, 0.95 * bottom + 0.05 * top),
-    }
-
 @dataclass(slots=True)
 class SmcEvent:
     bar: int            # bar whose close broke the level
@@ -1777,49 +1771,6 @@ def calculate_smc_structure(o, h, l, c, swing_len: int = 50, internal_len: int =
 
     return SmcStructure(events, equal_events, internal_trend, swing_trend, strong_high, strong_low,
                         t_top, t_bottom, t_top_bar, t_bottom_bar, t_anchor)
-
-def calculate_smc_mtf_levels(ts: np.ndarray, h: np.ndarray, l: np.ndarray, period: str, bar_seconds: int = 900):
-    """LuxAlgo SMC 'Highs & Lows MTF': for every bar, the high / low of the PREVIOUS completed
-    Daily ('D'), Weekly ('W') or Monthly ('M') period (Pine: request.security(tf, [high[1], low[1]])).
-    Periods are UTC calendar periods, weeks start on Monday. NaN where the previous period is
-    not fully covered by the supplied bars (its first bar must be present). For 'W' / 'M' pass daily
-    bars with bar_seconds=86400 when the intraday history is shorter than the period."""
-    import calendar
-    n = len(h)
-    prev_high = np.full(n, np.nan, dtype=np.float64)
-    prev_low = np.full(n, np.nan, dtype=np.float64)
-
-    def period_id(t: int) -> int:
-        days = int(t) // 86400
-        if period == 'D':
-            return days
-        if period == 'W':
-            return (days + 3) // 7
-        g = time.gmtime(int(t))
-        return g.tm_year * 12 + (g.tm_mon - 1)
-
-    def period_start(pid: int) -> int:
-        if period == 'D':
-            return pid * 86400
-        if period == 'W':
-            return (pid * 7 - 3) * 86400
-        return calendar.timegm((pid // 12, pid % 12 + 1, 1, 0, 0, 0))
-
-    stats: Dict[int, List[float]] = {}     # pid -> [high, low, first_ts]
-    ids = [period_id(t) for t in ts]
-    for i in range(n):
-        s = stats.get(ids[i])
-        if s is None:
-            stats[ids[i]] = [h[i], l[i], int(ts[i])]
-        else:
-            s[0] = max(s[0], h[i])
-            s[1] = min(s[1], l[i])
-    for i in range(n):
-        s = stats.get(ids[i] - 1)
-        if s is not None and s[2] <= period_start(ids[i] - 1) + bar_seconds - 1:
-            prev_high[i] = s[0]
-            prev_low[i] = s[1]
-    return prev_high, prev_low
 
 def _order_block_gate_reason(o, h, l, c, atr_short_arr, i15, cfg_obj):
     atr200 = calculate_atr_rma(h[:i15+1], l[:i15+1], c[:i15+1], 200)
@@ -2024,22 +1975,6 @@ def _get_minor_swings(h: np.ndarray, l: np.ndarray, length: int, start: int, end
         elif swing_state == 1 and prev_swing_state != 1:
             btms.append((i, l_len, k))
     return tops, btms
-
-def _bullish_fvg_at(h: np.ndarray, l: np.ndarray, k: int) -> bool:
-    """Direction-specific 3-candle Fair Value Gap ending at k: low[k] > high[k-2]."""
-    if k < 2:
-        return False
-    if np.isnan(h[k - 2]) or np.isnan(l[k]):
-        return False
-    return l[k] > h[k - 2]
-
-def _bearish_fvg_at(h: np.ndarray, l: np.ndarray, k: int) -> bool:
-    """Direction-specific 3-candle Fair Value Gap ending at k: high[k] < low[k-2]."""
-    if k < 2:
-        return False
-    if np.isnan(l[k - 2]) or np.isnan(h[k]):
-        return False
-    return h[k] < l[k - 2]
 
 def _pine_fvg_flags(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray):
     """Smart Money Concepts [LuxAlgo] Fair Value Gap conditions for every bar k
@@ -2397,11 +2332,6 @@ def get_adaptive_rvol_threshold(atr_long_arr: np.ndarray, i15: int, cfg: BotConf
 
 def _get_smoothed_pctl(atr_long_arr, i15, cfg) -> Optional[float]:
     return get_atr_percentile_smoothed(atr_long_arr, i15, cfg) if cfg.ATR_ADAPTIVE_ENABLED else None
-
-def get_adaptive_threshold(atr_long_arr, i15, cfg, calm_attr: str, volatile_attr: str, pctl: Optional[float] = None) -> float:
-    if pctl is None:
-        pctl = _get_smoothed_pctl(atr_long_arr, i15, cfg)
-    return _scale_by_pctl(pctl, getattr(cfg, calm_attr), getattr(cfg, volatile_attr))
 
 def _validate_atr_arrays(atr_short: np.ndarray, atr_long: np.ndarray, expected_len: int) -> Tuple[bool, Optional[str]]:
     if atr_short is None or atr_long is None:
