@@ -2472,9 +2472,10 @@ def _pullback_continuation_state(o: np.ndarray, h: np.ndarray, l: np.ndarray, c:
 
 def _pullback_trigger_at(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
     atr: np.ndarray, k: int, is_buy: bool, cfg_obj: BotConfig,
-    rev_fn: Optional[Callable[[int], Tuple[bool, bool]]] = None) -> Optional[Dict[str, Any]]:
+    rev_fn: Optional[Callable[[int], Tuple[bool, bool]]] = None,
+    min_retrace: Optional[float] = None, min_depth_atr: Optional[float] = None,
+    max_bars_from_low: Optional[int] = None) -> Optional[Dict[str, Any]]:
     """Stateless: is CLOSED 15m candle k the TRIGGER candle of a deep pullback? (None = no)
-
     BUY (SELL is the mirror, handled by flipping the arrays):
       1. a trend leg (impulse) followed by a deep retracement: at least PBT_MIN_RETRACE of the leg
          (0.382 = the first Fibonacci level) and PBT_MIN_DEPTH_ATR ATRs deep, but not past
@@ -2512,7 +2513,8 @@ def _pullback_trigger_at(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndar
         return None
     il = ih + 1 + int(len(seg_l) - 1 - np.argmin(seg_l[::-1]))          # pullback low
     min_bars = int(cfg_obj.PULLBACK_MIN_BARS)
-    if k - ih < min_bars or il - ih < min_bars or k - il > int(cfg_obj.PBT_MAX_BARS_FROM_LOW):
+    _max_from_low = int(cfg_obj.PBT_MAX_BARS_FROM_LOW if max_bars_from_low is None else max_bars_from_low)
+    if k - ih < min_bars or il - ih < min_bars or k - il > _max_from_low:
         return None
     top, low = float(hh[ih]), float(ll[il])
     imp_lo = max(0, ih - int(cfg_obj.PULLBACK_IMPULSE_LOOKBACK_CANDLES))
@@ -2523,10 +2525,12 @@ def _pullback_trigger_at(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndar
     impulse, depth = top - start, top - low
     if impulse <= 0 or low <= start:
         return None
-    if impulse < float(cfg_obj.PULLBACK_MIN_IMPULSE_ATR) * a or depth < float(cfg_obj.PBT_MIN_DEPTH_ATR) * a:
+    _min_depth = float(cfg_obj.PBT_MIN_DEPTH_ATR if min_depth_atr is None else min_depth_atr)
+    _min_retr = float(cfg_obj.PBT_MIN_RETRACE if min_retrace is None else min_retrace)
+    if impulse < float(cfg_obj.PULLBACK_MIN_IMPULSE_ATR) * a or depth < _min_depth * a:
         return None
     retrace = depth / impulse
-    if retrace < float(cfg_obj.PBT_MIN_RETRACE) or retrace > float(cfg_obj.PULLBACK_MAX_RETRACE):
+    if retrace < _min_retr or retrace > float(cfg_obj.PULLBACK_MAX_RETRACE):
         return None
     kind = "negates_prev" if negates_prev else ""
     if not kind and rev_fn is not None:
@@ -2967,9 +2971,21 @@ def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
                 kind = "reversal_candle"
         if not kind:
             return None
+        pb: Optional[Dict[str, Any]] = None
+        if bool(cfg_obj.HIDDEN_DIV_REQUIRE_PULLBACK):
+            # Pullback-first: the pullback into the second swing must be a real one (a deep retracement of the
+            # preceding leg, same test as the pullback trigger) and the second swing must be its bottom.
+            pb = _pullback_trigger_at(
+                o, h, l, c, ts, atr, k, is_buy, cfg_obj, rev_fn,
+                min_retrace=float(cfg_obj.HIDDEN_DIV_PB_MIN_RETRACE),
+                min_depth_atr=float(cfg_obj.HIDDEN_DIV_PB_MIN_DEPTH_ATR),
+                max_bars_from_low=int(cfg_obj.HIDDEN_DIV_PB_MAX_BARS_FROM_LOW))
+            if pb is None or not np.isclose(float(pb["pullback_low"]), void, rtol=1e-9, atol=0.0):
+                return None
         return {
             "is_buy": bool(is_buy), "idx": int(k), "ts": int(ts[k]), "j2_ts": int(ts[j2]), "kind": kind,
             "level": float(sign * hh[k]), "stop_level": void, "trigger_far": float(sign * ll[k]),
+            "depth_atr": pb.get("depth_atr") if pb else None, "retrace": pb.get("retrace") if pb else None,
             "age": age, "sep": int(info.get("sep", 0)),
             "ppo_div": int(info.get("ppo_div", 0)), "rsi_div": int(info.get("rsi_div", 0)),
             "mom_div": int(info.get("mom_div", 0)), "vol_div": int(info.get("vol_div", 0)), "vol_vote": int(info.get("vol_vote", 0)),

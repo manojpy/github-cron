@@ -3066,9 +3066,14 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
                     f"(O {_fmt_level(float(gr.data_15m.open[_k]))} -> "
                     f"C {_fmt_level(float(gr.data_15m.close[_k]))})"
                 )
+            _pb_line = ""
+            if pick.get("retrace") is not None and pick.get("depth_atr") is not None:
+                _pb_line = (f"Pullback: {float(pick['retrace']) * 100:.0f}% of the prior "
+                            f"{'rise' if is_buy else 'fall'}, {float(pick['depth_atr']):.1f} ATR deep.")
             lines = [
                 f"🔥{dot} {gr.pair_name} — {word} HIDDEN DIVERGENCE TRIGGER (heads-up, not an entry yet)",
                 div_txt + f" The trigger candle {shape}.",
+                *([_pb_line] if _pb_line else []),
                 *([_trig_line] if _trig_line else []),
                 f"Entry only if one of the next {n} candle{'s' if n > 1 else ''} "
                 + (f"{'trades above' if by_high else 'closes above'} {_fmt_level(_lv)}" if is_buy
