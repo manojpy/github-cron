@@ -28,7 +28,7 @@ env:
 jobs:
   run-bot:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
       packages: read
@@ -768,7 +768,7 @@ jobs:
       # to be thrown away. Keep this run's resolved rows as an artifact so
       # they can be re-committed by hand instead of being lost.
       - name: 🛟 Preserve un-pushed outcomes
-        if: always() && steps.persist.outcome == 'failure'
+        if: always() && (steps.persist.outcome == 'failure' || steps.persist.outcome == 'cancelled')
         uses: actions/upload-artifact@v7
         with:
           name: unpushed-outcomes-${{ github.run_id }}
@@ -783,7 +783,7 @@ jobs:
       # The failure notice above runs BEFORE the persist step, so a persist
       # failure (push retries exhausted) would otherwise never reach Telegram.
       - name: 📨 Notify Telegram on persist failure
-        if: always() && steps.persist.outcome == 'failure'
+        if: always() && (steps.persist.outcome == 'failure' || steps.persist.outcome == 'cancelled')
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
