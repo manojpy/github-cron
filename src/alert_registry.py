@@ -155,8 +155,8 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("ob_reversal_buy", BUY, "Order-block", "ENABLE_OB_GATE"),
     ("ob_reversal_sell", SELL, "Order-block", "ENABLE_OB_GATE"),
 
-    ("ppo_zero_up", BUY, "Trend continuation", "ENABLE_PPO_ALERTS"),
-    ("ppo_zero_down", SELL, "Trend continuation", "ENABLE_PPO_ALERTS"),
+    ("ppo_up", BUY, "Trend continuation", "ENABLE_PPO_ALERTS"),
+    ("ppo_down", SELL, "Trend continuation", "ENABLE_PPO_ALERTS"),
 
     ("ppo_adaptive_up", BUY, "Trend continuation", "ENABLE_PPO_ALERTS"),
     ("ppo_adaptive_down", SELL, "Trend continuation", "ENABLE_PPO_ALERTS"),
