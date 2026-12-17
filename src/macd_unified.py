@@ -1046,7 +1046,17 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
                 _expected_cadence_hr = float(
                     getattr(cfg, "CALIBRATION_REFRESH_MAX_AGE_HOURS", 2.0)
                 )
-
+                _comp = payload.get("completeness") or {}
+                if (getattr(cfg, "BRAIN_ARCHIVE_SHALLOW", False)
+                        and _comp.get("source") == "ledger"
+                        and _comp.get("status") == "COMPLETE"):
+                    # Same rule as maybe_refresh_calibration(): a shallow-archive run keeps a
+                    # ledger-built payload for CALIBRATION_LEDGER_MAX_AGE_HOURS and folds new
+                    # outcomes into it, so the 2h cadence is not its staleness limit.
+                    _expected_cadence_hr = max(
+                        _expected_cadence_hr,
+                        float(getattr(cfg, "CALIBRATION_LEDGER_MAX_AGE_HOURS", 48.0)),
+                    )
                 if built_age_hr is not None and built_age_hr > _expected_cadence_hr + 0.5:
                     _missed_cycles = int(built_age_hr // _expected_cadence_hr) - 1
                     if built_age_hr >= (_expected_cadence_hr * 2):
@@ -2130,6 +2140,11 @@ async def run_once() -> Optional[bool]:
             )
         final_memory_mb = process.memory_info().rss / 1024 / 1024
         memory_delta = final_memory_mb - container_memory_mb
+        try:
+            if sdb:
+                await sdb.flush_candidate_events()      # no-op (0 commands) when the buffer is empty
+        except Exception as e:
+            logger_run.warning(f"Candidate event flush failed (non-fatal, rows are in the file archive): {e}")
         run_duration = time.time() - start_time
         redis_status = "OK" if (sdb and not sdb.degraded) else "DEGRADED"
         valkey_usage_end: Dict[str, Optional[float]] = {}
