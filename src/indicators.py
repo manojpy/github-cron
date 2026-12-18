@@ -2607,7 +2607,56 @@ def _reversal_trigger_at(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndar
         "is_buy": bool(is_buy), "idx": int(k), "ts": int(ts[k]), "kind": kind,
         "level": float(sign * hh[k]), "stop_level": float(sign * ll[k]),
         "depth_atr": round(float(depth / a), 2), "leg_top": float(sign * top), "leg_low": float(sign * low),
+
     }
+
+def _reversal_pb_confirm_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
+    atr: np.ndarray, i15: int, is_buy: bool, cfg_obj: BotConfig,
+    rev_fn: Optional[Callable[[int], Tuple[bool, bool]]],
+    raw_fns: Dict[str, Callable[[int], Optional[str]]]) -> Dict[str, Dict[str, Any]]:
+    """REVERSAL_PB_FIRST_MODE: which reversal families are CONFIRMED on the candle i15 that has just closed?
+
+    A family is confirmed when a TURN candle t (see _reversal_trigger_at: a considerable fall into it, green
+    for BUY, then a close above the previous red candle's high or a strong reversal candle),
+    1..REVERSAL_PB_CONFIRM_BARS candles before i15, carried that family's raw event (raw_fns[family](t)
+    returns a short description, or None), no candle after t closed beyond t's far end, and candle i15 is
+    green (red for SELL) and breaks t's high (low): its CLOSE (REVERSAL_PB_BREAK_BY = close) or its HIGH
+    (= high). Returns {family: trigger info + "bars_after" + "raw"}; the nearest turn candle wins.
+    The caller applies the legacy gate / wick test on candle i15. Stateless: closed candles <= i15 only."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if is_buy:
+        oo, hh, ll, cc = o, h, l, c
+    else:
+        oo, hh, ll, cc = -o, -l, -h, -c
+    if not (np.isfinite(cc[i15]) and np.isfinite(oo[i15]) and np.isfinite(hh[i15])) or not cc[i15] > oo[i15]:
+        return out
+    by_high = str(cfg_obj.REVERSAL_PB_BREAK_BY) == "high"
+    for back in range(1, int(cfg_obj.REVERSAL_PB_CONFIRM_BARS) + 1):
+        t = i15 - back
+        if t < 3:
+            break
+        trig = _reversal_trigger_at(o, h, l, c, ts, atr, t, is_buy, cfg_obj, rev_fn)
+        if trig is None:
+            continue
+        trig_hi, trig_lo = float(hh[t]), float(ll[t])
+        between = cc[t + 1:i15]
+        if len(between) and (not np.all(np.isfinite(between)) or float(np.min(between)) < trig_lo):
+            continue                                   # a close beyond the turn candle's far end voids it
+        if cc[i15] < trig_lo:
+            continue
+        broke = (hh[i15] > trig_hi) if by_high else (cc[i15] > trig_hi)
+        if not broke:
+            continue
+        for fam, fn in raw_fns.items():
+            if fam in out:
+                continue
+            try:
+                raw = fn(t)
+            except Exception:
+                raw = None
+            if raw:
+                out[fam] = {**trig, "bars_after": int(back), "raw": str(raw)}
+    return out
 
 def _pullback_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
     atr: np.ndarray, i15: int, is_buy: bool, cfg_obj: BotConfig,

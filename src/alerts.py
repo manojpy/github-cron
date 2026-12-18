@@ -71,6 +71,7 @@ from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict, validate_vwap_cross,
     validate_cloud_cross, validate_conversion_cross, validate_equilibrium_cross,
     _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state, _hidden_divergence_state, _hidden_div_trigger_scan,
+    _reversal_pb_confirm_scan, _order_block_gate_reason,
     calculate_ppo_numpy, calculate_smooth_rsi_numpy, calculate_atr_rma, calculate_momentum_oscillator_numpy,
 )
 from threshold_engine import hash_config_state
@@ -1655,6 +1656,7 @@ _SHADOW_REASON_TEXT = {
     "divergence_trigger_off": "divergence-flagged pullback trigger (switched off)",
     "pbt_confirm_gate": "pullback trigger broke, legacy gate refused",
     "pbt_confirm_wick": "pullback trigger broke, wick/reversal test failed",
+    "pb_first_wait": "reversal on its own candle (pullback-first: waits for the break)",
     "hidden_div_shadow": "hidden divergence alert (shadow, not delivered)",
     "hidden_div_gate": "hidden divergence trigger broke, legacy gate refused",
     "hidden_div_wick": "hidden divergence trigger broke, wick/reversal test failed",
@@ -2290,6 +2292,11 @@ _PULLBACK_HOST_KEYS = frozenset({
 
 # Reversal alerts that may fire EARLY (EARLY_REVERSAL_MODE): structure / price-action triggers.
 # The cross alerts (Dynamic Flow, Gaussian, Cirrus, Momentum) are late by design and are not included.
+_PBF_KEYS = frozenset({
+    "strong_reversal_buy", "strong_reversal_sell", "fib_reversal_buy", "fib_reversal_sell",
+    "ob_reversal_buy", "ob_reversal_sell",
+})
+
 _EARLY_REVERSAL_KEYS = frozenset({
     "strong_reversal_buy", "strong_reversal_sell",
     "choch_buy", "choch_sell",
@@ -2746,6 +2753,28 @@ def _join_lines(*parts: Optional[str]) -> Optional[str]:
 # real alerts: (pair, dedup_key, escaped_block, side, candle_ts). One process = one run,
 # so a module list is safe; it is emptied by flush_pullback_watch().
 _PULLBACK_WATCH_QUEUE: List[Tuple[str, str, str, str, int]] = []
+# Unescaped lines of the pullback TRIGGER and the hidden-divergence TRIGGER heads-ups queued this run, keyed by
+# (pair, side, candle ts). flush_pullback_watch() joins the two of one candle into ONE message.
+_TRIGGER_PARTS: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+# (pair, dedup key of the joined message) -> dedup key of the other heads-up, so a failed send releases both claims
+_TRIGGER_EXTRA_KEYS: Dict[Tuple[str, str], str] = {}
+
+
+def _combine_trigger_parts(parts: Dict[str, Any]) -> str:
+    """One heads-up for a candle that is both a pullback TRIGGER and a hidden-divergence TRIGGER. Built from the
+    hidden-divergence lines (they already carry the pullback depth, the trigger candle and the entry level);
+    the pullback heading mark is added and the pullback's own notes (earlier trigger broken, divergence risk) are kept."""
+    hid, pbt = parts["hid"], parts["pbt"]
+    lines = list(hid["lines"])
+    lines[0] = lines[0].replace("🔥", "🔥↩️", 1)
+    if not any(x.startswith("Deep Pullback:") for x in lines):
+        lines.insert(2 if len(lines) > 2 else len(lines), pbt["pb_line"])
+    for x in pbt["extra"]:
+        if x.startswith("🚨"):
+            lines.insert(0, x)
+        else:
+            lines.insert(1, x)
+    return "\n".join(escape_markdown_v2(x) for x in lines)
 
 async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger) -> int:
     """Informational WATCH: pullback shows exhaustion, trigger candle not closed yet.
@@ -2934,6 +2963,12 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                 lines.append(
                     "⏸ Cooldown — recording paused until the "
                     f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
+        _TRIGGER_PARTS.setdefault((gr.pair_name, side, int(gr.ts_curr)), {})["pbt"] = {
+            "key": dedup_key,
+            "extra": [x for x in lines if x.startswith(("🚨", "ℹ️"))],
+            "pb_line": (f"Deep Pullback: {float(info.get('retrace') or 0) * 100:.0f}% of the prior "
+                        f"{'rise' if is_buy else 'fall'}, {float(info.get('depth_atr') or 0):.1f} ATR deep."),
+        }
         _PULLBACK_WATCH_QUEUE.append(
             (gr.pair_name, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines),
              side, int(gr.ts_curr))
@@ -3069,7 +3104,7 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
                 )
             _pb_line = ""
             if pick.get("retrace") is not None and pick.get("depth_atr") is not None:
-                _pb_line = (f"Pullback: {float(pick['retrace']) * 100:.0f}% of the prior "
+                _pb_line = (f"Deep Pullback: {float(pick['retrace']) * 100:.0f}% of the prior "
                             f"{'rise' if is_buy else 'fall'}, {float(pick['depth_atr']):.1f} ATR deep.")
             lines = [
                 f"🔥{dot} {gr.pair_name} — {word} HIDDEN DIVERGENCE TRIGGER (heads-up, not an entry yet)",
@@ -3088,11 +3123,20 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
                 lines.append(
                     "⏸ Cooldown — recording paused until the "
                     f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
+        if tier == "trigger":
+            _TRIGGER_PARTS.setdefault((gr.pair_name, side, int(gr.ts_curr)), {})["hid"] = {"key": dedup_key, "lines": list(lines)}
         _PULLBACK_WATCH_QUEUE.append(
             (gr.pair_name, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines), side, int(gr.ts_curr))
         )
         queued += 1
     return queued
+
+def _pbf_headsup_line(is_buy: bool, level: Any, n: int) -> str:
+    """Heads-up line of the pullback-first reversal (REVERSAL_PB_FIRST_MODE live): the alert is the break."""
+    how = "closes" if str(cfg.REVERSAL_PB_BREAK_BY) == "close" else "trades"
+    return (f"The alert comes only if one of the next {n} candle{'s' if n > 1 else ''} is {'green' if is_buy else 'red'} "
+            f"and {how} {'above' if is_buy else 'below'} {_fmt_level(level)} (the usual gates still apply). "
+            f"Not an entry yet.")
 
 async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger, raw_alerts: Optional[List[Tuple[str, str, str]]] = None) -> int:
     """Early heads-up on the close of a TURN candle while a reversal setup (Strong Reversal, Fib Pivot
@@ -3178,6 +3222,8 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
             f"within the next {n} candle{'s' if n > 1 else ''}. The regular alert still waits for the trend gates.",
             f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(stop)}. Price {_format_price(gr.close_curr)}",
         ]
+        if cfg.REVERSAL_PB_FIRST_MODE == "live":
+            lines[2] = _pbf_headsup_line(is_buy, level, int(cfg.REVERSAL_PB_CONFIRM_BARS))
         _dv_line = divergence_message_line(context, side, _keys, hidden=False)
         if _dv_line:
             if _dv_line.startswith("🚨"):
@@ -3255,6 +3301,9 @@ async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: st
             lines[1] = lines[1].replace("🔁", "", 1)
         else:
             lines.append(str(div_line))
+    if _extra.get("pb_first"):
+        lines[1] = f"{what} on the closed candle, after a {float(_extra.get('depth_atr') or 0):.1f} ATR {'fall' if is_buy else 'rally'}."
+        lines[2] = _pbf_headsup_line(is_buy, level, int(cfg.REVERSAL_PB_CONFIRM_BARS))
     _PULLBACK_WATCH_QUEUE.append((pair, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines), side, int(ts)))
     return True
 
@@ -3283,8 +3332,31 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
     silently. Never raises."""
     items = list(_PULLBACK_WATCH_QUEUE)
     _PULLBACK_WATCH_QUEUE.clear()
+    parts_by_key: Dict[Tuple[str, str], Tuple[Tuple[str, str, int], Dict[str, Any]]] = {}
+    for _pk, _pv in list(_TRIGGER_PARTS.items()):
+        if "pbt" in _pv and "hid" in _pv:
+            parts_by_key[(_pk[0], _pv["pbt"]["key"])] = (_pk, _pv)
+            parts_by_key[(_pk[0], _pv["hid"]["key"])] = (_pk, _pv)
+    _TRIGGER_PARTS.clear()
+    if parts_by_key:
+        # A pullback TRIGGER and a hidden-divergence TRIGGER on the same pair / side / candle are ONE heads-up.
+        merged: List[Tuple[str, str, str, str, int]] = []
+        seen_parts: Set[Tuple[str, str, int]] = set()
+        for it in items:
+            hit = parts_by_key.get((it[0], it[1]))
+            if hit is None:
+                merged.append(it)
+                continue
+            if hit[0] in seen_parts:
+                continue
+            seen_parts.add(hit[0])
+            _hk, _pk2 = hit[1]["hid"]["key"], hit[1]["pbt"]["key"]
+            _TRIGGER_EXTRA_KEYS[(it[0], _hk)] = _pk2
+            merged.append((it[0], _hk, _combine_trigger_parts(hit[1]), it[3], it[4]))
+        items = merged
     if not items:
         return 0
+
     # The real alerts are out by now: a trade may have been recorded on one of these pairs
     # AFTER its WATCH was queued (by the MACD path or by Elliott). Check again, and give the
     # dedup claim back so the WATCH can still be sent once that trade has closed.
@@ -3302,6 +3374,9 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
             await _log_watch_suppressed(sdb, it[0], {}, _open, it[4], logger_run, side=it[3])
             try:
                 await sdb.release_recent_alert(it[0], it[1])
+                _other = _TRIGGER_EXTRA_KEYS.pop((it[0], it[1]), None)
+                if _other:
+                    await sdb.release_recent_alert(it[0], _other)
             except Exception as e:
                 logger_run.debug(f"[{it[0]}] pullback WATCH claim release failed: {e}")
         items = kept
@@ -3338,8 +3413,12 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
             for it in chunk:
                 try:
                     await sdb.release_recent_alert(it[0], it[1])
+                    _other = _TRIGGER_EXTRA_KEYS.pop((it[0], it[1]), None)
+                    if _other:
+                        await sdb.release_recent_alert(it[0], _other)
                 except Exception as e:
                     logger_run.debug(f"[{it[0]}] pullback WATCH claim release failed: {e}")
+    _TRIGGER_EXTRA_KEYS.clear()
     return sent
 
 async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[Dict[str, np.ndarray]],
@@ -3948,6 +4027,98 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     _fams = []
                 if _fams:
                     context[f"rev_trigger_{_side}"] = {**_turn, "families": _fams}
+        # REVERSAL_PB_FIRST_MODE live (pullback-first): the Strong / Fib / Order Block reversal alerts do not fire on
+        # the reversal candle itself. A TURN candle (a considerable fall into it, see _reversal_trigger_at) that
+        # carried the family's raw event and was then broken by THIS candle (within REVERSAL_PB_CONFIRM_BARS) releases
+        # the alert here; the usual gate / wick / oscillator tests still apply on this candle. What the old
+        # same-candle rule would have sent is kept aside (pbf_raw_*) so the dispatch loop can shadow-track it.
+        context["pbf_info"] = {}
+        if cfg.REVERSAL_PB_FIRST_MODE == "live":
+            _pbf_flags = {
+                "buy": (("strong_reversal", "strong_reversal_buy"), ("fib_reversal", "fib_reversal_buy"), ("ob_reversal", "ob_gate_ok_buy")),
+                "sell": (("strong_reversal", "strong_reversal_sell"), ("fib_reversal", "fib_reversal_sell"), ("ob_reversal", "ob_gate_ok_sell")),
+            }
+            try:
+                if gr.atr_short_arr is None:
+                    raise ValueError("ATR unavailable")
+
+                def _pbf_rev(_k: int) -> Tuple[bool, bool]:
+                    _b, _s, _n, _l = detect_reversal_candle_pattern_with_context(data_15m, int(_k))
+                    return bool(_b), bool(_s)
+
+                def _pbf_pat(_t: int, _buy: bool) -> Tuple[bool, str, int]:
+                    _b, _s, _n, _l = detect_reversal_candle_pattern_with_context(data_15m, int(_t))
+                    return bool(_b if _buy else _s), str(_n or ""), int(_l)
+
+                for _side, _is_buy, _turn_now, _gate_strong, _gate_fib in (
+                    ("buy", True, gr.rev_turn_buy, bool(buy_trend_common_relaxed or buy_early_ok),
+                     bool(buy_common_relaxed_wick or buy_early_wick)),
+                    ("sell", False, gr.rev_turn_sell, bool(sell_trend_common_relaxed or sell_early_ok),
+                     bool(sell_common_relaxed_wick or sell_early_wick)),
+                ):
+                    _raw: Dict[str, Callable[[int], Optional[str]]] = {}
+                    if cfg.ENABLE_STRONG_REVERSAL_ALERT:
+                        def _raw_strong(_t: int, _buy: bool = _is_buy) -> Optional[str]:
+                            _hit, _nm, _leg = _pbf_pat(_t, _buy)
+                            return (_nm or "Reversal candle") if (_hit and _leg == (-1 if _buy else 1)) else None
+                        _raw["strong_reversal"] = _raw_strong
+                    if cfg.ENABLE_FIB_REVERSAL_ALERT:
+                        def _raw_fib(_t: int, _buy: bool = _is_buy) -> Optional[str]:
+                            _hit, _nm, _leg = _pbf_pat(_t, _buy)
+                            _rng = float(data_15m.high[_t]) - float(data_15m.low[_t])
+                            if _rng <= 0:
+                                return None
+                            _body_hi = max(float(data_15m.open[_t]), float(data_15m.close[_t]))
+                            _body_lo = min(float(data_15m.open[_t]), float(data_15m.close[_t]))
+                            _wick = ((float(data_15m.high[_t]) - _body_hi) if _buy else (_body_lo - float(data_15m.low[_t]))) / _rng
+                            _ok, _passed, _votes = _fib_reversal_confluence_vote(
+                                data_15m.high, data_15m.low, data_15m.close, data_15m.volume, indicators.volume_ema,
+                                smooth_rsi, ppo, int(_t), _buy, cfg, bool(_wick <= Constants.MIN_WICK_RATIO or _hit),
+                            )
+                            if not _ok:
+                                return None
+                            return f"Fib pivot reversal | {_passed}/4 confluence ({', '.join(k for k, v in _votes.items() if v)})"
+                        _raw["fib_reversal"] = _raw_fib
+                    if cfg.ENABLE_OB_GATE:
+                        def _raw_ob(_t: int, _buy: bool = _is_buy) -> Optional[str]:
+                            _okb, _oks, _why = _order_block_gate_reason(
+                                data_15m.open, data_15m.high, data_15m.low, data_15m.close, gr.atr_short_arr, int(_t), cfg)
+                            return str(_why or ("Demand OB" if _buy else "Supply OB")) if (_okb if _buy else _oks) else None
+                        _raw["ob_reversal"] = _raw_ob
+                    _pbf_res: Dict[str, Dict[str, Any]] = {}
+                    if _raw:
+                        _pbf_res = await asyncio.to_thread(
+                            _reversal_pb_confirm_scan, data_15m.open, data_15m.high, data_15m.low, data_15m.close,
+                            data_15m.ts, gr.atr_short_arr, i15, _is_buy, cfg, _pbf_rev, _raw)
+                    for _fam, _flag in _pbf_flags[_side]:
+                        if _fam not in _raw:
+                            continue
+                        _old = bool(context.get(_flag))
+                        _conf = _fam in _pbf_res
+                        _new = bool(_conf and (_gate_strong if _fam == "strong_reversal"
+                                               else _gate_fib if _fam == "fib_reversal" else True))
+                        context[_flag] = _new
+                        if _conf:
+                            _pbf_i = _pbf_res[_fam]
+                            context["pbf_info"][f"{_fam}_{_side}"] = _pbf_i
+                            if _fam == "strong_reversal" and not context.get("reversal_pattern_name"):
+                                context["reversal_pattern_name"] = _pbf_i["raw"]
+                            elif _fam == "fib_reversal":
+                                context["fib_reversal_reason"] = _pbf_i["raw"]
+                            elif _fam == "ob_reversal":
+                                context["ob_gate_reason"] = _pbf_i["raw"]
+                        if _old and not _new and _turn_now:
+                            context[f"pbf_raw_{_fam}_{_side}"] = {_flag: True}
+            except asyncio.CancelledError:
+                raise
+            except Exception as _pbf_err:
+                # Fail closed: an unconfirmed reversal is never sent when the confirmation could not be computed.
+                logger_pair.warning(f"[{pair_name}] pullback-first reversal scan failed: {_pbf_err!r}", exc_info=cfg.DEBUG_MODE)
+                for _side in ("buy", "sell"):
+                    for _fam, _flag in _pbf_flags[_side]:
+                        context[_flag] = False
+            fib_reversal_buy = bool(context.get("fib_reversal_buy"))
+            fib_reversal_sell = bool(context.get("fib_reversal_sell"))
         for _pbs, _pbb in (context.get("pbt_confirm_blocked") or {}).items():
             context.setdefault("pbt_blocked_wick_hits" if _pbb["why"] == "wick" else "pbt_blocked_gate_hits", []).append((
                 f"↩️{'🟢' if _pbs == 'buy' else '🔴'} Pullback Trigger {_pbs.upper()}",
@@ -4164,6 +4335,18 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     except Exception as e:
                         logger_pair.debug(f"Alert check failed for {alert_key}: {e}", exc_info=True)
                         trigger = False
+                    _pbf_old = context.get(f"pbf_raw_{alert_key}") if alert_key in _PBF_KEYS else None
+                    if (_pbf_old is not None and not trigger and not previous_states.get(key, False)
+                            and not _brain_disabled):
+                        # Pullback-first: the old same-candle rule would have sent this now. It is not sent;
+                        # it is shadow-tracked as pb_first_wait so the two rules can be compared.
+                        try:
+                            _pbf_ctx = {**context, **_pbf_old}
+                            if def_.check_fn(_pbf_ctx, ppo_ctx, ppo_sig_ctx, rsi_ctx):
+                                context.setdefault("divergence_off_hits", {}).setdefault("pb_first_wait", []).append(
+                                    (def_.title, def_.extra_fn(_pbf_ctx, ppo_ctx, ppo_sig_ctx, rsi_ctx, None) or "", def_.key))
+                        except Exception as _pbw_err:
+                            logger_pair.debug(f"pullback-first wait check failed for {alert_key}: {_pbw_err}")
 
             if trigger and not previous_states.get(key, False):
                 extra = ""
@@ -4173,6 +4356,17 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 except Exception as e:
                     logger_pair.debug(f"Alert extra_fn failed for {alert_key}: {e}", exc_info=cfg.DEBUG_MODE)
                     extra = f"(Error: {str(e)[:100]})"
+                _pbf_x = (context.get("pbf_info") or {}).get(alert_key)
+                if _pbf_x:
+                    _pbf_b = alert_key in BUY_ALERT_KEYS
+                    try:
+                        extra = (f"{extra} | " if extra else "") + (
+                            f"Pullback-first: reversal candle {format_ist_time(_pbf_x['ts'], '%H:%M')} after a "
+                            f"{float(_pbf_x['depth_atr']):.1f} ATR {'fall' if _pbf_b else 'rise'}; its "
+                            f"{'high' if _pbf_b else 'low'} {_fmt_level(_pbf_x['level'])} broken {_pbf_x['bars_after']} "
+                            f"candle(s) later (void beyond {_fmt_level(_pbf_x['stop_level'])})")
+                    except Exception as _pbx_err:
+                        logger_pair.debug(f"pullback-first text failed for {alert_key}: {_pbx_err}")
 
                 if (cfg.ENABLE_PULLBACK_CONTINUATION and cfg.PULLBACK_REQUIRE_CONFIRMED
                         and alert_key in _PULLBACK_HOST_KEYS):

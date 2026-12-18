@@ -101,8 +101,14 @@ class ElliottParams:
     early_trigger: bool = False         # Wave 3 may fire on the FIRST REVERSAL CANDLE (see _eval_wave3_early)
     early_max_delay: int = 5            # candles after the Wave 2 low within which the early trigger may fire
     early_extra_score: float = 5.0      # an early setup must beat min_score by this much (weaker trigger, clearer elsewhere)
+    pb_first: bool = False              # pullback-first Wave 3 / Wave 5 (see _pb_first)
+    pb_confirm_bars: int = 2            # candles after the reversal candle within which its high must be broken
+    pb_min_depth_atr: float = 1.5       # the Wave 2 / Wave 4 pullback must be at least this deep, in ATR
+    pb_min_retr2: float = 0.382         # ... and retrace at least this much of Wave 1
+    pb_min_retr4: float = 0.236         # ... and of Wave 3 (Wave 4)
 
 @dataclass(frozen=True)
+
 class Pivot:
     idx: int            # candle index of the extreme
     price: float
@@ -715,6 +721,13 @@ def analyze(pair: str, ts: np.ndarray, open_: np.ndarray, high: np.ndarray, low:
                 res = None
             if res is not None:
                 setups.append(res)
+        if ctx.notes:
+            # the normal and the early path can note the same reversal candle: keep one per family / direction / candle
+            _seen = {(n_["family"], n_["direction"], n_["ts"]) for n_ in diag.get("pb_wait", [])}
+            for n_ in ctx.notes:
+                if (n_["family"], n_["direction"], n_["ts"]) not in _seen:
+                    _seen.add((n_["family"], n_["direction"], n_["ts"]))
+                    diag.setdefault("pb_wait", []).append(n_)
 
     rank = {"eligible": 0, "watch": 1, "rejected": 2}
     setups.sort(key=lambda x: (rank[x.status], family_rank(x.family, P.primary_family), -x.score))
@@ -765,7 +778,7 @@ class _Ctx:
     bias: Optional[int]
     block: Optional[str] = None         # external (legacy) gate veto for this direction
     gate_state: str = "n/a"             # "n/a" | "pass" | <veto reason>
-
+    notes: List[Dict[str, Any]] = field(default_factory=list)   # pullback-first heads-up candidates
 
 def _label(ctx: _Ctx, p: Pivot) -> Tuple[int, int, float]:
     return (ctx.off + p.idx, int(ctx.ts[p.idx]), float(ctx.s * p.price))
@@ -931,6 +944,41 @@ def _eval_exhaustion(ctx: _Ctx) -> Optional[WaveEvent]:
         atr=atr_e, features=feats, pair=ctx.pair,
     )
 
+def _pb_first(ctx: _Ctx, family: str, low_i: int, top_p: float, low_p: float, leg: float,
+              min_retr: float) -> Any:
+    """Pullback-first trigger for Wave 3 (after Wave 2) and Wave 5 (after Wave 4), in the transformed
+    "higher is with the trade" space. Returns (r, info) or a reason string.
+
+    The pullback (top_p down to low_p) must be considerable: at least P.pb_min_depth_atr ATR deep and at
+    least `min_retr` of the previous impulse leg `leg`. The REVERSAL candle r is a green candle after the
+    low that closes above the high of the previous red candle. The setup triggers on the candle e that
+    closes green above r's high, 1..P.pb_confirm_bars candles after r, with no close below r's low in
+    between. When r is the newest candle itself, nothing triggers, but a heads-up candidate is noted."""
+    P, e = ctx.P, ctx.e
+    depth = top_p - low_p
+    if leg <= 0 or depth < P.pb_min_depth_atr * ctx.atr_e or depth / leg < min_retr:
+        return "pb_shallow"
+
+    def _is_rev(k: int) -> bool:
+        return bool(k > low_i and ctx.Ct[k] > ctx.Ot[k] and ctx.Ct[k - 1] < ctx.Ot[k - 1] and ctx.Ct[k] > ctx.Ht[k - 1])
+
+    if ctx.Ct[e] > ctx.Ot[e]:
+        for back in range(1, int(P.pb_confirm_bars) + 1):
+            r = e - back
+            if not _is_rev(r):
+                continue
+            if float(np.min(ctx.Ct[r + 1:e + 1])) < float(ctx.Lt[r]):
+                continue
+            if ctx.Ct[e] > ctx.Ht[r]:
+                return r, {"reversal_ts": int(ctx.ts[r]), "bars_after": int(back),
+                           "depth_atr": round(float(depth / ctx.atr_e), 2), "retrace": round(float(depth / leg), 3)}
+    if _is_rev(e):
+        ctx.notes.append({"family": family, "direction": ctx.direction, "ts": int(ctx.ts[e]),
+                          "level": float(ctx.s * ctx.Ht[e]), "stop_level": float(ctx.s * ctx.Lt[e]),
+                          "depth_atr": round(float(depth / ctx.atr_e), 2)})
+        return "pb_first_wait"
+    return "pb_no_reversal_break"
+
 
 def _eval_wave3(ctx: _Ctx) -> Any:
     tp, e, P = ctx.tp, ctx.e, ctx.P
@@ -952,14 +1000,21 @@ def _eval_wave3(ctx: _Ctx) -> Any:
     if age > P.max_age_bars:
         return "stale"
     trig, real = _internal_trigger(ctx.Ht, ctx.ip, p1.idx, p2.idx, P.pivot_len)
-    if not (ctx.Ct[e] > trig and ctx.Ct[e] > ctx.Ot[e]):
+    pb_info: Optional[Dict[str, Any]] = None
+    if P.pb_first:
+        pb = _pb_first(ctx, "wave3", p2.idx, p1.price, p2.price, p1.price - p0.price, P.pb_min_retr2)
+        if isinstance(pb, str):
+            return pb
+        trig, real, pb_info = float(ctx.Ht[pb[0]]), False, pb[1]
+    elif not (ctx.Ct[e] > trig and ctx.Ct[e] > ctx.Ot[e]):
         return "no_trigger"
     w1 = p1.price - p0.price
     m = {"w1_atr": w1 / ctx.atr_e, "retr2": (p1.price - p2.price) / w1,
          "dur1": p1.idx - p0.idx, "dur2": p2.idx - p1.idx, "real_trigger": real}
     bos = score_bos("wave3", bool(ctx.Ct[e] > p1.price), False)
     extra = {
-        "count_text": "1-2 complete, 3 starting",
+        "count_text": "1-2 complete, 3 starting" + (" (pullback-first)" if pb_info else ""),
+        "elliott_pb_first": pb_info,
         "elliott_wave1_length_atr": round(m["w1_atr"], 2),
         "elliott_wave2_retracement": round(m["retr2"], 3),
         "elliott_wave3_extension": None, "elliott_wave4_retracement": None,
@@ -1009,20 +1064,28 @@ def _eval_wave3_early(ctx: _Ctx) -> Optional[WaveSetup]:
     else:
         return None
     d = e - p2.idx
-    if d < 2 or d > P.early_max_delay:
-        return None
+    if d < (1 if P.pb_first else 2) or d > P.early_max_delay:
+        return None          # pullback-first allows d == 1: the reversal candle right after the low gets its heads-up
     w1 = p1.price - p0.price
     if w1 <= 0 or check_impulse_rules([p0.price, p1.price, p2.price], True):
         return None
     if float(np.min(ctx.Lt[p2.idx + 1:e + 1])) < p2.price:
         return None                                        # the low was undercut: Wave 2 still extending
-    up = np.flatnonzero(ctx.Ct[p2.idx + 1:e] > ctx.Ot[p2.idx + 1:e])
-    if not len(up):
-        return None                                        # no reversal candle yet
-    r = p2.idx + 1 + int(up[0])                            # the first reversal candle
-    trig = float(ctx.Ht[r])
-    if not (ctx.Ct[e] > trig and ctx.Ct[e] > ctx.Ot[e]):
-        return None
+    pb_info: Optional[Dict[str, Any]] = None
+    if P.pb_first:
+        pb = _pb_first(ctx, "wave3", p2.idx, p1.price, p2.price, w1, P.pb_min_retr2)
+        if isinstance(pb, str):
+            return None
+        r, pb_info = pb
+        trig = float(ctx.Ht[r])
+    else:
+        up = np.flatnonzero(ctx.Ct[p2.idx + 1:e] > ctx.Ot[p2.idx + 1:e])
+        if not len(up):
+            return None                                    # no reversal candle yet
+        r = p2.idx + 1 + int(up[0])                        # the first reversal candle
+        trig = float(ctx.Ht[r])
+        if not (ctx.Ct[e] > trig and ctx.Ct[e] > ctx.Ot[e]):
+            return None
     m = {"w1_atr": w1 / ctx.atr_e, "retr2": (p1.price - p2.price) / w1,
          "dur1": p1.idx - p0.idx, "dur2": p2.idx - p1.idx, "real_trigger": False}
     beyond = bool(ctx.Ct[e] > p1.price)
@@ -1038,6 +1101,7 @@ def _eval_wave3_early(ctx: _Ctx) -> Optional[WaveSetup]:
         "elliott_wave5_extension": None,
         "elliott_trigger_is_pivot": False,
         "elliott_trigger_mode": "early",
+        "elliott_pb_first": pb_info,
         "elliott_early_delay_bars": int(d),
         "elliott_early_pivot_confirmed": bool(d >= P.pivot_len),
         "elliott_reversal_candle_ts": int(ctx.ts[r]),
@@ -1069,7 +1133,13 @@ def _eval_wave5(ctx: _Ctx) -> Any:
     if age > P.max_age_bars_wave5:
         return "stale"
     trig = p3.price                                         # break of the Wave 3 extreme
-    if not (ctx.Ct[e] > trig and ctx.Ct[e] > ctx.Ot[e]):
+    pb_info: Optional[Dict[str, Any]] = None
+    if P.pb_first:
+        pb = _pb_first(ctx, "wave5", p4.idx, p3.price, p4.price, p3.price - p2.price, P.pb_min_retr4)
+        if isinstance(pb, str):
+            return pb
+        trig, pb_info = float(ctx.Ht[pb[0]]), pb[1]
+    elif not (ctx.Ct[e] > trig and ctx.Ct[e] > ctx.Ot[e]):
         return "no_trigger"
     w1, w3 = p1.price - p0.price, p3.price - p2.price
     m = {"w1_atr": w1 / ctx.atr_e, "retr2": (p1.price - p2.price) / w1,
@@ -1077,7 +1147,8 @@ def _eval_wave5(ctx: _Ctx) -> Any:
          "dur2": p2.idx - p1.idx, "dur4": p4.idx - p3.idx}
     bos = score_bos("wave5", True, bool((ctx.Ct[e] - trig) >= 0.25 * ctx.atr_e))
     extra = {
-        "count_text": "1-2-3-4 complete, 5 starting",
+        "count_text": "1-2-3-4 complete, 5 starting" + (" (pullback-first)" if pb_info else ""),
+        "elliott_pb_first": pb_info,
         "elliott_wave1_length_atr": round(m["w1_atr"], 2),
         "elliott_wave2_retracement": round(m["retr2"], 3),
         "elliott_wave3_extension": round(m["ext3"], 3),

@@ -106,8 +106,12 @@ def params_from_cfg() -> ElliottParams:
         early_trigger=bool(cfg.ELLIOTT_WAVE_EARLY_TRIGGER),
         early_max_delay=int(cfg.ELLIOTT_WAVE_EARLY_MAX_DELAY),
         early_extra_score=float(cfg.ELLIOTT_WAVE_EARLY_EXTRA_SCORE),
+        pb_first=bool(cfg.ELLIOTT_WAVE_PB_FIRST),
+        pb_confirm_bars=int(cfg.REVERSAL_PB_CONFIRM_BARS),
+        pb_min_depth_atr=float(cfg.ELLIOTT_WAVE_PB_MIN_DEPTH_ATR),
+        pb_min_retr2=float(cfg.ELLIOTT_WAVE_PB_MIN_RETR2),
+        pb_min_retr4=float(cfg.ELLIOTT_WAVE_PB_MIN_RETR4),
     )
-
 
 def alert_key_of(s: WaveSetup) -> str:
     key = f"elliott_{s.family}_{s.direction}"
@@ -772,6 +776,27 @@ async def _prefetch_evidence(sdb: RedisStateStore) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
 
+async def _pbf_headsups(scanned, params, parsed_cache, sdb, log) -> None:
+    """ELLIOTT_WAVE_PB_FIRST: heads-up on the reversal candle of a Wave 3 / Wave 5 pullback that is the newest
+    closed candle (the alert itself comes only if a later candle breaks its high, see elliott_wave._pb_first).
+    Same queue, rules and dedup as the other reversal heads-ups (REVERSAL_TRIGGER_MODE)."""
+    for pair, res in scanned:
+        for n in ((res.diagnostics.get("pb_wait") or []) if res is not None else []):
+            try:
+                pd_15m = (parsed_cache.get(pair) or (None, None, None))[0]
+                price = float(pd_15m.close[int(np.searchsorted(pd_15m.ts, int(n["ts"])))]) if pd_15m is not None else float(n["level"])
+                await queue_stage_reversal_trigger(
+                    sdb, pair, str(n["direction"]), int(n["ts"]), float(n["level"]), float(n["stop_level"]), price,
+                    f"Elliott {'Wave 3' if n['family'] == 'wave3' else 'Wave 5'} pullback reversal candle ({str(n['direction']).upper()})",
+                    None, None,
+                    {"families": [f"elliott_{n['family']}"], "kind": "elliott_pb_first", "pb_first": True,
+                     "depth_atr": float(n["depth_atr"])}, log)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning(f"[{pair}] Elliott pullback-first heads-up failed: {exc!r}")
+
+
 async def _reversal_headsups(all_c, parsed_cache, params, sdb, log) -> None:
     """REVERSAL_TRIGGER_MODE: an Elliott ABC setup on the newest closed candle that would be eligible
     but for the shared trend gate gets the early heads-up of the legacy reversal alerts (see
@@ -881,6 +906,8 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
 
     if cfg.REVERSAL_TRIGGER_MODE != "off":
         await _reversal_headsups(all_c, parsed_cache, params, sdb, log)
+        if params.pb_first:
+            await _pbf_headsups(scanned, params, parsed_cache, sdb, log)
     primary_family = str(cfg.ELLIOTT_WAVE_PRIMARY_ENTRY)
     deliverable.sort(key=lambda t: (-t[1].score,
                                     family_rank(t[1].family, primary_family), t[0]))
