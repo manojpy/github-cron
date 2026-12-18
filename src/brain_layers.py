@@ -46,10 +46,9 @@ LAYER_OF: Dict[str, str] = {
     "intelligence": RESEARCH, "autotune": RESEARCH,
     # Elliott Wave engine: pure computation on candles, proposes nothing live
     "elliott_wave": RESEARCH,
-    # SMC engine + HTF context: pure NumPy on candles; smc_report only reads archived shadow rows
-    "smc_engine": RESEARCH, "smc_context": RESEARCH, "smc_report": RESEARCH,
     # ── validation ──
     "threshold_validation": VALIDATION, "repair_ledger": VALIDATION, "brain_audit": VALIDATION,
+
     # ── policy ──
     "brain_enhanced": POLICY, "brain": POLICY, "alerts": POLICY, "gates": POLICY,
     "macd_unified": POLICY, "alert_advisor": POLICY,
@@ -62,8 +61,6 @@ LAYER_OF: Dict[str, str] = {
     "pathrecon": INFRA, "feedback": INFRA, "brain_layers": INFRA, "alert_registry": INFRA,
     # Elliott Wave wiring (Redis, Telegram, outcome rows) and its follow-up tracker
     "elliott_alerts": INFRA, "elliott_tracker": INFRA,
-    # SMC wiring (Redis claims, shadow rows, Telegram message)
-    "smc_alerts": INFRA,
     # 21 EMA breakout-retest wiring (Redis claims, shadow rows, Telegram message)
     "ema21_alerts": INFRA,
 }
@@ -73,9 +70,9 @@ PURE = frozenset({
     "feature_store", "hypothesis_gen", "plan_replay", "rulemine", "autopsy", "threshold_stats",
     "threshold_analysis", "threshold_models", "threshold_quality", "threshold_repair",
     "threshold_validation", "intelligence", "autotune", "elliott_wave",
-    "smc_engine", "smc_context",
 })
 # State-store methods that change what the bot does.
+
 POLICY_WRITERS = frozenset({
     "write_config_override", "set_alert_key_disabled", "set_pair_threshold",
     "set_dynamic_weights", "clear_dynamic_weights", "promote_challenger_to_champion",

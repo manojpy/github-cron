@@ -72,25 +72,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("vwap_retest_", "VWAP Retest"),
     ("flow_retest_", "Dynamic Flow Retest"),
     ("cirrus_retest_", "Cirrus Retest"),
-    ("smc_ob_reversal_", "SMC OB Reversal"),
-    ("smc_eq_cross_", "SMC EQ Cross"),
-    ("smc_choch_internal_", "SMC CHoCH Internal"),
-    ("smc_choch_swing_", "SMC CHoCH Swing"),
-    ("smc_choch_fvg_reject_", "SMC CHoCH FVG Rejection"),
-    ("smc_choch_immediate_reversal_", "SMC CHoCH Immediate"),
-    ("smc_liq_sweep_", "SMC Liquidity Sweep"),
-    ("smc_reversal_candle_", "SMC Reversal Candle"),
-    ("smc_div_rsi_strong_", "SMC RSI Divergence Confirmed"),
-    ("smc_div_rsi_", "SMC RSI Divergence Early"),
-    ("smc_fvg_create_", "SMC FVG Created"),
-    ("smc_fvg_reject_", "SMC FVG Rejection"),
-    ("smc_bos_", "SMC BOS"),
-    ("smc_breaker_retest_", "SMC Breaker Retest"),
-    ("smc_mitigation_retest_", "SMC Mitigation Retest"),
-    ("smc_poi_tap_", "SMC POI Tap"),
-    ("smc_smt_div_", "SMC SMT Divergence"),
 ]
-
 # ── display names ────────────────────────────────────────────────────────
 
 TOKEN_NAMES: Dict[str, str] = {
@@ -101,10 +83,9 @@ TOKEN_NAMES: Dict[str, str] = {
     "r3": "R3", "p": "P", "ob": "OB", "fvg": "FVG", "bos": "BOS", "atr": "ATR",
     "ema": "EMA", "sma": "SMA", "bb": "BB", "ema21": "21 EMA",
     "elliott": "Elliott", "wave3": "Wave 3", "wave5": "Wave 5", "abc": "ABC",
-    "smc": "SMC", "eq": "EQ", "reject": "Rejection",
-    "liq": "Liquidity", "sweep": "Sweep", "div": "Divergence", "poi": "POI", "tap": "Tap",
-    "smt": "SMT", "bull": "BULL", "bear": "BEAR", "breaker": "Breaker", "retest": "Retest",
-    "mitigation": "Mitigation", "create": "Created", "candle": "Candle", "hidden": "Hidden",
+    "eq": "EQ", "reject": "Rejection",
+    "div": "Divergence", "retest": "Retest",
+    "candle": "Candle", "hidden": "Hidden",
 }
 
 def pretty_alert(key: str) -> str:
@@ -261,54 +242,10 @@ ELLIOTT_REGISTRY: Dict[str, AlertSpec] = {
 }
 ELLIOTT_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in ELLIOTT_REGISTRY.items()}
 
-# ── SMC engine keys ──────────────────────────────────────────────────────
-# Same isolation as Elliott: NOT part of REGISTRY / ALERT_KEYS / BUY_ALERT_KEYS /
-# SELL_ALERT_KEYS / ALERT_DEFINITIONS. smc_alerts.py evaluates them after the legacy
-# dispatch, with its own dedup claims and caps, so no legacy gate, confluence score,
-# veto or one-trade rule can see them. The flag is the DELIVERY switch (SMC_DELIVER_*,
-# default off = shadow only): detection and shadow recording continue either way.
-# smc_poi_tap_* and smc_smt_div_* are shadow-only by construction (never delivered); their flag
-# is the ENABLE switch.  *_bull / *_bear keys carry direction buy / sell.
-_SMC_ROWS: List[Tuple[str, str, str, str]] = [
-    ("smc_ob_reversal_buy", BUY, "SMC OB Reversal", "SMC_DELIVER_OB"),
-    ("smc_ob_reversal_sell", SELL, "SMC OB Reversal", "SMC_DELIVER_OB"),
-    ("smc_eq_cross_buy", BUY, "SMC EQ Cross", "SMC_DELIVER_EQ"),
-    ("smc_eq_cross_sell", SELL, "SMC EQ Cross", "SMC_DELIVER_EQ"),
-    ("smc_choch_internal_buy", BUY, "SMC CHoCH Internal", "SMC_DELIVER_CHOCH_INTERNAL"),
-    ("smc_choch_internal_sell", SELL, "SMC CHoCH Internal", "SMC_DELIVER_CHOCH_INTERNAL"),
-    ("smc_choch_swing_buy", BUY, "SMC CHoCH Swing", "SMC_DELIVER_CHOCH_SWING"),
-    ("smc_choch_swing_sell", SELL, "SMC CHoCH Swing", "SMC_DELIVER_CHOCH_SWING"),
-    ("smc_choch_fvg_reject_buy", BUY, "SMC CHoCH FVG Rejection", "SMC_DELIVER_CHOCH_FVG"),
-    ("smc_choch_fvg_reject_sell", SELL, "SMC CHoCH FVG Rejection", "SMC_DELIVER_CHOCH_FVG"),
-    ("smc_choch_immediate_reversal_buy", BUY, "SMC CHoCH Immediate", "SMC_DELIVER_CHOCH_IMMEDIATE"),
-    ("smc_choch_immediate_reversal_sell", SELL, "SMC CHoCH Immediate", "SMC_DELIVER_CHOCH_IMMEDIATE"),
-    ("smc_liq_sweep_buy", BUY, "SMC Liquidity Sweep", "SMC_DELIVER_SWEEP"),
-    ("smc_liq_sweep_sell", SELL, "SMC Liquidity Sweep", "SMC_DELIVER_SWEEP"),
-    ("smc_reversal_candle_buy", BUY, "SMC Reversal Candle", "SMC_DELIVER_REVERSAL"),
-    ("smc_reversal_candle_sell", SELL, "SMC Reversal Candle", "SMC_DELIVER_REVERSAL"),
-    ("smc_div_rsi_bull", BUY, "SMC RSI Divergence Early", "SMC_DELIVER_DIV_RSI"),
-    ("smc_div_rsi_bear", SELL, "SMC RSI Divergence Early", "SMC_DELIVER_DIV_RSI"),
-    ("smc_div_rsi_strong_bull", BUY, "SMC RSI Divergence Confirmed", "SMC_DELIVER_DIV_RSI_STRONG"),
-    ("smc_div_rsi_strong_bear", SELL, "SMC RSI Divergence Confirmed", "SMC_DELIVER_DIV_RSI_STRONG"),
-    ("smc_fvg_create_bull", BUY, "SMC FVG Created", "SMC_DELIVER_FVG_CREATE"),
-    ("smc_fvg_create_bear", SELL, "SMC FVG Created", "SMC_DELIVER_FVG_CREATE"),
-    ("smc_fvg_reject_bull", BUY, "SMC FVG Rejection", "SMC_DELIVER_FVG_REJECT"),
-    ("smc_fvg_reject_bear", SELL, "SMC FVG Rejection", "SMC_DELIVER_FVG_REJECT"),
-    ("smc_bos_buy", BUY, "SMC BOS", "SMC_DELIVER_BOS"),
-    ("smc_bos_sell", SELL, "SMC BOS", "SMC_DELIVER_BOS"),
-    ("smc_breaker_retest_buy", BUY, "SMC Breaker Retest", "SMC_DELIVER_BREAKER"),
-    ("smc_breaker_retest_sell", SELL, "SMC Breaker Retest", "SMC_DELIVER_BREAKER"),
-    ("smc_mitigation_retest_buy", BUY, "SMC Mitigation Retest", "SMC_DELIVER_MITIGATION"),
-    ("smc_mitigation_retest_sell", SELL, "SMC Mitigation Retest", "SMC_DELIVER_MITIGATION"),
-    ("smc_poi_tap_buy", BUY, "SMC POI Tap", "SMC_ENABLE_POI_TAP"),
-    ("smc_poi_tap_sell", SELL, "SMC POI Tap", "SMC_ENABLE_POI_TAP"),
-    ("smc_smt_div_bull", BUY, "SMC SMT Divergence", "SMC_ENABLE_SMT"),
-    ("smc_smt_div_bear", SELL, "SMC SMT Divergence", "SMC_ENABLE_SMT"),
-]
 # ── 21 EMA breakout-retest keys (ema21_alerts.py) ───────────────────────
-# Registered as SMC-style research keys so every legacy reader (state.py slot scans and hi-conf
-# stats, archive_reader.py, brain.py) already skips them, and smc_report.py groups them by
-# `smc_family`. The flag is the per-direction ENABLE switch; delivery has its own switch
+# Registered as research keys (the registry below keeps its historical name SMC_REGISTRY) so every
+# legacy reader (state.py slot scans and hi-conf stats, archive_reader.py, brain.py) already skips
+# them. The flag is the per-direction ENABLE switch; delivery has its own switch
 # (EMA21_RETEST_DELIVER, default off = shadow only).
 _EMA21_ROWS: List[Tuple[str, str, str, str]] = [
     ("ema21_retest_buy", BUY, "21 EMA Retest", "EMA21_RETEST_BUY_ENABLED"),
@@ -323,7 +260,7 @@ _EMA21_ROWS: List[Tuple[str, str, str, str]] = [
 SMC_REGISTRY: Dict[str, AlertSpec] = {
     k: AlertSpec(key=k, family=fam, display_name=pretty_alert(k), direction=d,
                  config_flag=flag, kind="smc")
-    for k, d, fam, flag in _SMC_ROWS + _EMA21_ROWS
+    for k, d, fam, flag in _EMA21_ROWS
 }
 SMC_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in SMC_REGISTRY.items()}
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}

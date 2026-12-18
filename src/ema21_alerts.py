@@ -43,7 +43,7 @@ An unknown claim state never delivers. Funnel counters (crossovers, retests, bre
 invalidated, ...) are kept in the Redis hash `ema21_funnel`, each stage candle counted once; the
 EMA21 line keeps the original field names ("buy:cross"), the other lines are prefixed ("vwap:buy:cross").
 
-Isolation (same pattern as smc_alerts.py): own registry rows (SMC-style research keys, so every
+Isolation: own registry rows (research keys, so every
 legacy reader already skips them), own claims (`e21d:` delivery, `e21s:` shadow row, `e21f:`
 funnel), own Telegram message, never goes through the legacy veto / cooldown / one-trade
 slot, never writes a Recorded row: every signal gets ONE shadow row graded by the existing
@@ -71,19 +71,143 @@ from indicators import (
     calculate_cirrus_cloud_numpy, calculate_dynamic_flow_ribbon_numpy,
     calculate_vwap_numpy, ema_loop_pine,
 )
-from smc_alerts import (
-    _claim_resolved, _jsonable, _pending_ttl, _release_many, _write_rows, one_trade_verdicts,
-    write_recorded,
-)
-from smc_engine import contiguous_start
 from state import RedisKeyPrefix, RedisStateStore, _execute_pipeline, _rc
-
 __all__ = ["Setup", "Ema21Signal", "LineSpec", "LINES", "evaluate_side", "scan_pair", "run_ema21_scan",
            "enabled_lines", "format_ema21_pair_message", "EMA21_FEATURE_VERSION", "KEYS", "FUNNEL_KEY"]
 
 INTERVAL_MIN = 15
+INTERVAL_SEC = INTERVAL_MIN * 60
 EMA21_FEATURE_VERSION = "ema21_2"
 FUNNEL_KEY = "ema21_funnel"
+
+
+# ── shared stage helpers (claims, shadow rows, one-trade rule, Recorded rows) ──
+def contiguous_start(ts: np.ndarray, end: int, max_bars: int,
+                     interval: int = INTERVAL_SEC) -> int:
+    """Smallest index s (>= end-max_bars+1) such that ts[s..end] is gap-free and strictly
+    increasing at `interval`. A missing candle makes structure before it unreliable, so
+    the window simply starts after the most recent gap."""
+    lo = max(0, end - max_bars + 1)
+    s = end
+    while s > lo and int(ts[s]) - int(ts[s - 1]) == interval:
+        s -= 1
+    return s
+
+
+def _jsonable(x: Any) -> Any:
+    if isinstance(x, dict):
+        return {str(k): _jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_jsonable(v) for v in x]
+    if isinstance(x, np.generic):
+        x = x.item()
+    if isinstance(x, float) and not np.isfinite(x):
+        return None
+    return x
+
+
+def _pending_ttl() -> int:
+    return max((int(cfg.OUTCOME_LOOKAHEAD_CANDLES) + 4) * 15 * 60, 24 * 3600)
+
+
+# Same claim primitives as elliott_alerts, imported lazily: one audited implementation (SET NX with a
+# per-run token, Lua fallback when a reply is lost, token-checked release).
+async def _claim_many(sdb: RedisStateStore, names: List[str], ttl: int) -> Optional[List[bool]]:
+    from elliott_alerts import _claim_many as _cm
+    return await _cm(sdb, names, ttl)
+
+
+async def _claim_name(sdb: RedisStateStore, name: str, ttl: int) -> Optional[bool]:
+    from elliott_alerts import _claim_name as _cn
+    return await _cn(sdb, name, ttl)
+
+
+async def _release_many(sdb: RedisStateStore, names: List[str]) -> None:
+    from elliott_alerts import _release_many as _rm
+    await _rm(sdb, names)
+
+
+async def _claim_resolved(sdb: RedisStateStore, names: List[str], ttl: int,
+                          stats: Dict[str, int]) -> List[Optional[bool]]:
+    """Batch claim with per-name fallback. None = unknown (caller fails closed)."""
+    flags = await _claim_many(sdb, names, ttl)
+    out: List[Optional[bool]] = []
+    for pos, n in enumerate(names):
+        got = flags[pos] if flags is not None else None
+        if got is None:
+            got = await _claim_name(sdb, n, ttl)
+        if got is None:
+            stats["errors"] += 1
+        out.append(got)
+    return out
+
+
+async def _write_rows(sdb: RedisStateStore, rows: List[Tuple[str, str, int]]) -> bool:
+    if not rows:
+        return True
+    if sdb.degraded or not sdb._redis:
+        return False
+    try:
+        async with _rc(sdb._redis).pipeline(transaction=False) as pipe:
+            for key, payload, ttl in rows:
+                pipe.set(key, payload, ex=ttl)
+            res = await asyncio.wait_for(_execute_pipeline(pipe), timeout=4.0)
+        if not isinstance(res, (list, tuple)) or len(res) != len(rows):
+            return False
+        return not any(isinstance(r, BaseException) for r in res)
+    except Exception as exc:
+        logger.warning(f"EMA21 pending-row pipeline failed ({len(rows)} row(s)): {exc!r}")
+        return False
+
+
+def recording_on() -> bool:
+    """Recorded rows are written only when asked for AND the store would accept them
+    (record_pending_outcome returns without writing when ENABLE_WIN_RATE_FILTER is off)."""
+    return bool(cfg.SMC_WRITE_RECORDED_TRADES and cfg.ENABLE_WIN_RATE_FILTER)
+
+
+async def one_trade_verdicts(sdb: RedisStateStore, items: List[Tuple[str, str, str, str, int]],
+                             log: logging.Logger) -> Dict[str, Tuple[str, Optional[Dict[str, Any]]]]:
+    """eid -> ('RECORDED' | 'IGNORED' | 'COOLDOWN', detail) for signals about to be sent.
+    items = (eid, pair, alert_key, direction, ts) in delivery order. Empty when recording is off.
+    One trade per pair across sources: the store's verdict first, then the batch rule (the first
+    RECORDED signal of a pair takes its slot; a later one in the same run is IGNORED). Fails open."""
+    out: Dict[str, Tuple[str, Optional[Dict[str, Any]]]] = {}
+    if not recording_on():
+        return out
+    taken: Dict[str, Dict[str, Any]] = {}
+    for eid, pair, key, direction, ts in items:
+        if pair in taken:
+            out[eid] = ("IGNORED", dict(taken[pair]))
+            continue
+        try:
+            state, detail = await sdb.pair_record_state(pair, int(ts), direction, book_cap=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(f"[{pair}] one-trade check failed (recording normally): {exc!r}")
+            state, detail = "RECORDED", None
+        out[eid] = (state, detail)
+        if state == "RECORDED":
+            taken[pair] = {"pair": pair, "alert_key": key, "direction": direction, "entry_ts": int(ts)}
+    return out
+
+
+async def write_recorded(sdb: RedisStateStore, kws: List[Dict[str, Any]], log: logging.Logger) -> List[int]:
+    """Write Recorded rows (RedisStateStore.record_pending_outcome). Returns the indexes whose
+    write FAILED. The write is a plain SET on a deterministic key, so a retry is idempotent."""
+    failed: List[int] = []
+    for i, kw in enumerate(kws):
+        try:
+            ok = await sdb.record_pending_outcome(**kw)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.error(f"[{kw.get('pair')}] Recorded row raised: {exc!r}")
+            ok = False
+        if not ok:
+            failed.append(i)
+    return failed
 
 # (qualification, reversal-pattern name, wick ratio) of a breakout candle; None = does not qualify
 QualFn = Callable[[int], Optional[Tuple[str, str, float]]]

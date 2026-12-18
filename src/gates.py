@@ -24,7 +24,7 @@ from indicators import (
 )
 
 # Per-run, per-pair record of the legacy "relaxed common" gate, written by _eval_gate
-# (read-only for everyone else). The Elliott, EMA21 / line-retest and SMC modules read it, through
+# (read-only for everyone else). The Elliott and EMA21 / line-retest modules read it, through
 # legacy_common_wick_check() below, so that they respect the same trend / Ichimoku-cloud / CPR /
 # 45m Gaussian / wick conditions as the legacy alerts without re-running the gate.
 # Pure bookkeeping: nothing in the legacy decision path reads it.
@@ -52,7 +52,7 @@ def legacy_common_wick_check(
     allow_early: bool = False,
 ) -> Dict[str, Tuple[bool, str, Dict[str, Any]]]:
     """The ONE definition of "passes the legacy common conditions" for every module that sits
-    outside the legacy alert pipeline (Elliott, EMA21 and the line retests, SMC).
+    outside the legacy alert pipeline (Elliott, EMA21 and the line retests).
 
     Per side:   ok  <=>  buy_trend_common_relaxed  AND  (buy wick ratio <= MIN_WICK_RATIO
                          OR a bullish reversal candle)            (sell mirrored)

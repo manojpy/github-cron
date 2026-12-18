@@ -1489,7 +1489,7 @@ async def send_trade_close_notices(sdb: RedisStateStore, telegram_queue: Telegra
     for e in events[:30]:
         side = "BUY" if e["direction"] == "buy" else "SELL"
         src_txt = (f"{e['source']} · Elliott" if e.get("elliott")
-                   else f"{e['source']} · SMC" if e.get("smc") else str(e["source"]))
+                   else f"{e['source']} · Retest" if e.get("smc") else str(e["source"]))
         if e["reason"] == "horizon":
             _pct = e.get("pct")
             _pct_txt = f", {_pct:+.2f}% at close" if isinstance(_pct, (int, float)) else ""
@@ -1605,7 +1605,7 @@ async def send_open_trades_notice(
         _tot = t.get("confluence_total") or 0.0
         _is_smc_row = is_smc_key(str(t["alert_key"]))
         score_str = _fmt_score(t.get("confluence_score"), _tot) if (_tot > 0 and not _is_smc_row) else ""
-        src_str = " · Elliott" if is_elliott_key(str(t["alert_key"])) else " · SMC" if _is_smc_row else ""
+        src_str = " · Elliott" if is_elliott_key(str(t["alert_key"])) else " · Retest" if _is_smc_row else ""
         lines.append(f"{icon} {t['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Trade open since {format_ist_time(t['entry_ts'], '%H:%M')} IST{src_str}")
         lines.append(DIVIDER)
@@ -1722,7 +1722,7 @@ async def send_shadow_alert_notice(
         score_str = _fmt_score(e.get("score"), _tot) if (_tot > 0 and not _is_smc_row) else ""
         raw = str(e.get("reason") or "")
         why = _SHADOW_REASON_TEXT.get(raw) or raw.replace("rejected:", "rejected - ").replace("_", " ") or "shadow-tracked"
-        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else " · SMC" if _is_smc_row else ""
+        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else " · Retest" if _is_smc_row else ""
         lines.append(f"{icon} {e['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Why: {why}{src_str} · {format_ist_time(int(e['entry_ts']), '%H:%M')} IST candle")
         lines.append(DIVIDER)
@@ -2515,8 +2515,8 @@ def divergence_would_block(info: Optional[Dict[str, Any]], alert_key: str) -> bo
     return bool(info and info.get("status") == "ok" and info.get("veto") and _div_applies(alert_key))
 
 def _key_side(alert_key: str) -> Optional[str]:
-    """'buy' / 'sell' for a legacy, SMC or Elliott alert key; None when the key carries no direction
-    (smc_div_rsi_bull and the like): the divergence rules never touch such a key."""
+    """'buy' / 'sell' for a legacy, retest or Elliott alert key; None when the key carries no direction:
+    the divergence rules never touch such a key."""
     if alert_key in BUY_ALERT_KEYS or (alert_key not in SELL_ALERT_KEYS and alert_key.endswith("_buy")):
         return "buy"
     if alert_key in SELL_ALERT_KEYS or alert_key.endswith("_sell"):
@@ -3317,7 +3317,7 @@ async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: st
         level: Any, stop: Any, price: Any, what: str, div_line: Optional[str], div_off: Optional[str],
         extra: Dict[str, Any], logger_pair: logging.Logger,
         ichi: Optional[bool] = None) -> bool:
-    """Reversal heads-up for a signal of the SMC or Elliott stage (SMC Order Block reversal, Elliott ABC)
+    """Reversal heads-up for a signal of the Elliott stage (Elliott Wave 3 / 5 pullback reversal candle, Elliott ABC)
     whose ONLY missing condition on its candle is the shared trend gate (the gate that holds the
     regular alert back). Same rules and the same message as send_reversal_trigger (REVERSAL_TRIGGER_MODE,
     never recorded, shared dedup claim per pair, side and candle, shared per-run cap, one-trade rule,

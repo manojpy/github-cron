@@ -609,13 +609,10 @@ def calculate_gaussian_45m_maps_numpy(
     common filter. Entry k describes the last fully CLOSED 45m bar at the moment
     15m candle k closes (bar_end <= ts[k] + 900); the forming 45m bar is never
     used, and a missing/gapped bar fails closed (valid=False).
-
     45m bars are aggregated from closed 15m candles (3 per bar, exact 900 s
     spacing, valid OHLC). Only the most recent run of CONSECUTIVE complete bars
-    feeds the Gaussian — a gap shortens history, never bridges it (same rule as
-    smc_context.aggregate). The line colour (trend_dir) is intentionally NOT
+    feeds the Gaussian — a gap shortens history, never bridges it. The line colour (trend_dir) is intentionally NOT
     part of the output: the filter compares close vs line only.
-
     Per-process LRU memo (same pattern as _pctl_rank_cache): within one run the
     gate, the early-reversal memory helper and any retry read the same arrays.
     Deterministic from the fetched candles, so no Redis cache is needed.
@@ -1569,18 +1566,6 @@ def calculate_pine_order_blocks(o, h, l, c, atr200, ob_filter: str = 'Atr', swin
     final_iobs = active_iobs[:iob_showlast][::-1] if iob_showlast > 0 else []
     final_obs  = active_obs[:ob_showlast][::-1]   if ob_showlast  > 0 else []
     return final_iobs, final_obs
-
-def calculate_ob_equilibrium(h: np.ndarray, l: np.ndarray, i: int, lookback: int) -> float:
-    """SMC dealing-range equilibrium: the 50% midpoint of the high/low range over
-    the trailing `lookback` closed candles before index i. Same definition already
-    used by the OB premium/discount filter — factored out so other callers (e.g.
-    the equilibrium-cross alert) share one source of truth. NaN if not enough
-    history yet."""
-    if i < lookback:
-        return float("nan")
-    range_high = np.max(h[i - lookback:i])
-    range_low = np.min(l[i - lookback:i])
-    return (range_high + range_low) / 2.0
 
 def _smc_trailing(h: np.ndarray, l: np.ndarray, swing_len: int):
     """LuxAlgo SMC trailing extremes (updateTrailingExtremes + swing-pivot resets).
@@ -3029,7 +3014,11 @@ def _hidden_div_trigger_scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
                 min_retrace=float(cfg_obj.HIDDEN_DIV_PB_MIN_RETRACE),
                 min_depth_atr=float(cfg_obj.HIDDEN_DIV_PB_MIN_DEPTH_ATR),
                 max_bars_from_low=int(cfg_obj.HIDDEN_DIV_PB_MAX_BARS_FROM_LOW))
-            if pb is None or not np.isclose(float(pb["pullback_low"]), void, rtol=1e-9, atol=0.0):
+            # Compare rounded-to-rounded: info["level"] is already round(..., 8).
+            # atol covers residual float noise after rounding.
+            if pb is None or not np.isclose(
+                round(float(pb["pullback_low"]), 8), void, rtol=0.0, atol=1e-10
+            ):
                 return None
         return {
             "is_buy": bool(is_buy), "idx": int(k), "ts": int(ts[k]), "j2_ts": int(ts[j2]), "kind": kind,
