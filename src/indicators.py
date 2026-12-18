@@ -2049,9 +2049,7 @@ def _choch_poi_tap(o, h, l, c, br, sweep_idx, is_buy, cfg_obj):
                 return True
     return False
 
-def _choch_gate_reason(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray,
-                       ts: np.ndarray, atr_short_arr: np.ndarray, i15: Optional[int],
-                       cfg_obj: BotConfig) -> Tuple[Optional[bool], Optional[bool], Optional[str], bool, bool, bool, bool]:
+def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
     """CHoCH alert = the Smart Money Concepts [LuxAlgo] CHoCH, exactly: a close that breaks the
     last internal (length 5) and/or swing (OB_LOOKBACK_CANDLES) pivot AGAINST the current
     structure trend (calculate_smc_structure). The signal is live for CHOCH_PERSISTENCE_CANDLES
