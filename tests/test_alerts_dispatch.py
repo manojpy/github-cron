@@ -20,6 +20,7 @@ import outcome_storage
 import state
 from alert_advisor import AVOID, TAKE, WATCH, advise_pair
 from alerts import AlertPayload, dispatch_combined_alerts
+from gates import candle_spike_pct, candle_spike_veto
 from bot_config import BiasContext, cfg
 from fetcher import PriceData
 from state import RedisStateStore
@@ -1718,7 +1719,11 @@ def _watch_ctx(trig=0.0371, inv=0.0392, side="sell"):
 
 
 def _watch_gr(ts=T_OPEN):
-    return NS(pair_name="SKYAIUSD", ts_curr=ts, close_curr=0.0379)
+    # two flat closed candles: the candle-spike guard measures 0% and passes
+    data = NS(ts=np.array([ts - 900, ts], dtype=np.int64),
+              close=np.full(2, 0.0379))
+    return NS(pair_name="SKYAIUSD", ts_curr=ts, close_curr=0.0379,
+              data_15m=data, i15=1)
 
 
 def test_pullback_watch_rules_by_pair_state(monkeypatch):
@@ -2076,3 +2081,129 @@ def test_win_rate_filter_helpers_fetch_the_class_prior_and_hand_it_to_the_verdic
     monkeypatch.setattr(cfg, "COHORT_POOL_WINDOW_DAYS", 60, raising=False)
     monkeypatch.setattr(cfg, "WIN_RATE_PRIOR_STRENGTH", 0.0, raising=False)
     assert asyncio.run(alerts_mod._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy"])) == {} and not calls     # prior off: no read
+
+# ======================================================================
+# 15m candle-spike guard: helper, WATCH side-veto, Elliott setups/events,
+# Elliott reversal heads-up
+# ======================================================================
+
+def _spike_pd(closes, ts_end=T_OPEN):
+    """Closed 15m candles ending at ts_end, one bar per close (flat OHLC)."""
+    c = np.array(closes, dtype=float)
+    n = len(c)
+    ts = np.array([ts_end - (n - 1 - k) * 900 for k in range(n)], dtype=np.int64)
+    return PriceData(ts=ts, open=c.copy(), high=c.copy(), low=c.copy(),
+                     close=c, volume=np.ones(n))
+
+
+def _spike_cfg(monkeypatch, on=True):
+    monkeypatch.setattr(cfg, "ENABLE_CANDLE_SPIKE_GUARD", on, raising=False)
+    monkeypatch.setattr(cfg, "CANDLE_SPIKE_GUARD_PCT", 3.0, raising=False)
+
+
+def test_candle_spike_guard_helper_is_directional(monkeypatch):
+    _spike_cfg(monkeypatch)
+    up = _spike_pd([100.0, 103.5])                       # +3.5%
+    assert candle_spike_veto("X", up, 1, "buy")[0] is True
+    assert candle_spike_veto("X", up, 1, "sell")[0] is False
+    down = _spike_pd([100.0, 96.4])                      # -3.6%
+    assert candle_spike_veto("X", down, 1, "sell")[0] is True
+    assert candle_spike_veto("X", down, 1, "buy")[0] is False
+    assert candle_spike_veto("X", _spike_pd([100.0, 103.0]), 1, "buy")[0] is False   # exactly +3% passes
+    assert candle_spike_veto("X", _spike_pd([100.0]), 0, "buy") == (False, None)     # unmeasurable: fail open
+    assert candle_spike_pct(_spike_pd([100.0, 0.0, 101.0]), 2) is None               # bad previous close
+    _spike_cfg(monkeypatch, on=False)
+    assert candle_spike_veto("X", up, 1, "buy") == (False, None)                     # switch off
+
+
+def test_pullback_watch_spike_invalidates_only_that_side(monkeypatch):
+    _one_trade_cfg(monkeypatch)
+    _spike_cfg(monkeypatch)
+    taken = []
+
+    async def claim(*a, **k):
+        taken.append(a)
+        return True
+
+    def gr(closes):
+        return NS(pair_name="SKYAIUSD", ts_curr=T_OPEN, close_curr=float(closes[-1]),
+                  data_15m=_spike_pd(closes), i15=len(closes) - 1)
+
+    # -5% candle: the SELL WATCH is invalid — nothing queued, claimed or logged
+    A._PULLBACK_WATCH_QUEUE.clear()
+    sdb = _mini_store(); sdb.claim_recent_alert = claim
+    down = gr([0.0379, 0.0360])
+    assert asyncio.run(A.send_pullback_watch(_watch_ctx(), down, sdb, None, LOG)) == 0
+    assert not taken and not A._PULLBACK_WATCH_QUEUE and _candidates(sdb, "SKYAIUSD") == []
+    # same candle, BUY side: a fall does not veto buys → still queued
+    A._PULLBACK_WATCH_QUEUE.clear()
+    sdb = _mini_store(); sdb.claim_recent_alert = claim
+    assert asyncio.run(A.send_pullback_watch(
+        _watch_ctx(trig=0.0363, inv=0.0353, side="buy"), down, sdb, None, LOG)) == 1
+    A._PULLBACK_WATCH_QUEUE.clear()
+    # +3.5% candle: the BUY WATCH is invalid, the SELL side is untouched
+    sdb = _mini_store(); sdb.claim_recent_alert = claim
+    up = gr([0.0379, 0.03923])
+    assert asyncio.run(A.send_pullback_watch(
+        _watch_ctx(trig=0.0396, inv=0.0385, side="buy"), up, sdb, None, LOG)) == 0
+    assert not A._PULLBACK_WATCH_QUEUE and _candidates(sdb, "SKYAIUSD") == []
+    A._PULLBACK_WATCH_QUEUE.clear()
+    sdb = _mini_store(); sdb.claim_recent_alert = claim
+    assert asyncio.run(A.send_pullback_watch(
+        _watch_ctx(trig=0.0389, inv=0.0399), up, sdb, None, LOG)) == 1
+    A._PULLBACK_WATCH_QUEUE.clear()
+
+
+def test_elliott_spike_filter_drops_setups_and_events_per_direction(monkeypatch):
+    _spike_cfg(monkeypatch)
+    pd = _spike_pd([100.0, 96.0])                        # -4%: SELL invalid, BUY fine
+    cache = {"XAUTUSD": (pd, None, None)}
+    idx = {"XAUTUSD": 1}
+    all_c = [("XAUTUSD", _wave("XAUTUSD", "sell"), True),
+             ("XAUTUSD", _wave("XAUTUSD", "buy"), False)]
+    events = [("XAUTUSD", NS(direction="sell")), ("XAUTUSD", NS(direction="buy"))]
+    kept_c, kept_ev = EA._spike_guard_filter(all_c, events, cache, idx, LOG)
+    assert [s.direction for _, s, _ in kept_c] == ["buy"]
+    assert [e.direction for _, e in kept_ev] == ["buy"]
+    # missing candle data fails open
+    kc2, ke2 = EA._spike_guard_filter(all_c, events, {}, idx, LOG)
+    assert len(kc2) == 2 and len(ke2) == 2
+    # switch off: the very same lists come back (identity, never WaveSetup.__eq__)
+    _spike_cfg(monkeypatch, on=False)
+    kc, ke = EA._spike_guard_filter(all_c, events, cache, idx, LOG)
+    assert kc is all_c and ke is events
+
+
+def test_elliott_reversal_headsup_respects_spike_guard(monkeypatch):
+    _one_trade_cfg(monkeypatch)
+    _spike_cfg(monkeypatch)
+    monkeypatch.setattr(cfg, "HEADSUP_ICHIMOKU_FILTER", "off", raising=False)
+    monkeypatch.setattr(cfg, "ELLIOTT_WAVE_MIN_SCORE", 80.0, raising=False)
+    monkeypatch.setattr(cfg, "ELLIOTT_WAVE_MAX_ENTRY_DISTANCE_ATR", 1.5, raising=False)
+    monkeypatch.setattr(cfg, "ELLIOTT_WAVE_MIN_RR", 1.5, raising=False)
+    calls = []
+
+    async def cap(*a, **k):
+        calls.append((a[1], a[2]))                       # (pair, side)
+        return True
+
+    monkeypatch.setattr(EA, "queue_stage_reversal_trigger", cap)
+    s = WaveSetup(
+        family="abc", direction="sell", status="rejected", reason="legacy_gate:trend",
+        score=93.0, components={}, labels={}, event_id="ev-abc", structure_id="st-abc",
+        signal_idx=1, signal_ts=T_OPEN, entry_price=3833.9, trigger_level=3841.15,
+        entry_distance_atr=1.36, invalidation=3862.83, stop=3851.49, targets=(3803.98, 3775.44),
+        rr=1.7, atr=10.0, age_bars=0, htf_bias=1,
+        detail={"structure": ComponentScore("structure", 25, 25, "", {})}, features={}, pair="XAUTUSD")
+    params = EA.params_from_cfg()
+    spike = _spike_pd([100.0, 96.0])                     # -4%: SELL heads-up invalid
+    asyncio.run(EA._reversal_headsups(
+        [("XAUTUSD", s, True)], {"XAUTUSD": (spike, None, None)}, params, _mini_store(), LOG))
+    assert calls == []
+    calm = _spike_pd([100.0, 99.0])                      # -1%: allowed
+    asyncio.run(EA._reversal_headsups(
+        [("XAUTUSD", s, True)], {"XAUTUSD": (calm, None, None)}, params, _mini_store(), LOG))
+    assert calls == [("XAUTUSD", "sell")]
+
+
+
