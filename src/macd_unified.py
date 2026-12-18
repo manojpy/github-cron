@@ -1588,7 +1588,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             logger_main,
         )
         if sent:
-            logger_main.info(f"��� Batch dispatch delivered {sent} alert(s)")
+            logger_main.info(f"🎯 Batch dispatch delivered {sent} alert(s)")
 
     # Pullback WATCH / reversal heads-up entries go out AFTER the real alerts and the Elliott / SMC /
     # EMA21 stages (they also queue heads-ups and can record trades), in one message: see below.
@@ -1774,8 +1774,9 @@ async def run_once() -> Optional[bool]:
     pairs_to_process: List[str] = []
     
     reference_time = get_trigger_timestamp()
+
     logger_run.info(
-        f"��� Run started | Correlation ID: {correlation_id} | "
+        f"🎯 Run started | Correlation ID: {correlation_id} | "
         f"Reference time: {reference_time} ({format_ist_time(reference_time)})"
     )
     logger_run.debug(
