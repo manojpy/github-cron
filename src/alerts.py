@@ -64,7 +64,7 @@ from fetcher import (
 )
 from state import RedisStateStore, TokenBucket, _rc, candidate_snapshot
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_lines, baseline_proof_ok
-from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check
+from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto
 import threshold_engine as engine
 
 from indicators import (
@@ -2801,6 +2801,8 @@ async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: Redi
     for side in ("buy", "sell"):
         if context.get(f"pullback_state_{side}") != "exhaustion":
             continue
+        if candle_spike_veto(gr.pair_name, gr.data_15m, gr.i15, side)[0]:
+            continue
         if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
             break      # no claim taken, so the setup is offered again next run
         info = context.get(f"pullback_info_{side}") or {}
@@ -2887,6 +2889,8 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
     for side in ("buy", "sell"):
         info = context.get(f"pbt_trigger_{side}")
         if not info:
+            continue
+        if candle_spike_veto(gr.pair_name, gr.data_15m, gr.i15, side)[0]:
             continue
         if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
             break      # no claim taken, so the trigger is offered again next run (while it is still the newest candle)
@@ -2998,6 +3002,8 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
         scan = context.get(f"hid_scan_{side}") or {}
         watch, trig = scan.get("watch"), scan.get("fresh")
         if not (watch or trig):
+            continue
+        if candle_spike_veto(gr.pair_name, gr.data_15m, gr.i15, side)[0]:
             continue
         j2_ts = int((trig or watch or {}).get("j2_ts", 0))
         watch_key = f"hidwatch_{side}_{j2_ts}"
@@ -3216,6 +3222,8 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
     for side in ("buy", "sell"):
         info = context.get(f"rev_trigger_{side}")
         if not info:
+            continue
+        if candle_spike_veto(gr.pair_name, gr.data_15m, gr.i15, side)[0]:
             continue
         if context.get(f"pbt_trigger_{side}"):
             continue            # the pullback trigger heads-up already covers this candle and side
@@ -4699,6 +4707,36 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
     _pbg_hits = context.pop("pbt_blocked_gate_hits", None) or []
     _pbw_hits = context.pop("pbt_blocked_wick_hits", None) or []
     _er_hits = context.pop("early_reversal_hits", None) or []
+
+    # ── Global 15m candle-spike guard (ALL families, incl. OB/CHoCH/EQ/FVG) ──
+    # BUY invalid when the last closed 15m candle rose more than
+    # CANDLE_SPIKE_GUARD_PCT % vs the previous closed close; SELL when it fell
+    # more than that. Dropped HERE, before any send / Recorded row / shadow
+    # row / candidate row / dedup claim is produced for it.
+    if cfg.ENABLE_CANDLE_SPIKE_GUARD:
+        _spike_buy, _spike_pct = candle_spike_veto(pair_name, gr.data_15m, gr.i15, "buy")
+        _spike_sell, _ = candle_spike_veto(pair_name, gr.data_15m, gr.i15, "sell")
+        if _spike_buy or _spike_sell:
+            def _spiked(alert_key: str) -> bool:
+                return _spike_buy if alert_key in BUY_ALERT_KEYS else _spike_sell
+            _spike_dropped = [k for _, _, k in raw_alerts if _spiked(k)]
+            raw_alerts = [t for t in raw_alerts if not _spiked(t[2])]
+            _disabled_hits = [t for t in _disabled_hits if not _spiked(t[2])]
+            _pb_hits = [t for t in _pb_hits if not _spiked(t[2])]
+            _tl_hits = [t for t in _tl_hits if not _spiked(t[2])]
+            _ex_hits = [t for t in _ex_hits if not _spiked(t[2])]
+            _dv_hits = [t for t in _dv_hits if not _spiked(t[2])]
+            _rd_hits = [t for t in _rd_hits if not _spiked(t[2])]
+            _pbg_hits = [t for t in _pbg_hits if not _spiked(t[2])]
+            _pbw_hits = [t for t in _pbw_hits if not _spiked(t[2])]
+            _er_hits = [t for t in _er_hits if not _spiked(t[2])]
+            _do_hits = {r: [t for t in lst if not _spiked(t[2])] for r, lst in _do_hits.items()}
+            logger_pair.info(
+                f"[{pair_name}] candle-spike guard: 15m move {_spike_pct:+.2f}% "
+                f"(threshold {float(cfg.CANDLE_SPIKE_GUARD_PCT):.2f}%) — "
+                f"{len(_spike_dropped)} signal(s) invalidated, not sent/recorded/shadowed"
+                + (f": {', '.join(_spike_dropped)}" if _spike_dropped else "")
+            )
 
     async def _persist_resets_when_blocked() -> None:
         """ACTIVE->INACTIVE resets are edge-triggered (they fire only on the

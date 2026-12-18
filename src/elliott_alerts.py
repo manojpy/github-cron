@@ -75,7 +75,7 @@ from elliott_wave import (
     Analysis, ElliottParams, FEATURE_VERSION, WaveEvent, WaveSetup, analyze, family_rank,
 )
 from fetcher import get_last_closed_index_from_array
-from gates import LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check
+from gates import LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto
 from state import RedisKeyPrefix, RedisStateStore, _execute_pipeline, _rc, candidate_snapshot
 
 __all__ = ["params_from_cfg", "scan_pair", "legacy_gate", "run_elliott_scan",
@@ -785,6 +785,8 @@ async def _pbf_headsups(scanned, params, parsed_cache, sdb, log) -> None:
             try:
                 pd_15m = (parsed_cache.get(pair) or (None, None, None))[0]
                 _ix = int(np.searchsorted(pd_15m.ts, int(n["ts"]))) if pd_15m is not None else -1
+                if pd_15m is not None and candle_spike_veto(pair, pd_15m, _ix, str(n["direction"]))[0]:
+                    continue
                 price = float(pd_15m.close[_ix]) if pd_15m is not None else float(n["level"])
                 _ichi = (headsup_ichimoku_from_series(pd_15m.high, pd_15m.low, pd_15m.close, _ix, str(n["direction"]) == "buy")
                          if pd_15m is not None else None)
@@ -884,6 +886,26 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
             all_c.append((pair, s, s is res.primary))
         for ev in res.events:
             events.append((pair, ev))
+
+    # ── Global 15m candle-spike guard ──
+    # Invalidated setups are removed BEFORE delivery selection, heads-ups,
+    # shadow recording and tracker registration: not sent, not recorded,
+    # not shadowed. The wave engine itself is untouched.
+    if cfg.ENABLE_CANDLE_SPIKE_GUARD:
+        _spike_kept: List[Tuple[str, WaveSetup, bool]] = []
+        _spike_n = 0
+        for pair, s, is_primary in all_c:
+            _pd15 = (parsed_cache.get(pair) or (None, None, None))[0]
+            _i = last_idx.get(pair)
+            if (_pd15 is not None and _i is not None
+                    and candle_spike_veto(pair, _pd15, int(_i), str(s.direction))[0]):
+                _spike_n += 1
+                continue
+            _spike_kept.append((pair, s, is_primary))
+        if _spike_n:
+            log.info(f"🌊 Elliott: candle-spike guard invalidated {_spike_n} setup(s) — "
+                     "not sent, not recorded, not shadowed")
+        all_c = _spike_kept
 
     stats["candidates"] = len(all_c)
     stats["eligible"] = sum(1 for _, s, _p in all_c if s.status == "eligible")

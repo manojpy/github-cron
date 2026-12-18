@@ -66,7 +66,7 @@ from alerts import (
 from bot_config import Constants, cfg, format_ist_time, json_dumps, logger
 from config_base import normalize_timestamp_array
 from fetcher import detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array
-from gates import LEGACY_COMMON_SNAPSHOT, passes_legacy_common_wick
+from gates import LEGACY_COMMON_SNAPSHOT, passes_legacy_common_wick, candle_spike_veto
 from indicators import (
     calculate_cirrus_cloud_numpy, calculate_dynamic_flow_ribbon_numpy,
     calculate_vwap_numpy, ema_loop_pine,
@@ -559,6 +559,8 @@ def scan_pair(pair: str, pd_15m: Any, pd_5m: Any, reference_time: int,
 
         for side in sides:
             buy = side == "buy"
+            if candle_spike_veto(pair, pd_15m, i, side)[0]:
+                continue
             line_arr = buy_line if buy else sell_line
             cross_ok = ok_buy if buy else ok_sell
 

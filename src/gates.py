@@ -109,13 +109,54 @@ def legacy_common_wick_check(
         })
     return out
 
-
 def passes_legacy_common_wick(
     pair: str, side: str, pd_15m: Any, i: int,
     reversal: Optional[Tuple[bool, bool]] = None, allow_early: bool = False,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """Single-side form of legacy_common_wick_check(): (ok, reason, detail)."""
     return legacy_common_wick_check(pair, pd_15m, i, reversal, allow_early)["buy" if side == "buy" else "sell"]
+
+
+# ── Global 15m candle-spike guard ─────────────────────────────────────────
+# ONE definition for every module (legacy alerts + heads-ups, EMA21 / line
+# retests, Elliott). A BUY signal is invalid when the last fully CLOSED 15m
+# candle closed MORE than CANDLE_SPIKE_GUARD_PCT % ABOVE the previous closed
+# 15m close; a SELL signal when it closed MORE than that % BELOW it. Exactly
+# ±threshold passes. The forming candle is never used. The opposite side is
+# unaffected. Invalid signals must be dropped BEFORE any send, Recorded row,
+# shadow row, candidate row or dedup claim (nothing recorded, nothing shadowed).
+def candle_spike_pct(pd_15m: Any, i: int) -> Optional[float]:
+    """% change of closed 15m close[i] vs closed close[i-1]; None when unmeasurable."""
+    try:
+        if pd_15m is None:
+            return None
+        i = int(i)
+        closes = pd_15m.close
+        if i < 1 or i >= len(closes):
+            return None
+        c = float(closes[i])
+        p = float(closes[i - 1])
+        if not (np.isfinite(c) and np.isfinite(p)) or p <= 0:
+            return None
+        return (c - p) / p * 100.0
+    except Exception:
+        return None
+
+
+def candle_spike_veto(pair: str, pd_15m: Any, i: int, side: str) -> Tuple[bool, Optional[float]]:
+    """(vetoed, pct) for one side on the last closed 15m candle. BUY vetoed on
+    pct > +CANDLE_SPIKE_GUARD_PCT, SELL on pct < -CANDLE_SPIKE_GUARD_PCT.
+    Switch off or unmeasurable move -> (False, None): fail-open, so a data gap
+    never silences the bot (the legacy gate already rejects invalid close_prev)."""
+    if not cfg.ENABLE_CANDLE_SPIKE_GUARD:
+        return False, None
+    pct = candle_spike_pct(pd_15m, i)
+    if pct is None:
+        return False, None
+    thr = float(cfg.CANDLE_SPIKE_GUARD_PCT)
+    vetoed = (pct > thr) if str(side) == "buy" else (pct < -thr)
+    return bool(vetoed), pct
+
 
 @dataclass(slots=True)
 class IndicatorCache:
