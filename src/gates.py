@@ -1634,7 +1634,6 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
                 _choch_gate_reason,
                 data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
                 atr_short_arr, i15, cfg,
-                lambda _k: detect_reversal_candle_pattern_with_context(data_15m, int(_k))[:3],
             )
             if choch_reason:
                 logger_pair.debug(f"[{pair_name}] CHoCH gate: {choch_reason}")
