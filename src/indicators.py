@@ -2049,7 +2049,185 @@ def _choch_poi_tap(o, h, l, c, br, sweep_idx, is_buy, cfg_obj):
                 return True
     return False
 
-def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
+_CHOCH_Q_RANK = {"basic": 1, "moderate": 2, "strong": 3}
+_CHOCH_Q_NAME = {1: "basic", 2: "moderate", 3: "strong"}
+
+
+def _choch_candle_quality(o: float, h: float, l: float, c: float, prev: Optional[Tuple[float, float, float, float]],
+                          atr: float, is_buy: bool, cfg_obj: BotConfig,
+                          pattern_name: str = "", pattern_ok: bool = False) -> Tuple[int, List[str]]:
+    """Rejection-candle quality for the CHoCH FVG rejection: (rank, tags), rank 0 none / 1 basic / 2 moderate / 3 strong.
+    BUY needs a green close, SELL a red close. `prev` = (o, h, l, c) of the previous candle (engulfing);
+    `pattern_name` / `pattern_ok` carry a detect_reversal_candle_pattern hit that points this way."""
+    rng = h - l
+    vals = (o, h, l, c)
+    if not all(np.isfinite(x) for x in vals) or rng <= 0:
+        return 0, []
+    body = abs(c - o)
+    upper = h - max(o, c)
+    lower = min(o, c) - l
+    rej = lower if is_buy else upper
+    opp = upper if is_buy else lower
+    body_pct, rej_pct, opp_pct = body / rng, rej / rng, opp / rng
+    close_loc = (c - l) / rng if is_buy else (h - c) / rng
+    body_atr = body / atr if np.isfinite(atr) and atr > 0 else float("nan")
+    if not ((c > o) if is_buy else (c < o)):
+        return 0, []
+    tags: List[str] = []
+    engulf = False
+    if prev is not None and all(np.isfinite(x) for x in prev):
+        po, _ph, _pl, pc = prev
+        if is_buy:
+            engulf = bool(pc < po and c >= po and o <= pc and (c > po or o < pc))
+        else:
+            engulf = bool(pc > po and c <= po and o >= pc and (c < po or o > pc))
+    pin = bool(rej_pct >= 0.60 and opp_pct <= 0.25)
+    pat = bool(pattern_name) and bool(pattern_ok)
+    if engulf:
+        tags.append("engulfing")
+    if pin:
+        tags.append("pin_bar")
+    if pat:
+        tags.append(pattern_name)
+    if body_pct < float(cfg_obj.CHOCH_FVG_MIN_BODY_PCT) and not engulf:
+        return 0, tags
+    if opp_pct > float(cfg_obj.CHOCH_FVG_MAX_OPPOSITE_WICK_PCT):
+        return 0, tags
+    rank = 1
+    atr_ok = (not np.isfinite(body_atr)) or body_atr >= float(cfg_obj.CHOCH_FVG_MIN_BODY_ATR)
+    rejection = rej_pct >= float(cfg_obj.CHOCH_FVG_MIN_REJECT_WICK_PCT)
+    if rejection:
+        tags.append("rejection_wick")
+    if (engulf or pin or pat or rejection) and atr_ok:
+        rank = 2
+    near_end = close_loc >= float(cfg_obj.CHOCH_FVG_STRONG_CLOSE_LOC)
+    strong_geom = body_pct >= float(cfg_obj.CHOCH_FVG_STRONG_BODY_PCT) and near_end and (rejection or engulf or pat)
+    big_body = bool(np.isfinite(body_atr) and body_atr >= 1.0 and near_end)
+    if big_body:
+        tags.append("big_body")
+    if strong_geom or big_body:
+        rank = 3
+    return rank, tags
+
+
+def _choch_fvg_reject_reason(o, h, l, c, ts, i15, cfg_obj, pattern_fn=None):
+    """CHOCH_FVG_REJECT: the legacy CHoCH alert on the CHoCH FVG Rejection rule. Same return shape as
+    _choch_gate_reason. A Smart Money Concepts CHoCH (same structure as the Pine CHoCH, scope CHOCH_SMC_SCOPE)
+    confirms; a 3-candle Fair Value Gap (at least CHOCH_FVG_MIN_ATR ATR) is created at / after the CHoCH candle
+    (within CHOCH_FVG_ASSOC_WINDOW candles); price returns into the gap; and the FIRST candle that touches
+    it and closes green (red for SELL) as a rejection candle of at least CHOCH_FVG_MIN_QUALITY (default strong)
+    is the signal. It is only live on that candle (i15). The setup is cancelled when a close loses the
+    broken level, or closes through the gap (far edge, or its midpoint when CHOCH_FVG_INVALIDATE_ON is ce).
+    A later run reaches the same verdict for the same closed candles. Returns
+    (ok_buy, ok_sell, reason, fvg_buy, fvg_sell, False, False)."""
+    pair = PAIR_ID.get() or "?"
+    n = len(c)
+    if i15 is None or i15 >= n or i15 < 10:
+        return None, None, None, False, False, False, False
+    end = i15 + 1
+    st = calculate_smc_structure(
+        o[:end], h[:end], l[:end], c[:end],
+        swing_len=cfg_obj.OB_LOOKBACK_CANDLES, internal_len=5,
+        internal_confluence=cfg_obj.CHOCH_INTERNAL_CONFLUENCE_FILTER,
+    )
+    scope = cfg_obj.CHOCH_SMC_SCOPE
+    atr = calculate_atr_rma(h[:end], l[:end], c[:end], int(cfg_obj.CHOCH_FVG_ATR_LEN))
+    need = _CHOCH_Q_RANK.get(str(cfg_obj.CHOCH_FVG_MIN_QUALITY), 3)
+    assoc = int(cfg_obj.CHOCH_FVG_ASSOC_WINDOW)
+    max_age = int(cfg_obj.CHOCH_FVG_MAX_AGE)
+    far_edge = str(cfg_obj.CHOCH_FVG_INVALIDATE_ON) == "far_edge"
+    min_gap = float(cfg_obj.CHOCH_FVG_MIN_ATR)
+    qcache: Dict[Tuple[int, bool], Tuple[int, List[str]]] = {}
+
+    def _quality(j: int, is_buy: bool) -> Tuple[int, List[str]]:
+        key = (j, is_buy)
+        got = qcache.get(key)
+        if got is None:
+            prev = (float(o[j - 1]), float(h[j - 1]), float(l[j - 1]), float(c[j - 1])) if j >= 1 else None
+            name, ok = "", False
+            if pattern_fn is not None:
+                try:
+                    bull, bear, nm = pattern_fn(j)
+                    name, ok = (nm or ""), bool(bull if is_buy else bear)
+                except Exception:
+                    name, ok = "", False
+            a_j = float(atr[j]) if j < len(atr) else float("nan")
+            got = _choch_candle_quality(float(o[j]), float(h[j]), float(l[j]), float(c[j]), prev, a_j,
+                                        is_buy, cfg_obj, name, ok)
+            qcache[key] = got
+        return got
+
+    def _fvg(k: int, bullish: bool) -> Optional[Tuple[float, float]]:
+        if k < 2:
+            return None
+        bottom, top = (float(h[k - 2]), float(l[k])) if bullish else (float(h[k]), float(l[k - 2]))
+        if not (np.isfinite(bottom) and np.isfinite(top)) or top <= bottom:
+            return None
+        a_k = float(atr[k]) if k < len(atr) else float("nan")
+        if np.isfinite(a_k) and a_k > 0 and (top - bottom) < min_gap * a_k:
+            return None
+        return bottom, top
+
+    def _continuity_ok(start_idx: int, end_idx: int) -> bool:
+        return all((ts[x] - ts[x - 1]) == 900 for x in range(start_idx + 1, end_idx + 1))
+
+    def _scan(is_buy: bool):
+        bias = 1 if is_buy else -1
+        horizon = max_age + assoc + 1
+        for ev in reversed(st.events):                      # newest CHoCH first
+            if ev.tag != "CHoCH" or ev.bias != bias:
+                continue
+            if (scope == "internal" and not ev.internal) or (scope == "swing" and ev.internal):
+                continue
+            b = int(ev.bar)
+            if b > i15 or i15 - b > horizon:
+                continue
+            level = float(ev.level)
+            fvg, k_fvg = None, -1
+            for k in range(max(b, 2), min(b + assoc, i15) + 1):
+                g = _fvg(k, is_buy)
+                if g is not None:
+                    fvg, k_fvg = g, k
+                    break
+            if fvg is None:
+                continue
+            bottom, top = fvg
+            ce = (bottom + top) / 2.0
+            touch_bar = -1
+            for j in range(k_fvg + 1, min(i15, b + max_age) + 1):
+                if is_buy:
+                    if c[j] < level or c[j] < (bottom if far_edge else ce):
+                        break                               # structure lost / gap violated by a close
+                    touched = bool(l[j] <= top)
+                else:
+                    if c[j] > level or c[j] > (top if far_edge else ce):
+                        break
+                    touched = bool(h[j] >= bottom)
+                if touched and touch_bar < 0:
+                    touch_bar = j
+                if touch_bar < 0:
+                    continue
+                rank, tags = _quality(j, is_buy)
+                if rank >= need and rank > 0:
+                    if j != i15:
+                        break                               # it fired on an earlier candle: not this candle's event
+                    if not _continuity_ok(int(ev.pivot_bar), i15):
+                        break
+                    reason = (f"{'Bullish' if is_buy else 'Bearish'} {'internal' if ev.internal else 'swing'} CHoCH "
+                              f"@ {level:.4g}, then FVG {bottom:.4g}-{top:.4g} rejected "
+                              f"({_CHOCH_Q_NAME[rank]}{': ' + ', '.join(tags) if tags else ''}) {j - b} candle(s) later")
+                    return True, reason, True
+            continue
+        return False, None, False
+
+    ok_buy, reason_buy, fvg_buy = _scan(True)
+    ok_sell, reason_sell, fvg_sell = _scan(False)
+    reason = reason_buy if ok_buy else (reason_sell if ok_sell else None)
+    logger.debug(f"[{pair}] CHoCH FVG rejection | ok_buy={ok_buy} ok_sell={ok_sell} | reason={reason or 'none'}")
+    return ok_buy, ok_sell, reason, fvg_buy, fvg_sell, False, False
+
+
+def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj, pattern_fn=None):
     """CHoCH alert = the Smart Money Concepts [LuxAlgo] CHoCH, exactly: a close that breaks the
     last internal (length 5) and/or swing (OB_LOOKBACK_CANDLES) pivot AGAINST the current
     structure trend (calculate_smc_structure). The signal is live for CHOCH_PERSISTENCE_CANDLES
@@ -2065,6 +2243,8 @@ def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
 
     if i15 is None or i15 >= n or i15 < 10:
         return None, None, None, False, False, False, False
+    if cfg_obj.CHOCH_FVG_REJECT:
+        return _choch_fvg_reject_reason(o, h, l, c, ts, i15, cfg_obj, pattern_fn)
 
     # Closed candles only: the engine is causal, so slicing at i15 cannot repaint.
     end = i15 + 1
