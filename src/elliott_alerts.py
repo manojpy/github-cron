@@ -820,6 +820,8 @@ async def _reversal_headsups(all_c, parsed_cache, params, sdb, log) -> None:
             idx = int(np.searchsorted(pd_15m.ts, int(s.signal_ts)))
             if idx >= len(pd_15m) or int(pd_15m.ts[idx]) != int(s.signal_ts):
                 continue
+            if candle_spike_veto(pair, pd_15m, idx, s.direction)[0]:
+                continue
             hi, lo = float(pd_15m.high[idx]), float(pd_15m.low[idx])
             buy = s.direction == "buy"
             _ichi = headsup_ichimoku_from_series(pd_15m.high, pd_15m.low, pd_15m.close, idx, buy)
@@ -834,6 +836,35 @@ async def _reversal_headsups(all_c, parsed_cache, params, sdb, log) -> None:
         except Exception as exc:
             log.warning(f"[{pair}] Elliott reversal heads-up failed: {exc!r}")
 
+def _spike_guard_filter(
+    all_c: List[Tuple[str, WaveSetup, bool]],
+    events: List[Tuple[str, WaveEvent]],
+    parsed_cache: Dict[str, Tuple[Any, Any, Any]],
+    last_idx: Dict[str, int],
+    log: logging.Logger,
+) -> Tuple[List[Tuple[str, WaveSetup, bool]], List[Tuple[str, WaveEvent]]]:
+    """Global 15m candle-spike guard: drop setups AND exhaustion events whose side
+    is invalidated by the last closed 15m candle's move vs the previous closed close.
+    Removed BEFORE delivery selection, heads-ups, shadow recording and tracker
+    registration: nothing is sent, recorded or shadowed for them. Already-tracked
+    structures are unaffected (update_all still advances them). Fails open when the
+    pair's candle data is missing. Returns (all_c, events)."""
+    if not cfg.ENABLE_CANDLE_SPIKE_GUARD:
+        return all_c, events
+
+    def _vetoed(pair: str, direction: str) -> bool:
+        pd15 = (parsed_cache.get(pair) or (None, None, None))[0]
+        i = last_idx.get(pair)
+        return (pd15 is not None and i is not None
+                and candle_spike_veto(pair, pd15, int(i), str(direction))[0])
+
+    kept_c = [t for t in all_c if not _vetoed(t[0], t[1].direction)]
+    kept_ev = [t for t in events if not _vetoed(t[0], t[1].direction)]
+    n_c, n_ev = len(all_c) - len(kept_c), len(events) - len(kept_ev)
+    if n_c or n_ev:
+        log.info(f"🌊 Elliott: candle-spike guard invalidated {n_c} setup(s) and "
+                 f"{n_ev} exhaustion event(s) — not sent, not recorded, not shadowed")
+    return kept_c, kept_ev
 
 async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stats,
                bias_context=None) -> Dict[str, int]:
@@ -887,26 +918,8 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
         for ev in res.events:
             events.append((pair, ev))
 
-    # ── Global 15m candle-spike guard ──
-    # Invalidated setups are removed BEFORE delivery selection, heads-ups,
-    # shadow recording and tracker registration: not sent, not recorded,
-    # not shadowed. The wave engine itself is untouched.
-    if cfg.ENABLE_CANDLE_SPIKE_GUARD:
-        _spike_kept: List[Tuple[str, WaveSetup, bool]] = []
-        _spike_n = 0
-        for pair, s, is_primary in all_c:
-            _pd15 = (parsed_cache.get(pair) or (None, None, None))[0]
-            _i = last_idx.get(pair)
-            if (_pd15 is not None and _i is not None
-                    and candle_spike_veto(pair, _pd15, int(_i), str(s.direction))[0]):
-                _spike_n += 1
-                continue
-            _spike_kept.append((pair, s, is_primary))
-        if _spike_n:
-            log.info(f"🌊 Elliott: candle-spike guard invalidated {_spike_n} setup(s) — "
-                     "not sent, not recorded, not shadowed")
-        all_c = _spike_kept
-
+    # ── Global 15m candle-spike guard (setups AND exhaustion events) ──
+    all_c, events = _spike_guard_filter(all_c, events, parsed_cache, last_idx, log)
     stats["candidates"] = len(all_c)
     stats["eligible"] = sum(1 for _, s, _p in all_c if s.status == "eligible")
     stats["gated"] = sum(1 for _, s, _p in all_c if str(s.reason).startswith("legacy_gate:"))
