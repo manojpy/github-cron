@@ -71,7 +71,7 @@ from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict, validate_vwap_cross,
     validate_cloud_cross, validate_conversion_cross, validate_equilibrium_cross,
     _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state, _hidden_divergence_state, _hidden_div_trigger_scan,
-    _reversal_pb_confirm_scan, _order_block_gate_reason,
+    _reversal_pb_confirm_scan, _order_block_gate_reason, calculate_ichimoku_numpy,
     calculate_ppo_numpy, calculate_smooth_rsi_numpy, calculate_atr_rma, calculate_momentum_oscillator_numpy,
 )
 from threshold_engine import hash_config_state
@@ -3138,6 +3138,63 @@ def _pbf_headsup_line(is_buy: bool, level: Any, n: int) -> str:
             f"and {how} {'above' if is_buy else 'below'} {_fmt_level(level)} (the usual gates still apply). "
             f"Not an entry yet.")
 
+def _headsup_ichi_state(is_buy: bool, close: Any, cloud_upper: Any, cloud_lower: Any,
+                        future_green: Any, future_red: Any) -> bool:
+    """The Ichimoku test of HEADSUP_ICHIMOKU_FILTER: BUY = close above the cloud and the future cloud green,
+    SELL = close below the cloud and the future cloud red. Same arithmetic as the Ichimoku common filter in
+    gates.py. Anything not finite fails closed."""
+    try:
+        c, u, l = float(close), float(cloud_upper), float(cloud_lower)
+    except (TypeError, ValueError):
+        return False
+    if not (np.isfinite(c) and np.isfinite(u) and np.isfinite(l)):
+        return False
+    return bool(c > u and bool(future_green)) if is_buy else bool(c < l and bool(future_red))
+
+
+def headsup_ichimoku_from_series(high: Any, low: Any, close: Any, idx: int, is_buy: bool) -> Optional[bool]:
+    """HEADSUP_ICHIMOKU_FILTER for the heads-ups that have no GateResult (the Elliott stage): the Ichimoku test
+    on candle idx, from that candle's own history (BIAS_ICHIMOKU_* periods, the cloud the gates use). None when
+    the filter is off (nothing was checked), False when the cloud cannot be read (fail closed)."""
+    if str(cfg.HEADSUP_ICHIMOKU_FILTER) == "off":
+        return None
+    try:
+        n = len(close)
+        k = int(idx)
+        if k < 0 or k >= n:
+            return False
+        ich = calculate_ichimoku_numpy(
+            np.asarray(high[:k + 1], dtype=np.float64), np.asarray(low[:k + 1], dtype=np.float64),
+            np.asarray(close[:k + 1], dtype=np.float64),
+            cfg.BIAS_ICHIMOKU_CONVERSION_PERIODS, cfg.BIAS_ICHIMOKU_BASE_PERIODS,
+            cfg.BIAS_ICHIMOKU_SPANB_PERIODS, cfg.BIAS_ICHIMOKU_DISPLACEMENT,
+        )
+        return _headsup_ichi_state(
+            is_buy, close[k], ich["cloud_upper"][k], ich["cloud_lower"][k], ich["future_green"][k], ich["future_red"][k])
+    except Exception:
+        return False
+
+
+async def _headsup_ichi_allows(sdb: RedisStateStore, pair: str, side: str, ts: int, ok: Optional[bool],
+                               extra: Dict[str, Any], logger_pair: logging.Logger) -> bool:
+    """HEADSUP_ICHIMOKU_FILTER decision for one reversal heads-up that is about to be queued. ok None = not
+    checked (filter off). A failing heads-up is still sent in shadow (one candidate row says the filter would
+    have blocked it) and dropped in live (candidate row headsup_ichimoku_block). Returns True = go on."""
+    mode = str(cfg.HEADSUP_ICHIMOKU_FILTER)
+    if mode == "off" or ok is None:
+        return True
+    extra["ichi_ok"] = bool(ok)
+    if ok:
+        return True
+    if mode == "shadow":
+        await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts), "headsup_ichimoku_shadow", extra)
+        return True
+    logger_pair.info(f"[{pair}] reversal {side.upper()} heads-up not sent: HEADSUP_ICHIMOKU_FILTER "
+                     f"(close not {'above the cloud with a green' if side == 'buy' else 'below the cloud with a red'} future cloud)")
+    await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts), "headsup_ichimoku_block", extra)
+    return False
+
+
 async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger, raw_alerts: Optional[List[Tuple[str, str, str]]] = None) -> int:
     """Early heads-up on the close of a TURN candle while a reversal setup (Strong Reversal, Fib Pivot
     Reversal, Order Block Reversal) is present on it (see _reversal_trigger_at and the 'rev_trigger_*'
@@ -3180,6 +3237,16 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
             "div": divergence_fields_from_info(_dv_info, _keys[0]),
             "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr)),
         }
+        _ichi_ok: Optional[bool] = None
+        if cfg.HEADSUP_ICHIMOKU_FILTER != "off":
+            try:
+                _gi, _k = gr.gate_indicators, int(gr.i15)
+                _ichi_ok = _headsup_ichi_state(
+                    side == "buy", gr.close_curr, _gi["ichimoku_cloud_upper"][_k], _gi["ichimoku_cloud_lower"][_k],
+                    _gi["ichimoku_future_green"][_k], _gi["ichimoku_future_red"][_k])
+            except Exception:
+                _ichi_ok = False
+            _extra["ichi_ok"] = _ichi_ok
         if mode == "shadow":
             _extra["div_off"] = _dv_off
             await sdb.log_candidate_event(gr.pair_name, "reversal_trigger", side, int(gr.ts_curr),
@@ -3197,6 +3264,8 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                 await sdb.log_candidate_event(gr.pair_name, "reversal_trigger", side, int(gr.ts_curr),
                                               "reversal_trigger_suppressed_open_trade", _extra)
                 continue
+        if not await _headsup_ichi_allows(sdb, gr.pair_name, side, int(gr.ts_curr), _ichi_ok, _extra, logger_pair):
+            continue
         if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
             break      # no claim taken, so the heads-up is offered again next run (while it is the newest candle)
         dedup_key = f"revtrig_{side}_{info.get('ts')}"
@@ -3246,7 +3315,8 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
 
 async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: str, ts: int,
         level: Any, stop: Any, price: Any, what: str, div_line: Optional[str], div_off: Optional[str],
-        extra: Dict[str, Any], logger_pair: logging.Logger) -> bool:
+        extra: Dict[str, Any], logger_pair: logging.Logger,
+        ichi: Optional[bool] = None) -> bool:
     """Reversal heads-up for a signal of the SMC or Elliott stage (SMC Order Block reversal, Elliott ABC)
     whose ONLY missing condition on its candle is the shared trend gate (the gate that holds the
     regular alert back). Same rules and the same message as send_reversal_trigger (REVERSAL_TRIGGER_MODE,
@@ -3262,6 +3332,8 @@ async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: st
             return False
     _extra = dict(extra)
     _extra.update({"level": float(level), "stop_level": float(stop)})
+    if ichi is not None:
+        _extra["ichi_ok"] = bool(ichi)      # HEADSUP_ICHIMOKU_FILTER test on this candle (None = filter off / not checked)
     if mode == "shadow":
         _extra["div_off"] = div_off
         await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts), "reversal_trigger_shadow", _extra)
@@ -3278,6 +3350,8 @@ async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: st
             await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts),
                                           "reversal_trigger_suppressed_open_trade", _extra)
             return False
+    if not await _headsup_ichi_allows(sdb, pair, side, int(ts), ichi, _extra, logger_pair):
+        return False
     if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
         return False
     dedup_key = f"revtrig_{side}_{int(ts)}"

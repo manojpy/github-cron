@@ -447,6 +447,7 @@ class BotConfig(BaseModel):
     REVTRIG_MIN_LEG_ATR: float = Field(default=3.0, ge=0.5, le=20.0, description="The fall from that top to the low must be at least this many ATR_SHORT, so a small wiggle is not a reversal.")
     REVTRIG_MIN_LEG_BARS: int = Field(default=3, ge=1, le=20, description="Fewest candles between the top and the low of the move.")
     REVTRIG_MAX_BARS_FROM_LOW: int = Field(default=2, ge=0, le=6, description="The low must be the turn candle itself or at most this many candles before it, so the heads-up is the FIRST turn candle.")
+    HEADSUP_ICHIMOKU_FILTER: str = Field(default="off", pattern="^(off|shadow|live)$", description="Ichimoku cloud filter for the EARLY REVERSAL heads-ups (Strong / Fib / Order Block reversal heads-up, Elliott Wave 3 / 5 pullback reversal-candle heads-up, Elliott ABC heads-up). BUY needs the heads-up candle close ABOVE the 15m Ichimoku cloud and the future cloud green (Span A >= Span B); SELL needs the close BELOW the cloud and the future cloud red (Span A <= Span B). Same cloud and periods as ENABLE_ICHIMOKU_COMMON_FILTER (BIAS_ICHIMOKU_*), but this switch is independent of it and needs ICHIMOKU_CLOUD_ENABLED. Fails closed when the cloud is not ready. off = no filter. shadow = the heads-up is still sent, and a candidate row (headsup_ichimoku_shadow) records each one the filter would have blocked. live = a heads-up that fails the test is not sent (candidate row headsup_ichimoku_block). Pullback-trigger and hidden-divergence heads-ups are not affected")
     REVERSAL_PB_FIRST_MODE: str = Field(default="off", pattern="^(off|live)$", description="off = the Strong / Fib / Order Block reversal alerts fire on the reversal candle itself, as before. live = pullback-first: the alert waits. The reversal candle must be a TURN candle (a considerable fall into it, see REVTRIG_*; heads-up via REVERSAL_TRIGGER_MODE), and the real alert fires only when a later candle, within REVERSAL_PB_CONFIRM_BARS candles, is green (red for SELL) and breaks that candle's high (low) with the usual gate and wick test passing on the breaking candle. The old same-candle alert is not sent; it is shadow-tracked as pb_first_wait. Set REVERSAL_TRIGGER_MODE to live to receive the heads-ups")
     REVERSAL_PB_CONFIRM_BARS: int = Field(default=2, ge=1, le=4, description="Pullback-first reversals: the breaking candle must come at most this many candles after the reversal (turn) candle")
     REVERSAL_PB_BREAK_BY: str = Field(default="close", pattern="^(close|high)$", description="Pullback-first reversals: close = the breaking candle must CLOSE beyond the turn candle's high (low for SELL); high = its high / low beyond it is enough")
@@ -1130,6 +1131,11 @@ class BotConfig(BaseModel):
             warnings.append(
                 "ENABLE_ICHIMOKU_COMMON_FILTER is True but ICHIMOKU_CLOUD_ENABLED is False — "
                 "the Ichimoku common filter will have no effect"
+            )
+        if self.HEADSUP_ICHIMOKU_FILTER != "off" and not self.ICHIMOKU_CLOUD_ENABLED:
+            warnings.append(
+                f"HEADSUP_ICHIMOKU_FILTER={self.HEADSUP_ICHIMOKU_FILTER} but ICHIMOKU_CLOUD_ENABLED is False — "
+                "the filter cannot read the cloud and will treat every heads-up as failing"
             )
         if self.ENABLE_GAUSSIAN_45M_COMMON_FILTER and self.GAUSSIAN_45M_MIN_BARS > self.GAUSSIAN_45M_MAX_BARS:
             errors.append(

@@ -67,7 +67,7 @@ from alerts import (
     DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
     escape_markdown_v2, format_cloud_votes, queue_failed_alert, divergence_block_reason,
     divergence_contexts, divergence_message_line, divergence_trade_fields, merge_into_confluence,
-    send_stage_message, queue_stage_reversal_trigger,
+    send_stage_message, queue_stage_reversal_trigger, headsup_ichimoku_from_series,
 )
 from bot_config import cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
@@ -784,13 +784,16 @@ async def _pbf_headsups(scanned, params, parsed_cache, sdb, log) -> None:
         for n in ((res.diagnostics.get("pb_wait") or []) if res is not None else []):
             try:
                 pd_15m = (parsed_cache.get(pair) or (None, None, None))[0]
-                price = float(pd_15m.close[int(np.searchsorted(pd_15m.ts, int(n["ts"])))]) if pd_15m is not None else float(n["level"])
+                _ix = int(np.searchsorted(pd_15m.ts, int(n["ts"]))) if pd_15m is not None else -1
+                price = float(pd_15m.close[_ix]) if pd_15m is not None else float(n["level"])
+                _ichi = (headsup_ichimoku_from_series(pd_15m.high, pd_15m.low, pd_15m.close, _ix, str(n["direction"]) == "buy")
+                         if pd_15m is not None else None)
                 await queue_stage_reversal_trigger(
                     sdb, pair, str(n["direction"]), int(n["ts"]), float(n["level"]), float(n["stop_level"]), price,
                     f"Elliott {'Wave 3' if n['family'] == 'wave3' else 'Wave 5'} pullback reversal candle ({str(n['direction']).upper()})",
                     None, None,
                     {"families": [f"elliott_{n['family']}"], "kind": "elliott_pb_first", "pb_first": True,
-                     "depth_atr": float(n["depth_atr"])}, log)
+                     "depth_atr": float(n["depth_atr"])}, log, ichi=_ichi)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -817,12 +820,13 @@ async def _reversal_headsups(all_c, parsed_cache, params, sdb, log) -> None:
                 continue
             hi, lo = float(pd_15m.high[idx]), float(pd_15m.low[idx])
             buy = s.direction == "buy"
+            _ichi = headsup_ichimoku_from_series(pd_15m.high, pd_15m.low, pd_15m.close, idx, buy)
             await queue_stage_reversal_trigger(
                 sdb, pair, s.direction, int(s.signal_ts), hi if buy else lo, lo if buy else hi, float(pd_15m.close[idx]),
                 f"Elliott ABC correction complete ({s.direction.upper()})", s.features.get("elliott_div_line"),
                 "divergence_reversal_off" if s.features.get("elliott_div_block") == "divergence_reversal_off" else None,
                 {"families": ["elliott_abc"], "kind": "elliott_setup", "score": float(s.score),
-                 "gate": str(s.reason)}, log)
+                 "gate": str(s.reason)}, log, ichi=_ichi)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
