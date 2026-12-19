@@ -145,10 +145,10 @@ def test_price_precision_for_low_priced_pairs():
 def _msg(**over):
     kw = dict(
         pair="LABUSD", direction="sell", price=0.0462, ts=1790826300, score=24, total=27,
-        items=[("🟣▼ VWAP Cross", ""), ("🌊🔴 Dynamic Flow Cross SELL", "")],
-        keys=["vwap_down", "dynamic_flow_cross_sell"],
-        tq_by_key={"vwap_down": tq(ev=0.04),
-                   "dynamic_flow_cross_sell": tq(ev=-0.16, plan=(1.18, 1.27, 2.34, 0.0, 42))},
+        items=[("🟣▼ PPO Signal DOWN", ""), ("🟠🔴 Gaussian Cross SELL", "")],
+        keys=["ppo_signal_down", "gaussian_cross_sell"],
+        tq_by_key={"ppo_signal_down": tq(ev=0.04),
+                   "gaussian_cross_sell": tq(ev=-0.16, plan=(1.18, 1.27, 2.34, 0.0, 42))},
         votes=GOOD_VOTES, required=21, bias_context=DOWN, logger_pair=LOG,
     )
     kw.update(over)
@@ -159,10 +159,9 @@ def test_message_shape_header_conviction_and_no_votes():
     m = _msg().split("\n")
     assert m[0] == "🟣▼ LABUSD — SELL | $0.0462 - (24/27) 89%"
     assert m[1].startswith("🎯 Conviction ") and m[1].endswith("| ⛔ AVOID")
-    assert m[2] == "VWAP Cross, Dynamic Flow Cross SELL"
+    assert m[2] == "PPO Signal DOWN, Gaussian Cross SELL"
     assert [x.split(" ")[0] for x in m[3:8]] == ["🧠", "📊", "💡", "⚠️", "🛡"]
     assert "Votes" not in "\n".join(m)
-
 
 def test_mixed_direction_pair_flags_conflict_and_only_lists_matching_side():
     m = _msg(direction="buy",
@@ -170,23 +169,20 @@ def test_mixed_direction_pair_flags_conflict_and_only_lists_matching_side():
              keys=["strong_reversal_buy", "fib_reversal_sell"], tq_by_key={})
     assert "Fib Pivot" not in m.split("\n")[2] and "opposing signal" in m
 
-
 def test_bad_tq_degrades_instead_of_raising():
-    m = _msg(tq_by_key={"vwap_down": {"net_ev": "abc", "trade_plan": {"n": 3}}})
+    m = _msg(tq_by_key={"ppo_signal_down": {"net_ev": "abc", "trade_plan": {"n": 3}}})
     assert m.startswith("🟣▼ LABUSD") and "🎯 Conviction n/a" in m
-
 
 def test_formatter_failure_falls_back_to_plain_body(monkeypatch):
     monkeypatch.setattr(A, "advise_pair",
                         lambda **k: (_ for _ in ()).throw(RuntimeError("boom")))
     m = _msg()
-    assert "LABUSD" in m and "VWAP Cross" in m and "Conviction" not in m
-
+    assert "LABUSD" in m and "PPO Signal DOWN" in m and "Conviction" not in m
 
 def test_markdown_v2_special_chars_are_escaped():
     raw = A.build_pair_msg_and_verdict(**{**dict(
         pair="LABUSD", direction="sell", price=0.0462, ts=1790826300, score=24, total=27,
-        items=[("🟣▼ VWAP Cross", "")], keys=["vwap_down"], tq_by_key={"vwap_down": tq()},
+        items=[("🟣▼ PPO Signal DOWN", "")], keys=["ppo_signal_down"], tq_by_key={"ppo_signal_down": tq()},
         votes=GOOD_VOTES, required=21, bias_context=DOWN, logger_pair=LOG)})[0]
     for ch in "().-+|":
         assert raw.count(ch) == raw.count("\\" + ch), ch
@@ -303,7 +299,7 @@ class _Sdb:
 def _p(pair, direction, score, total, verdict=None):
     return AlertPayload(pair_name=pair, direction=direction, score=score, total=total,
                         msg_body=f"BODY-{pair}", dedup_keys=["k"], state_changes=[],
-                        budget_count=1, ts=1_790_826_300, alert_keys=["vwap_up"],
+                        budget_count=1, ts=1_790_826_300, alert_keys=["ppo_signal_up"],
                         verdict=verdict)
 
 
@@ -433,10 +429,10 @@ def test_playbook_veto_mixed_keys_on_one_pair(monkeypatch):
     monkeypatch.setattr(cfg, "ALERT_VETO_MODE", "live", raising=False)
     calls = []
     kept = [k for k, pb in (("pivot_up_R1", {"restrict": "AVOID"}),
-                            ("vwap_up", None),
+                            ("ppo_signal_up", None),
                             ("choch_buy", {"restrict": "AVOID"}))
             if not _veto_call(k, pb, calls)]
-    assert kept == ["vwap_up"]
+    assert kept == ["ppo_signal_up"]
     assert [c[1] for c in calls] == [["pivot_up_R1"], ["choch_buy"]]
 
 def test_no_basket_note_below_threshold_or_for_watch():
@@ -1321,20 +1317,19 @@ def test_exhaustion_scope_helpers_and_toggles(monkeypatch):
     # warning line: only at/above the show threshold, never when the filter is off
     monkeypatch.setattr(cfg, "EXHAUSTION_MODE", "shadow", raising=False)
     monkeypatch.setattr(cfg, "EXHAUSTION_SHOW_MIN_SCORE", 3, raising=False)
-    assert "Late-trend risk 4/6" in A.exhaustion_message_line(ctx, "buy", ["vwap_up"])
-    assert A.exhaustion_message_line(_ex_ctx(score=2), "buy", ["vwap_up"]) is None
+    assert "Late-trend risk 4/6" in A.exhaustion_message_line(ctx, "buy", ["ppo_signal_up"])
+    assert A.exhaustion_message_line(_ex_ctx(score=2), "buy", ["ppo_signal_up"]) is None
     monkeypatch.setattr(cfg, "EXHAUSTION_MODE", "off", raising=False)
-    assert A.exhaustion_message_line(ctx, "buy", ["vwap_up"]) is None
+    assert A.exhaustion_message_line(ctx, "buy", ["ppo_signal_up"]) is None
     # info handed to the verdict advisor follows both toggles
     monkeypatch.setattr(cfg, "EXHAUSTION_MODE", "shadow", raising=False)
     monkeypatch.setattr(cfg, "EXHAUSTION_VERDICT_MODE", "live", raising=False)
-    assert A.exhaustion_info_for_verdict(ctx, "buy", ["vwap_up"]) is ctx["exhaustion_info_buy"]
+    assert A.exhaustion_info_for_verdict(ctx, "buy", ["ppo_signal_up"]) is ctx["exhaustion_info_buy"]
     monkeypatch.setattr(cfg, "EXHAUSTION_VERDICT_MODE", "off", raising=False)
-    assert A.exhaustion_info_for_verdict(ctx, "buy", ["vwap_up"]) is None
+    assert A.exhaustion_info_for_verdict(ctx, "buy", ["ppo_signal_up"]) is None
     monkeypatch.setattr(cfg, "EXHAUSTION_VERDICT_MODE", "live", raising=False)
     monkeypatch.setattr(cfg, "EXHAUSTION_MODE", "off", raising=False)
-    assert A.exhaustion_info_for_verdict(ctx, "buy", ["vwap_up"]) is None
-
+    assert A.exhaustion_info_for_verdict(ctx, "buy", ["ppo_signal_up"]) is None
 
 def test_exhaustion_verdict_overlay_live_shadow_off():
     strong = {"net_ev": 0.30, "verdict": "ACTIONABLE", "evidence_state": "ACTIONABLE",
@@ -1391,13 +1386,13 @@ def test_exhaustion_veto_decision_and_shadow_recording(monkeypatch):
     monkeypatch.setattr(cfg, "EXHAUSTION_SCOPE", "all", raising=False)
     monkeypatch.setattr(cfg, "EXHAUSTION_EXCLUDE_KEYS", ["tl_break_buy"], raising=False)
     monkeypatch.setattr(cfg, "EXHAUSTION_MODE", "shadow", raising=False)
-    assert A.exhaustion_vetoes(ctx, "vwap_up") is False                 # shadow never vetoes
+    assert A.exhaustion_vetoes(ctx, "ppo_signal_up") is False                 # shadow never vetoes
     monkeypatch.setattr(cfg, "EXHAUSTION_MODE", "live", raising=False)
-    assert A.exhaustion_vetoes(ctx, "vwap_up") is True                  # live, covered, BUY side vetoed
-    assert A.exhaustion_vetoes(ctx, "vwap_down") is False               # SELL side has no veto
+    assert A.exhaustion_vetoes(ctx, "ppo_signal_up") is True                  # live, covered, BUY side vetoed
+    assert A.exhaustion_vetoes(ctx, "ppo_signal_down") is False               # SELL side has no veto
     assert A.exhaustion_vetoes(ctx, "tl_break_buy") is False            # excluded key
     monkeypatch.setattr(cfg, "EXHAUSTION_SCOPE", "hosts", raising=False)
-    assert A.exhaustion_vetoes(ctx, "vwap_up") is False                 # not a host alert
+    assert A.exhaustion_vetoes(ctx, "ppo_signal_up") is False                 # not a host alert
     assert A.exhaustion_vetoes(ctx, "strong_reversal_buy") is True
     # the vetoed alert is shadow-tracked with its reason and the exhaustion snapshot
     seen = []

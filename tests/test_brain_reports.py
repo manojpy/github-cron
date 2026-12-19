@@ -57,11 +57,11 @@ def _rows__brain_report_v2(spec, days=2.5, seed=3, positive=()):
             })
     return [x for x in (_parse_jsonl_row(r) for r in raws) if x]
 
-
-_SPEC = [("choch_sell", "sell", 40), ("dynamic_flow_cross_buy", "buy", 25),
-         ("vwap_down", "sell", 16), ("fib_reversal_buy", "buy", 9)]
+_SPEC = [("choch_sell", "sell", 40), ("gaussian_cross_buy", "buy", 25),
+         ("ppo_signal_down", "sell", 16), ("fib_reversal_buy", "buy", 9)]
 _BLOCKED = {"actionable": False, "data_quality": True, "oos_prediction": False,
             "profitability": False, "stability": False, "risk": False, "execution": True}
+
 _OPEN = {k: True for k in _BLOCKED}
 
 def _report(rows, gate=_BLOCKED, net_ev=-0.38, days_override=None, patch=None, ai_extra=None):
@@ -202,7 +202,7 @@ def test_telegram_markdownv2_is_valid():
                     assert i > 0 and prose[i - 1] == "\\", f"unescaped {ch!r} near {prose[max(0, i-20):i+5]!r}"
 
 def test_validated_mode_shows_verdict_and_approved_block():
-    spec = [("ppo_signal_up", "buy", 80), ("vwap_down", "sell", 40), ("choch_sell", "sell", 40)]
+    spec = [("ppo_signal_up", "buy", 80), ("ppo_signal_down", "sell", 40), ("choch_sell", "sell", 40)]
     rows = _rows__brain_report_v2(spec, days=45, positive=("ppo_signal_up",))
     patch = [{"path": "CONFLUENCE_MIN_ABS_SCORE", "current": 21, "suggested": 22, "reason": "x"}]
     text = _plain(_report(rows, gate=_OPEN, net_ev=0.6, days_override=45, patch=patch))
