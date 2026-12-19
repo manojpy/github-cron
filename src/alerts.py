@@ -5257,7 +5257,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
 
                 if failing_rate is None:
                     # Passed both gates — keep it.
-                    # ─�� Trade-quality label (advisory; hard-blocks only when ENABLE_QUALITY_HARD_BLOCK) ─
+                    # ─ Trade-quality label (advisory; hard-blocks only when ENABLE_QUALITY_HARD_BLOCK) ─
                     if brain_engine and alert_total and alert_total > 0 and alert_score is not None:
                         hyp_ctx: Optional[Dict[str, Any]] = None
                         live_context: Optional[Dict[str, Any]] = None   # reset per alert so a failure below cannot reuse the previous alert's context
@@ -6259,7 +6259,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
 
         # ════════════════════════════════════════════════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
-        # ══════════════════════════════════════════════════��═════════
+        # ═══════════════════════════════════════════════════════════
         async def _refund_alert_budget(n: int) -> None:
             """Undo the optimistic budget reservation when a send does not go out."""
             if n > 0 and alerts_sent_ref is not None and alerts_sent_lock is not None:
