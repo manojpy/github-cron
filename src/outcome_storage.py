@@ -65,6 +65,20 @@ def _today_file(subdir: str) -> str:
     d = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return os.path.join(_OUTCOME_DIR, subdir, f"{d}.jsonl")
 
+def _line_boundary(path: str) -> str:
+    """"\n" when `path` exists, is non-empty and does not end with a newline (a run killed
+    mid-write left a torn last line), else "". Prepended to the next append so the new rows
+    start on their own line instead of being glued to the torn one."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                return ""
+            f.seek(-1, os.SEEK_END)
+            return "" if f.read(1) == b"\n" else "\n"
+    except OSError:
+        return ""
+
 def _stamp_schema(record: Dict[str, Any]) -> Dict[str, Any]:
     """Return a shallow copy of `record` with schema_version set.
 
@@ -86,7 +100,7 @@ def append_outcome_batch(records: List[Dict[str, Any]], shadow: bool = False) ->
     path = _today_file(subdir)
     lock = _get_lock(subdir)
     with lock:
-        payload = "".join(json.dumps(_stamp_schema(r), default=str) + "\n" for r in records)
+        payload = _line_boundary(path) + "".join(json.dumps(_stamp_schema(r), default=str) + "\n" for r in records)
         with open(path, "a", encoding="utf-8") as f:
             f.write(payload)
             f.flush()
@@ -106,7 +120,7 @@ def append_candidate_batch(records: List[Dict[str, Any]]) -> bool:
         os.makedirs(os.path.join(_OUTCOME_DIR, "candidates"), exist_ok=True)
         path = _today_file("candidates")
         with _get_lock("candidates"):
-            payload = "".join(json.dumps(_stamp_schema(r), default=str) + "\n" for r in records)
+            payload = _line_boundary(path) + "".join(json.dumps(_stamp_schema(r), default=str) + "\n" for r in records)
             with open(path, "a", encoding="utf-8") as f:
                 f.write(payload)
                 f.flush()

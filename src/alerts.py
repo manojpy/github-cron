@@ -2460,18 +2460,6 @@ def exhaustion_message_line(context: Dict[str, Any], direction: str, keys: List[
     return (f"⏳ Late-trend risk {info['score']}/6 ({', '.join(info.get('reasons', []))}) | "
             f"{info['ext_atr']:.1f} ATR from EMA{cfg.EXHAUSTION_BASELINE_EMA}, {info['legs']} swing legs")
 
-_DIV_STATE: Dict[str, Tuple[int, Dict[str, Dict[str, Any]]]] = {}   # pair -> (candle ts, {"buy": info, "sell": info}); this run only
-
-def div_state_for(pair: str, ts: int, direction: str) -> Optional[Dict[str, Any]]:
-    """The divergence-led pullback info `_eval_alerts` computed for this pair and closed candle, or
-    None (rule off, pair not evaluated, older candle, data missing): the caller must not veto."""
-    if cfg.DIV_VETO_MODE == "off":
-        return None
-    hit = _DIV_STATE.get(pair)
-    if not hit or int(hit[0]) != int(ts):
-        return None
-    return (hit[1] or {}).get("buy" if str(direction).lower() == "buy" else "sell") or None
-
 def _div_applies(alert_key: str) -> bool:
     """With-trend (continuation) alerts: everything except DIV_VETO_EXCLUDE_KEYS (the reversal family)."""
     return alert_key not in cfg.DIV_VETO_EXCLUDE_KEYS
@@ -4048,8 +4036,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     context[f"exhaustion_veto_{_side}"] = bool(_ex_info.get("veto"))
             except Exception as _ex_err:
                 logger_pair.warning(f"[{pair_name}] exhaustion score failed: {_ex_err}", exc_info=cfg.DEBUG_MODE)
+
         context["div_info_buy"] = context["div_info_sell"] = {}
-        _DIV_STATE.pop(pair_name, None)
         if (cfg.DIV_VETO_MODE != "off" or cfg.DIV_REVERSAL_MODE != "off") and gr.atr_short_arr is not None:
             try:
                 _dv_ppohist = np.asarray(ppo, dtype=float) - np.asarray(ppo_signal, dtype=float)
@@ -4059,7 +4047,6 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         gr.atr_short_arr, _dv_ppohist, smooth_rsi, i15, _is_buy, cfg, data_15m.volume,
                         _div_momentum(data_15m.high, data_15m.low, data_15m.close),
                     )
-                _DIV_STATE[pair_name] = (int(gr.ts_curr), {"buy": context["div_info_buy"], "sell": context["div_info_sell"]})
             except Exception as _dv_err:
                 logger_pair.warning(f"[{pair_name}] divergence state failed: {_dv_err}", exc_info=cfg.DEBUG_MODE)
         context["hid_info_buy"] = context["hid_info_sell"] = {}
@@ -6112,7 +6099,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     }, None
                 elif reconfirmed is False:
                     logger_pair.warning(
-                        f"[{pair_name}] 🔁 Confirmed repaint in send-queue window — "
+                        f"[{pair_name}] 🔁 Confirmed repaint in send-queue window �� "
                         f"alert suppressed, dedup claim released (nothing was sent)"
                     )
                     DEDUP_STATS["kept_repaint"] += 1

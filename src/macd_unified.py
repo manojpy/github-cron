@@ -1219,11 +1219,10 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     for pair_name, symbol in valid_tasks:
         candles = all_candles.get(symbol, {})
         prepared_tasks.append((pair_name, symbol, candles))
-
-        pd_15m = parse_candles_to_numpy(candles.get("15"))
-        pd_5m = parse_candles_to_numpy(candles.get("5"))
+        pd_15m = parse_candles_to_numpy(candles.get("15"), label=f"{pair_name} 15m")
+        pd_5m = parse_candles_to_numpy(candles.get("5"), label=f"{pair_name} 5m")
         pd_daily = (
-            parse_candles_to_numpy(candles.get("D"))
+            parse_candles_to_numpy(candles.get("D"), label=f"{pair_name} 1d")
             if (cfg.ENABLE_PIVOT or cfg.ENABLE_CPR) else None
         )
         parsed_cache[pair_name] = (pd_15m, pd_5m, pd_daily.as_dict() if pd_daily is not None else None)

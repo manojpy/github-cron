@@ -1139,8 +1139,9 @@ def detect_reversal_candle_pattern_with_context(data_15m: "PriceData", i: int) -
         prior_leg_direction,
     )
 
-def parse_candles_to_numpy(result: Optional[Dict[str, Any]]) -> Optional[PriceData]:
-    try:   
+def parse_candles_to_numpy(result: Optional[Dict[str, Any]], label: str = "") -> Optional[PriceData]:
+    _tag = f" [{label}]" if label else ""
+    try:
         if not result or not isinstance(result, dict):
             logger.warning("parse_candles_to_numpy: result is None or not dict")
             return None
@@ -1225,7 +1226,7 @@ def parse_candles_to_numpy(result: Optional[Dict[str, Any]]) -> Optional[PriceDa
 
         if volume_error_count > 0:
             logger.error(
-                f"parse_candles_to_numpy: Found {volume_error_count} invalid volume value(s) out of {n} "
+                f"parse_candles_to_numpy{_tag}: Found {volume_error_count} invalid volume value(s) out of {n} "
                 f"({volume_error_count / n * 100:.1f}%)"
             )
             vol_error_indices = np.where(volume_error_mask)[0]
@@ -1256,9 +1257,9 @@ def parse_candles_to_numpy(result: Optional[Dict[str, Any]]) -> Optional[PriceDa
         deviation_count = np.sum(deviation_mask)
  
         if deviation_count > 0:
-            dev_indices = np.where(deviation_mask)[0].tolist()
+            dev_indices = np.where(deviation_mask)[0].tolist()        
             logger.warning(
-                f"parse_candles_to_numpy: {deviation_count} candle(s) with "
+                f"parse_candles_to_numpy{_tag}: {deviation_count} candle(s) with "
                 f"close/price deviation > {Constants.HIGH_DEVIATION_THRESHOLD} "
                 f"| Indices: {dev_indices[:5]}"
             )
