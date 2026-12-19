@@ -455,6 +455,7 @@ class BotConfig(BaseModel):
     REVERSAL_PB_BREAK_BY: str = Field(default="close", pattern="^(close|high)$", description="Pullback-first reversals: close = the breaking candle must CLOSE beyond the turn candle's high (low for SELL); high = its high / low beyond it is enough")
     PBT_BREAK_BY: str = Field(default="close", pattern="^(close|high)$", description="How the trigger candle's level counts as broken: 'close' = the confirming candle CLOSES beyond the trigger candle's high (BUY) / low (SELL); 'high' = its high/low trades beyond it.")
     EARLY_REVERSAL_MODE: str = Field(default="off", pattern="^(off|shadow|live)$", description="Catch pullback reversals early. The normal gate needs the trend clouds, oscillators and Ichimoku to RE-ALIGN after a pullback, which happens many candles after the low. When a CONFIRMED pullback-continuation setup exists (ENABLE_PULLBACK_CONTINUATION states, trigger close above the pullback high) and the relaxed trend gate was ON within the last EARLY_REVERSAL_TREND_MEMORY_BARS candles, the host alerts may fire without waiting for that re-alignment. off = nothing changes; shadow = such alerts are NEVER sent, they are shadow-tracked as early_reversal so the Brain can measure them; live = they are delivered through the normal pipeline (confluence gate, veto, caps all still apply).")
+    EARLY_REVERSAL_ICHIMOKU: bool = Field(default=False, description="Early-reversal path only (EARLY_REVERSAL_MODE shadow / live): also require the Ichimoku cloud test on the CURRENT candle before the early path may open. BUY needs the close ABOVE the 15m cloud and the future cloud green (Span A >= Span B); SELL needs the close BELOW the cloud and the future cloud red (Span A <= Span B). Without it the early path only needs the relaxed gate (which contains the Ichimoku test when ENABLE_ICHIMOKU_COMMON_FILTER is on) to have held on ONE of the last EARLY_REVERSAL_TREND_MEMORY_BARS candles, so the current close may still be on the wrong side of the cloud. Applies to every legacy alert that can fire through the early path (Order Block, Strong and Fib reversal, CHoCH and the like). Same cloud and BIAS_ICHIMOKU_* periods as the gates; fails closed when the cloud is not ready. Needs ICHIMOKU_CLOUD_ENABLED")
     EARLY_REVERSAL_TREND_MEMORY_BARS: int = Field(default=24, ge=4, le=96, description="How many closed 15m candles back (including the current one) the relaxed trend gate must have been ON for a pullback to count as a pullback inside a trend (24 = 6 hours). Used by EARLY_REVERSAL_MODE.")
     ENABLE_ELLIOTT_WAVE: bool = Field(default=False, description="Master switch for the independent Elliott Wave module (Wave 3 / Wave 5 / ABC). It never changes any legacy alert condition; False = module fully off")
     ELLIOTT_WAVE_TELEGRAM_ENABLED: bool = Field(default=True, description="Send qualified Elliott Wave alerts to Telegram (own per-run cap, own dedup). False = detect and record only")
@@ -1012,8 +1013,14 @@ class BotConfig(BaseModel):
                 "ENABLE_ICHIMOKU_COMMON_FILTER is True but ICHIMOKU_CLOUD_ENABLED is False — "
                 "the Ichimoku common filter will have no effect"
             )
+        if self.EARLY_REVERSAL_ICHIMOKU and not self.ICHIMOKU_CLOUD_ENABLED:
+            warnings.append(
+                "EARLY_REVERSAL_ICHIMOKU is on but ICHIMOKU_CLOUD_ENABLED is False — "
+                "the early path cannot read the cloud and will never open"
+            )
         if self.HEADSUP_ICHIMOKU_FILTER != "off" and not self.ICHIMOKU_CLOUD_ENABLED:
             warnings.append(
+
                 f"HEADSUP_ICHIMOKU_FILTER={self.HEADSUP_ICHIMOKU_FILTER} but ICHIMOKU_CLOUD_ENABLED is False — "
                 "the filter cannot read the cloud and will treat every heads-up as failing"
             )

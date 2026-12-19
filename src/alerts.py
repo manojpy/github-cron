@@ -3659,7 +3659,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         # EARLY_REVERSAL_MODE: a CONFIRMED pullback-continuation setup (trigger candle closed above the
         # pullback high) inside a trend whose relaxed gate was ON within the last
         # EARLY_REVERSAL_TREND_MEMORY_BARS candles lets the reversal alerts fire without waiting for the
-        # clouds / oscillators / Ichimoku to re-align. Only used where the normal relaxed gate is closed.
+        # clouds / oscillators / Ichimoku to re-align (unless EARLY_REVERSAL_ICHIMOKU asks for the cloud test on
+        # this candle). Only used where the normal relaxed gate is closed.
         buy_early_ok = sell_early_ok = False
         if cfg.EARLY_REVERSAL_MODE != "off" and gr.atr_short_arr is not None:
             try:
@@ -3670,6 +3671,17 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 ):
                     if _er_relaxed or not _er_trend:
                         continue
+                    if cfg.EARLY_REVERSAL_ICHIMOKU:
+                        # Cloud test on THIS candle (the relaxed-gate memory above only needs one earlier candle).
+                        try:
+                            _er_gi = gr.gate_indicators
+                            if not _headsup_ichi_state(
+                                    _er_buy, gr.close_curr, _er_gi["ichimoku_cloud_upper"][i15],
+                                    _er_gi["ichimoku_cloud_lower"][i15], _er_gi["ichimoku_future_green"][i15],
+                                    _er_gi["ichimoku_future_red"][i15]):
+                                continue
+                        except Exception:
+                            continue
                     _er_state, _ = _pullback_continuation_state(
                         data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
                         gr.atr_short_arr, _er_ppohist, smooth_rsi, i15, _er_buy, True, cfg,
