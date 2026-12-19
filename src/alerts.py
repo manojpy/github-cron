@@ -64,7 +64,7 @@ from fetcher import (
 )
 from state import RedisStateStore, TokenBucket, _rc, candidate_snapshot
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_lines, baseline_proof_ok
-from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check
+from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto
 import threshold_engine as engine
 from ema21_alerts import detect_signals as _detect_line_retests, enabled_lines as _enabled_retest_lines, Ema21Signal
 
