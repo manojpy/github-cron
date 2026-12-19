@@ -6112,7 +6112,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     }, None
                 elif reconfirmed is False:
                     logger_pair.warning(
-                        f"[{pair_name}] 🔁 Confirmed repaint in send-queue window — "
+                        f"[{pair_name}] 🔁 Confirmed repaint in send-queue window �� "
                         f"alert suppressed, dedup claim released (nothing was sent)"
                     )
                     DEDUP_STATS["kept_repaint"] += 1
@@ -6477,7 +6477,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     await _refund_alert_budget(len(alerts_to_send))
                 logger_pair.error(
                     f"Alert dispatch exception for {pair_name}: {e} | "
-                    f"State NOT marked ACTIVE, dedup key retained, budget refunded ��� "
+                    f"State NOT marked ACTIVE, dedup key retained, budget refunded — "
                     f"will not retry until window expires"
                 )
         if all_state_changes:
