@@ -533,7 +533,7 @@ jobs:
             DURATION=$(grep -oP "Duration:\s*\K[\d.]+(?=s)" <<< "$SUMMARY_LINE" | head -1 || echo "N/A")
             ALERTS=$(grep -oP "Alerts:\s*\K\d+" <<< "$SUMMARY_LINE" | head -1 || echo "0")
             # The line reads "Alerts: N (+a Elliott)": add the delivered Elliott alerts.
-            EXTRA=$(grep -oP "\+\K\d+(?= (Elliott|SMC|EMA21)\b)" <<< "$SUMMARY_LINE" | awk '{s+=$1} END{print s+0}')
+            EXTRA=$(grep -oP "\+\K\d+(?= Elliott\b)" <<< "$SUMMARY_LINE" | awk '{s+=$1} END{print s+0}')
             ALERTS=$(( ${ALERTS:-0} + ${EXTRA:-0} ))
             PAIRS=$(grep -oP "Pairs:\s*\K[\d/]+" <<< "$SUMMARY_LINE" | head -1 || echo "N/A")
             MEMORY=$(grep -oP "Memory:\s*\K\d+MB" <<< "$SUMMARY_LINE" | head -1 || echo "N/A")
