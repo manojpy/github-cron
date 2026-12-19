@@ -200,39 +200,6 @@ def validate_cloud_cross(close_prev: float, close_curr: float, cloud_upper_prev:
             return False, "No bearish cloud cross"
         return True, None
 
-def validate_vwap_cross(close_prev: float, close_curr: float, vwap_prev: float, vwap_curr: float, is_buy: bool, min_deviation: float = 0.001, max_deviation_pct: float = Constants.VWAP_MAX_DISTANCE_PCT) -> Tuple[bool, Optional[str]]:
-    vals = [close_prev, close_curr, vwap_prev, vwap_curr]
-    
-    if any(np.isnan(v) for v in vals):
-        return False, "NaN in inputs"
-    
-    if any(v <= 0 for v in vals):
-        return False, "Non-positive values"
-
-    if is_buy:
-        crossed = (close_prev <= vwap_prev) and (close_curr > vwap_curr)
-        if not crossed:
-            return False, "No bullish cross"
-        
-        sep = (close_curr - vwap_curr) / vwap_curr
-        if sep < min_deviation:
-            return False, f"Separation {sep*100:.3f}% < {min_deviation*100:.1f}%"
-        if sep * 100 > max_deviation_pct:
-            return False, f"Separation {sep*100:.3f}% > max {max_deviation_pct:.1f}% — likely bad candle"
-        return True, None
-    
-    else:
-        crossed = (close_prev >= vwap_prev) and (close_curr < vwap_curr)
-        if not crossed:
-            return False, "No bearish cross"
-        
-        sep = (vwap_curr - close_curr) / vwap_curr
-        if sep < min_deviation:
-            return False, f"Separation {sep*100:.3f}% < {min_deviation*100:.1f}%"
-        if sep * 100 > max_deviation_pct:
-            return False, f"Separation {sep*100:.3f}% > max {max_deviation_pct:.1f}% — likely bad candle"
-        return True, None
-
 def get_utc_date_key(timestamp: int) -> str:
     utc_dt = datetime.fromtimestamp(timestamp, tz=timezone.utc)
     return utc_dt.date().isoformat()
@@ -1075,37 +1042,10 @@ def calculate_gate_indicators_numpy(data_15m: Dict[str, np.ndarray], data_5m: Di
             results['cirrus_trend_up_5m'] = _cirrus['trend_up']
             results['cirrus_trend_dn_5m'] = _cirrus['trend_dn']
             results['cirrus_valid_5m'] = _cirrus['valid']
-            # Top / bottom of the two Cirrus lines (used by the Cirrus cross alert).
-            results['cirrus_top_5m'] = np.where(
-                _cirrus['valid'], np.maximum(_cirrus['filtx1'], _cirrus['filtx12']), np.nan)
-            results['cirrus_bot_5m'] = np.where(
-                _cirrus['valid'], np.minimum(_cirrus['filtx1'], _cirrus['filtx12']), np.nan)
         else:
             results['cirrus_trend_up_5m'] = np.zeros(len(close_5m), dtype=bool)
             results['cirrus_trend_dn_5m'] = np.zeros(len(close_5m), dtype=bool)
             results['cirrus_valid_5m'] = np.zeros(len(close_5m), dtype=bool)
-            results['cirrus_top_5m'] = np.full(len(close_5m), np.nan, dtype=np.float64)
-            results['cirrus_bot_5m'] = np.full(len(close_5m), np.nan, dtype=np.float64)
-
-        # ── Cirrus Cloud on 15m closes (only for the Cirrus cross alert when CIRRUS_CROSS_TF is 15m) ──
-        if cfg.CIRRUS_CLOUD_ENABLED and cfg.ENABLE_CIRRUS_CROSS_ALERT and cfg.CIRRUS_CROSS_TF == "15m":
-            _cirrus_15 = calculate_cirrus_cloud_numpy(
-                close_15m, cfg.CIRRUS_X1, cfg.CIRRUS_X2, cfg.CIRRUS_X3, cfg.CIRRUS_X4,
-                cfg.CIRRUS_MIN_GAP_PCT
-            )
-            results['cirrus_up_15'] = _cirrus_15['trend_up']
-            results['cirrus_dn_15'] = _cirrus_15['trend_dn']
-            results['cirrus_valid_15'] = _cirrus_15['valid']
-            results['cirrus_top_15'] = np.where(
-                _cirrus_15['valid'], np.maximum(_cirrus_15['filtx1'], _cirrus_15['filtx12']), np.nan)
-            results['cirrus_bot_15'] = np.where(
-                _cirrus_15['valid'], np.minimum(_cirrus_15['filtx1'], _cirrus_15['filtx12']), np.nan)
-        else:
-            results['cirrus_up_15'] = np.zeros(n_15m, dtype=bool)
-            results['cirrus_dn_15'] = np.zeros(n_15m, dtype=bool)
-            results['cirrus_valid_15'] = np.zeros(n_15m, dtype=bool)
-            results['cirrus_top_15'] = np.full(n_15m, np.nan, dtype=np.float64)
-            results['cirrus_bot_15'] = np.full(n_15m, np.nan, dtype=np.float64)
 
         # ── Dynamic Flow Ribbon (BigBeluga) — third cloud-group trend gate ──
         if cfg.DYNAMIC_FLOW_RIBBON_ENABLED:
@@ -1117,13 +1057,9 @@ def calculate_gate_indicators_numpy(data_15m: Dict[str, np.ndarray], data_5m: Di
             results['dynamic_flow_trend_15'] = np.full(n_15m, np.nan, dtype=np.float64)
             results['dynamic_flow_line_15'] = np.full(n_15m, np.nan, dtype=np.float64)
 
-        # ── 5m versions of Ichimoku + Dynamic Flow ────────────────────────────
-        # Ichimoku (cloud / TK / kijun) is controlled by ICHIMOKU_CROSS_ALERT_TF.
-        # Dynamic Flow is controlled by CROSS_ALERT_TF.
-        # They are independent so you can run Ichimoku on 15m while Dynamic Flow stays on 5m (or vice-versa).
+        # ── 5m version of Ichimoku (cloud / TK / kijun), controlled by ICHIMOKU_CROSS_ALERT_TF ──
         close_5m = data_5m["close"]
         n_5m = len(close_5m)
-
         _need_5m_ichimoku = (
             getattr(cfg, "ICHIMOKU_CROSS_ALERT_TF", "5m") == "5m"
             and (
@@ -1131,10 +1067,6 @@ def calculate_gate_indicators_numpy(data_15m: Dict[str, np.ndarray], data_5m: Di
                 or cfg.ENABLE_TK_CONVERSION_CROSS
                 or cfg.ENABLE_KIJUN_CROSS
             )
-        )
-        _need_5m_df = (
-            getattr(cfg, "CROSS_ALERT_TF", "5m") == "5m"
-            and cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT
         )
         if _need_5m_ichimoku:
             if cfg.ICHIMOKU_CLOUD_ENABLED or cfg.ENABLE_CLOUD_CROSS_ALERT:
@@ -1167,15 +1099,6 @@ def calculate_gate_indicators_numpy(data_15m: Dict[str, np.ndarray], data_5m: Di
             results['ichimoku_cloud_lower_5m'] = np.full(n_5m, np.nan, dtype=np.float64)
             results['ichimoku_conversion_line_5m'] = np.full(n_5m, np.nan, dtype=np.float64)
             results['ichimoku_base_line_5m'] = np.full(n_5m, np.nan, dtype=np.float64)
-
-        if _need_5m_df and (cfg.DYNAMIC_FLOW_RIBBON_ENABLED or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT):
-            results['dynamic_flow_trend_5m'], results['dynamic_flow_line_5m'] = calculate_dynamic_flow_ribbon_numpy(
-                data_5m["high"], data_5m["low"], close_5m,
-                cfg.DYNAMIC_FLOW_FACTOR, cfg.DYNAMIC_FLOW_BASIS_LENGTH, cfg.DYNAMIC_FLOW_DIST_LENGTH
-            )
-        else:
-            results['dynamic_flow_trend_5m'] = np.full(n_5m, np.nan, dtype=np.float64)
-            results['dynamic_flow_line_5m'] = np.full(n_5m, np.nan, dtype=np.float64)
 
         # ── 5m Momentum Oscillator (only for the Momentum cross alert on 5m) ──
         if (cfg.ENABLE_MOMENTUM_CROSS_ALERT and cfg.MOMENTUM_OSCILLATOR_ENABLED

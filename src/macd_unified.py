@@ -51,16 +51,15 @@ from alerts import (
     send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch, send_hidden_div_headsup,
     send_shadow_alert_notice,
 )
-from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key, is_smc_key
+from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key
 from elliott_alerts import run_elliott_scan
-from ema21_alerts import enabled_lines as ema21_enabled_lines, run_ema21_scan
 
 _pair_eval_counter = 0
 STALE_NOTICE_COOLDOWN_SEC = 7200   # repeat a stale-candle Telegram notice at most every 2h
 _CLUSTER_CACHE_MISS = object()
+
 LAST_CANDLE_OK_THIS_RUN: Dict[str, int] = {}
 ELLIOTT_RUN_STATS: Dict[str, int] = {}   # last run_elliott_scan() stats, read by run_once() for the RUN COMPLETE line
-EMA21_RUN_STATS: Dict[str, int] = {}     # last run_ema21_scan() stats, read by run_once() for the RUN COMPLETE line
 
 def build_candle_freshness(pairs: Sequence[str], merged: Dict[str, int], this_run: Dict[str, int], now: int, stale_after_sec: int) -> Dict[str, Any]:
     """Per-pair last-successful-candle block for the structured run summary."""
@@ -192,7 +191,9 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
 
     reversal_eligible = (
         (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
-         or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT or cfg.ENABLE_FIB_REVERSAL_ALERT
+         or cfg.ENABLE_FIB_REVERSAL_ALERT
+         or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
+         or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
          or cfg.ENABLE_HIDDEN_DIV_ALERT
          or cfg.ENABLE_TRENDLINE_ALERTS)
         and (gr.buy_trend_common_relaxed or gr.sell_trend_common_relaxed
@@ -1435,11 +1436,9 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             recent = await asyncio.to_thread(
                 load_recent_outcomes, hours=cfg.KILL_SWITCH_LOOKBACK_HOURS
             )
-            # Elliott and SMC/EMA21 run on their own switches and are quarantined from the
-            # legacy kill switch, so their losses can never pause the MACD alerts.
-            recent = [r for r in recent
-                      if not is_elliott_key(str(r.get("alert_key") or ""))
-                      and not is_smc_key(str(r.get("alert_key") or ""))]
+            # Elliott runs on its own switch and is quarantined from the legacy kill switch,
+            # so its losses can never pause the MACD alerts.
+            recent = [r for r in recent if not is_elliott_key(str(r.get("alert_key") or ""))]
             ks_state = engine.KillSwitch(
                 max_consecutive_losses=cfg.KILL_SWITCH_MAX_CONSECUTIVE_LOSSES,
                 max_drawdown_pct=cfg.KILL_SWITCH_MAX_DRAWDOWN_PCT,
@@ -1590,8 +1589,8 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         if sent:
             logger_main.info(f"🎯 Batch dispatch delivered {sent} alert(s)")
 
-    # Pullback WATCH / reversal heads-up entries go out AFTER the real alerts and the Elliott / SMC /
-    # EMA21 stages (they also queue heads-ups and can record trades), in one message: see below.
+    # Pullback WATCH / reversal heads-up entries go out AFTER the real alerts and the Elliott
+    # stage (it also queues heads-ups and can record trades), in one message: see below.
     pullback_sent = 0
 
     # A Recorded trade that hit target/stop is no longer an open position: free its
@@ -1611,7 +1610,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             if _freed:
                 logger_main.info(f"🔓 Heat gate: freed {_freed} closed position(s)")
 
-    # The "Trade updates" message is sent after the Elliott / SMC / EMA21 stages below, so every
+    # The "Trade updates" message is sent after the Elliott stage below, so every
     # alert of this candle comes first (and the stage alerts can join the one combined message).
     trade_close_sent = 0
 
@@ -1628,22 +1627,6 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         )
         ELLIOTT_RUN_STATS.clear()
         ELLIOTT_RUN_STATS.update(_ew_stats or {})
-
-    # 21 EMA breakout-retest alert: independent of every alert above (own claims, own message, shadow
-    # rows only, never touches the legacy gate, cooldown or one-trade slot). It reads the cloud votes
-    # the legacy gate stored for this candle, so it must run after the legacy evaluation. Shadow-only
-    # unless EMA21_RETEST_DELIVER is on. Switch off with EMA21_RETEST_ENABLED=false.
-    _ema21_stats: Dict[str, int] = {}
-    if ema21_enabled_lines():
-        _ema21_stats = await run_ema21_scan(
-            parsed_cache, [t[0] for t in prepared_tasks], reference_time,
-            state_db, telegram_queue, logger_main,
-            suppress_delivery=bool(kill_switch_active_run or kill_switch_tripped_this_run),
-            global_budget=max(0, int(max_alerts_per_run) - int(alerts_sent_ref[0])),
-            bias_context=bias_context,
-        )
-        EMA21_RUN_STATS.clear()
-        EMA21_RUN_STATS.update(_ema21_stats or {})
 
     if cfg.ENABLE_PULLBACK_CONTINUATION or cfg.REVERSAL_TRIGGER_MODE == "live":
         pullback_sent = await flush_pullback_watch(
@@ -1666,10 +1649,8 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     # trade updates (target / stop / horizon) and Elliott alerts. It must sit after
     # the Elliott scan, which is the last thing that can send an alert.
     _ew_delivered = int((_ew_stats or {}).get("delivered", 0)) if cfg.ENABLE_ELLIOTT_WAVE else 0
-    _ema21_delivered = int((_ema21_stats or {}).get("delivered", 0))
     any_notification_sent = (
         (sent > 0) or (pullback_sent > 0) or (trade_close_sent > 0) or (_ew_delivered > 0)
-        or (_ema21_delivered > 0)
     )
     if not any_notification_sent:
         try:
@@ -2013,7 +1994,7 @@ async def run_once() -> Optional[bool]:
                                 all_delete_keys.append(f"{pair}:{redis_key}")
     
                 if cfg.ENABLE_VWAP:
-                    vwap_alerts = keys_for(config_flag="ENABLE_VWAP_CROSS_ALERT")
+                    vwap_alerts = keys_for(config_flag="VWAP_RETEST_ENABLED")
                     for pair in pairs_to_process:
                         for alert_key in vwap_alerts:
                             redis_key = ALERT_KEYS.get(alert_key)
@@ -2147,10 +2128,9 @@ async def run_once() -> Optional[bool]:
             f"Duration: {run_duration:.1f}s | "
             f"Pairs: {len(all_results)}/{len(pairs_to_process)} | "
             f"Deferred: {deferred_n} | "
-            f"Alerts: {alerts_sent_ref[0]} (+{int(ELLIOTT_RUN_STATS.get('delivered', 0))} Elliott"
-            f" +{int(EMA21_RUN_STATS.get('delivered', 0))} EMA21) | "
+            f"Alerts: {alerts_sent_ref[0]} (+{int(ELLIOTT_RUN_STATS.get('delivered', 0))} Elliott) | "
             f"OI/Funding blocks: {fetcher_stats.get('oi_funding_blocks', 0)} | "
-            f"Memory: {int(final_memory_mb)}MB (Δ{memory_delta:+.0f}MB) | " 
+            f"Memory: {int(final_memory_mb)}MB (Δ{memory_delta:+.0f}MB) | "
             f"Redis: {redis_status}{redis_mem_field}"
         )
         logger_run.info(summary)
@@ -2242,11 +2222,6 @@ async def run_once() -> Optional[bool]:
                 "deferred_pairs": deferred_pairs[:50],
                 "alerts_sent": alerts_sent_ref[0],
                 "elliott_alerts_sent": int(ELLIOTT_RUN_STATS.get("delivered", 0)),
-                "ema21_alerts_sent": int(EMA21_RUN_STATS.get("delivered", 0)),
-                "ema21_shadowed": int(EMA21_RUN_STATS.get("shadowed", 0)),
-                "ema21_funnel": {k: int(EMA21_RUN_STATS.get(k, 0)) for k in (
-                    "crossovers", "retests", "breakouts", "signals", "filtered",
-                    "expired", "invalidated", "no_retest")},
                 "oi_funding_blocks": fetcher_stats.get("oi_funding_blocks", 0),
                 "memory_mb_start": round(container_memory_mb, 1),
                 "memory_mb_end": round(final_memory_mb, 1),

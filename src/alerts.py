@@ -53,7 +53,7 @@ from alert_registry import (
     registry_problems as _registry_problems,
     resolve_alert_config_path as _registry_resolve_config_path,
     is_elliott_key,
-    is_smc_key,
+    RETEST_KEYS,
 ) 
 from fetcher import (
     PriceData, DataFetcher, SessionManager, compute_backoff, validate_indicator_values,
@@ -64,11 +64,12 @@ from fetcher import (
 )
 from state import RedisStateStore, TokenBucket, _rc, candidate_snapshot
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_lines, baseline_proof_ok
-from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto
+from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check
 import threshold_engine as engine
+from ema21_alerts import detect_signals as _detect_line_retests, enabled_lines as _enabled_retest_lines, Ema21Signal
 
 from indicators import (
-    calculate_alert_indicators_numpy, validate_indicators_dict, validate_vwap_cross,
+    calculate_alert_indicators_numpy, validate_indicators_dict,
     validate_cloud_cross, validate_conversion_cross, validate_equilibrium_cross,
     _fib_reversal_confluence_vote, _pullback_continuation_state, _exhaustion_risk, _divergence_pullback_state, _hidden_divergence_state, _hidden_div_trigger_scan,
     _reversal_pb_confirm_scan, _order_block_gate_reason, calculate_ichimoku_numpy,
@@ -375,9 +376,24 @@ def _setup_line_from_names(names: List[str]) -> str:
     if len(names) == 1:
         return names[0]
     if len(names) == 2:
-        return f"{names[0]}, {names[1]}"        
+        return f"{names[0]}, {names[1]}"    
     # 3 or more families: "Strong Reversal BUY, VWAP Cross(+2)"
     return f"{names[0]}, {names[1]}(+{len(names) - 2})"
+
+def _retest_alert_text(s: "Ema21Signal") -> str:
+    """The one detail line of a line-retest alert: crossover -> retest -> breakout."""
+    def hm(ts: int) -> str:
+        return format_ist_time(int(ts), "%H:%M IST")
+    wick = "n/a" if not np.isfinite(s.wick_ratio) else f"{s.wick_ratio * 100:.0f}%"
+    which = "upper wick" if s.side == "buy" else "lower wick"
+    if s.qual == "both":
+        qual = f"{s.pattern} + {which} {wick}"
+    elif s.qual == "pattern":
+        qual = f"{s.pattern} (reversal pattern)"
+    else:
+        qual = f"{which} {wick} ≤ {int(Constants.MIN_WICK_RATIO * 100)}%"
+    return (f"{s.spec.label}: crossover {hm(s.cross_ts)} → retest {hm(s.retest_ts)} "
+            f"→ breakout {hm(s.ts)} through {_format_price(s.level)} ({qual})")
 
 def _format_price(price: Any) -> str:
     """Format a price with enough precision to be useful for low-priced pairs.
@@ -936,8 +952,6 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"ppo_signal_down","title":"🔴 PPO cross▼signal","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and (ppo.get("prev",np.nan)>=ppo_sig.get("prev",np.nan)) and (ppo.get("curr",np.nan)<ppo_sig.get("curr",np.nan)) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"PPO {ppo.get('curr',0):.2f} vs Sig {ppo_sig.get('curr',0):.2f} | RSI {rsi.get('curr',0):.1f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":["ppo","ppo_signal","ppo_alerts"]},
     {"key":"rsi_ema5_up","title":"🟢 RSI▲EMA5","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and (rsi.get("prev",50)<=rsi.get("ema_prev",50)) and (rsi.get("curr",50)>rsi.get("ema_curr",50)) and (rsi.get("curr",50)<Constants.RSI_SIGNAL_CROSS_MAX_BUY) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",50)<Constants.RSI_SIGNAL_CROSS_MAX_BUY) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"RSI {rsi.get('curr',50):.2f} ▲EMA5 {rsi.get('ema_curr',50):.2f} | cap {Constants.RSI_SIGNAL_CROSS_MAX_BUY:g} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":["rsi","rsi_alerts"]},
     {"key":"rsi_ema5_down","title":"🔴 RSI▼EMA5","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and (rsi.get("prev",50)>=rsi.get("ema_prev",50)) and (rsi.get("curr",50)<rsi.get("ema_curr",50)) and (rsi.get("curr",50)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",50)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"RSI {rsi.get('curr',50):.2f} ▼EMA5 {rsi.get('ema_curr',50):.2f} | cap {Constants.RSI_SIGNAL_CROSS_MIN_SELL:g} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":["rsi","rsi_alerts"]},   
-    {"key":"vwap_up","title":"🔵▲ VWAP Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_wick",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"VWAP {ctx.get('vwap_curr',0):.2f} | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":["vwap"]},
-    {"key":"vwap_down","title":"🟣▼ VWAP Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_wick",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"VWAP {ctx.get('vwap_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":["vwap"]},
     {"key":"cloud_cross_up","title":"☁️🟢 Ichimoku Cloud Up Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Cloud Upper {ctx.get('cloud_upper_curr',0):.2f} | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":[]},
     {"key":"cloud_cross_down","title":"☁️🔴 Ichimoku Cloud Down Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Cloud Lower {ctx.get('cloud_lower_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":[]},
     {"key":"ob_reversal_buy","title":"🟢🏛️ Order Block Reversal BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:((ctx.get("buy_common_relaxed_wick",False) or ctx.get("buy_early_wick",False)) and ctx.get("ob_gate_ok_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('ob_gate_reason') or 'Demand OB reversed'} | PPO {ppo.get('curr',0):.2f} RSI {rsi.get('curr',0):.1f}","requires":[]},
@@ -965,19 +979,23 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"tl_break_buy","title":"🟢💥 Trendline Break BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_break_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_break_buy') or 'Trendline break'}","requires":["trendline","tl_break"]},
     {"key":"tl_break_sell","title":"🔴💥 Trendline Break SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_break_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_break_sell') or 'Trendline break'}","requires":["trendline","tl_break"]},
     {"key":"tl_bounce_buy","title":"🟢↩️ Trendline Bounce BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_bounce_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_bounce_buy') or 'Trendline bounce'}","requires":["trendline","tl_bounce"]},
-    {"key":"tl_bounce_sell","title":"🔴↩️ Trendline Bounce SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_bounce_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_bounce_sell') or 'Trendline bounce'}","requires":["trendline","tl_bounce"]},
+    {"key":"tl_bounce_sell","title":"🔴↩️ Trendline Bounce SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_bounce_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_bounce_sell') or 'Trendline bounce'}","requires":["trendline","tl_bounce"]}, 
     {"key":"tl_retest_buy","title":"🟢🔁 Trendline Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_retest_buy') or 'Trendline retest'}","requires":["trendline","tl_retest"]},
     {"key":"tl_retest_sell","title":"🔴🔁 Trendline Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_retest_sell') or 'Trendline retest'}","requires":["trendline","tl_retest"]},
-    {"key":"dynamic_flow_cross_buy","title":"🌊🟢 Dynamic Flow Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("dynamic_flow_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('dynamic_flow_cross_reason') or 'Dynamic Flow Ribbon flipped bullish'}","requires":["dynamic_flow_cross"]},
-    {"key":"dynamic_flow_cross_sell","title":"🌊🔴 Dynamic Flow Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("dynamic_flow_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('dynamic_flow_cross_reason') or 'Dynamic Flow Ribbon flipped bearish'}","requires":["dynamic_flow_cross"]},
     {"key":"momentum_cross_buy","title":"🚀🟢 Momentum Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("momentum_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('momentum_cross_reason') or 'Momentum Oscillator crossed above 0'}","requires":["momentum_cross"]},
     {"key":"momentum_cross_sell","title":"🚀🔴 Momentum Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("momentum_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('momentum_cross_reason') or 'Momentum Oscillator crossed below 0'}","requires":["momentum_cross"]},
     {"key":"gaussian_cross_buy","title":"〰️🟢 Gaussian Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price reclaimed Gaussian line'}","requires":["gaussian_cross"]},
     {"key":"gaussian_cross_sell","title":"〰️🔴 Gaussian Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price lost Gaussian line'}","requires":["gaussian_cross"]},
-    {"key":"cirrus_cross_buy","title":"☁️🟢 Cirrus Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('cirrus_cross_reason') or 'Close crossed above the top Cirrus line'}","requires":["cirrus_cross"]},
-    {"key":"cirrus_cross_sell","title":"☁️🔴 Cirrus Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('cirrus_cross_reason') or 'Close crossed below the bottom Cirrus line'}","requires":["cirrus_cross"]},
     {"key":"pullback_confirm_buy","title":"↩️🟢 Pullback Trigger BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle high broken'}","requires":[]},
     {"key":"pullback_confirm_sell","title":"↩️🔴 Pullback Trigger SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle low broken'}","requires":[]},
+    {"key":"ema21_retest_buy","title":"📈🟢 21 EMA Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_buy",""),"requires":[]},
+    {"key":"ema21_retest_sell","title":"📈🔴 21 EMA Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_sell",""),"requires":[]},
+    {"key":"vwap_retest_buy","title":"〰️🟢 VWAP Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_buy",""),"requires":[]},
+    {"key":"vwap_retest_sell","title":"〰️🔴 VWAP Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_sell",""),"requires":[]},
+    {"key":"flow_retest_buy","title":"🌊🟢 Dynamic Flow Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("flow_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("flow_retest_buy",""),"requires":[]},
+    {"key":"flow_retest_sell","title":"🌊🔴 Dynamic Flow Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("flow_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("flow_retest_sell",""),"requires":[]},
+    {"key":"cirrus_retest_buy","title":"☁️🟢 Cirrus Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("cirrus_retest_buy",""),"requires":[]},
+    {"key":"cirrus_retest_sell","title":"☁️🔴 Cirrus Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("cirrus_retest_sell",""),"requires":[]},
     {"key":"hidden_div_buy","title":"🔥🟢 Hidden Divergence BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("hidden_div_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('hidden_div_reason') or 'Hidden divergence: trigger candle high broken'}","requires":[]},
     {"key":"hidden_div_sell","title":"🔥🔴 Hidden Divergence SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("hidden_div_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('hidden_div_reason') or 'Hidden divergence: trigger candle low broken'}","requires":[]},
     {"key":"equilibrium_cross_up","title":"⚖️🟢 Equilibrium Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Equilibrium {ctx.get('equilibrium_curr',0) or 0:.2f} | PPO {ppo.get('curr',0):.2f} RSI {rsi.get('curr',0):.1f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":[]},
@@ -1052,16 +1070,6 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
     buy_thr, sell_thr = Constants.RSI_CROSS_STATIC_BUY, Constants.RSI_CROSS_STATIC_SELL
     _add(AlertKey.RSI_CROSS_ADAPTIVE_UP, AlertKey.RSI_CROSS_ADAPTIVE_DOWN,
          rsi_c, rsi_p, buy_thr, buy_thr, sell_thr, sell_thr)
-
-    # ── VWAP ──
-    if context.get("vwap_available"):
-        _add(AlertKey.VWAP_UP, AlertKey.VWAP_DOWN, context["close_curr"], context["close_prev"],
-             context["vwap_curr"], context["vwap_prev"], context["vwap_curr"], context["vwap_prev"])
-    else:
-        for k in (AlertKey.VWAP_UP, AlertKey.VWAP_DOWN):
-            rk = ALERT_KEYS.get(k)
-            if rk and conditional_states.get(rk, False):
-                resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
     # ── Cloud crosses (slow + fast) ─
     for up_k, down_k, cu, cu_p, cl, cl_p in (
@@ -1138,12 +1146,6 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
-    # ── Dynamic Flow Ribbon crossover ──
-    for k, ok_key in ((AlertKey.DYNAMIC_FLOW_CROSS_BUY, "dynamic_flow_cross_buy"), (AlertKey.DYNAMIC_FLOW_CROSS_SELL, "dynamic_flow_cross_sell")):
-        rk = ALERT_KEYS.get(k)
-        if rk and conditional_states.get(rk, False) and not context.get(ok_key):
-            resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
-
     # ── Momentum Oscillator zero-line crossover ──
     for k, ok_key in ((AlertKey.MOMENTUM_CROSS_BUY, "momentum_cross_buy"), (AlertKey.MOMENTUM_CROSS_SELL, "momentum_cross_sell")):
         rk = ALERT_KEYS.get(k)
@@ -1156,9 +1158,9 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
-    # ── Cirrus Cloud line crossover ──
-    for k, ok_key in ((AlertKey.CIRRUS_CROSS_BUY, "cirrus_cross_buy"), (AlertKey.CIRRUS_CROSS_SELL, "cirrus_cross_sell")):
-        rk = ALERT_KEYS.get(k)
+    # ── Line retests (21 EMA / VWAP / Dynamic Flow / Cirrus): flag is true on the breakout candle only ──
+    for ok_key in sorted(RETEST_KEYS):
+        rk = ALERT_KEYS.get(getattr(AlertKey, ok_key.upper()))
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
@@ -1488,8 +1490,7 @@ async def send_trade_close_notices(sdb: RedisStateStore, telegram_queue: Telegra
     lines = ["🎯 Trade updates"]
     for e in events[:30]:
         side = "BUY" if e["direction"] == "buy" else "SELL"
-        src_txt = (f"{e['source']} · Elliott" if e.get("elliott")
-                   else f"{e['source']} · Retest" if e.get("smc") else str(e["source"]))
+        src_txt = f"{e['source']} · Elliott" if e.get("elliott") else str(e["source"])
         if e["reason"] == "horizon":
             _pct = e.get("pct")
             _pct_txt = f", {_pct:+.2f}% at close" if isinstance(_pct, (int, float)) else ""
@@ -1603,9 +1604,8 @@ async def send_open_trades_notice(
         # Same confluence suffix as the live alerts: " - (22.5/29) 78%".
         # Rows without a stored total show no suffix rather than "(0)".
         _tot = t.get("confluence_total") or 0.0
-        _is_smc_row = is_smc_key(str(t["alert_key"]))
-        score_str = _fmt_score(t.get("confluence_score"), _tot) if (_tot > 0 and not _is_smc_row) else ""
-        src_str = " · Elliott" if is_elliott_key(str(t["alert_key"])) else " · Retest" if _is_smc_row else ""
+        score_str = _fmt_score(t.get("confluence_score"), _tot) if _tot > 0 else ""
+        src_str = " · Elliott" if is_elliott_key(str(t["alert_key"])) else ""
         lines.append(f"{icon} {t['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Trade open since {format_ist_time(t['entry_ts'], '%H:%M')} IST{src_str}")
         lines.append(DIVIDER)
@@ -1718,11 +1718,10 @@ async def send_shadow_alert_notice(
         else:
             price_str = f"${price:.4f}"
         _tot = e.get("total") or 0.0
-        _is_smc_row = is_smc_key(str(e["alert_key"]))
-        score_str = _fmt_score(e.get("score"), _tot) if (_tot > 0 and not _is_smc_row) else ""
+        score_str = _fmt_score(e.get("score"), _tot) if _tot > 0 else ""
         raw = str(e.get("reason") or "")
         why = _SHADOW_REASON_TEXT.get(raw) or raw.replace("rejected:", "rejected - ").replace("_", " ") or "shadow-tracked"
-        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else " · Retest" if _is_smc_row else ""
+        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else ""
         lines.append(f"{icon} {e['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Why: {why}{src_str} · {format_ist_time(int(e['entry_ts']), '%H:%M')} IST candle")
         lines.append(DIVIDER)
@@ -2282,16 +2281,13 @@ _PULLBACK_HOST_KEYS = frozenset({
     "choch_buy", "choch_sell",
     "fib_reversal_buy", "fib_reversal_sell",
     "ob_reversal_buy", "ob_reversal_sell",
-    "dynamic_flow_cross_buy", "dynamic_flow_cross_sell",
     "momentum_cross_buy", "momentum_cross_sell",
     "gaussian_cross_buy", "gaussian_cross_sell",
-    "cirrus_cross_buy", "cirrus_cross_sell",
     "hist_rma_buy", "hist_rma_sell",
     "ppohist_buy", "ppohist_sell",
 })
-
 # Reversal alerts that may fire EARLY (EARLY_REVERSAL_MODE): structure / price-action triggers.
-# The cross alerts (Dynamic Flow, Gaussian, Cirrus, Momentum) are late by design and are not included.
+# The cross alerts (Gaussian, Momentum) are late by design and are not included.
 _PBF_KEYS = frozenset({
     "strong_reversal_buy", "strong_reversal_sell", "fib_reversal_buy", "fib_reversal_sell",
     "ob_reversal_buy", "ob_reversal_sell",
@@ -3568,10 +3564,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
     choch_reason = gr.choch_reason
     choch_fvg_buy, choch_fvg_sell = gr.choch_fvg_buy, gr.choch_fvg_sell
     choch_poi_tap_buy, choch_poi_tap_sell = gr.choch_poi_tap_buy, gr.choch_poi_tap_sell
-    dynamic_flow_cross_up, dynamic_flow_cross_down = gr.dynamic_flow_cross_up, gr.dynamic_flow_cross_down
     momentum_cross_up, momentum_cross_down = gr.momentum_cross_up, gr.momentum_cross_down
     gaussian_cross_up, gaussian_cross_down = gr.gaussian_cross_up, gr.gaussian_cross_down
-    cirrus_cross_up, cirrus_cross_down = gr.cirrus_cross_up, gr.cirrus_cross_down
     try:
         alert_indicators = await asyncio.to_thread(
             calculate_alert_indicators_numpy, data_15m.as_dict(), data_5m.as_dict(), data_daily, reference_time
@@ -3769,17 +3763,6 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         else:
             choch_buy, choch_sell = False, False
 
-        dynamic_flow_cross_buy, dynamic_flow_cross_sell = False, False
-        dynamic_flow_cross_reason = None
-        if cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT:
-            dynamic_flow_cross_buy = bool(buy_common_relaxed_wick and dynamic_flow_cross_up)
-            dynamic_flow_cross_sell = bool(sell_common_relaxed_wick and dynamic_flow_cross_down)
-
-            if dynamic_flow_cross_buy:
-                dynamic_flow_cross_reason = "Price reclaimed Dynamic Flow line (bullish)"
-            elif dynamic_flow_cross_sell:
-                dynamic_flow_cross_reason = "Price lost Dynamic Flow line (bearish)"
-
         momentum_cross_buy, momentum_cross_sell = False, False
         momentum_cross_reason = None
         if cfg.ENABLE_MOMENTUM_CROSS_ALERT:
@@ -3802,16 +3785,20 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             elif gaussian_cross_sell:
                 gaussian_cross_reason = f"Price lost Gaussian line (bearish, {cfg.GAUSSIAN_CROSS_TF})"
 
-        cirrus_cross_buy, cirrus_cross_sell = False, False
-        cirrus_cross_reason = None
-        if cfg.ENABLE_CIRRUS_CROSS_ALERT:
-            cirrus_cross_buy = bool(buy_common_relaxed_wick and cirrus_cross_up)
-            cirrus_cross_sell = bool(sell_common_relaxed_wick and cirrus_cross_down)
-
-            if cirrus_cross_buy:
-                cirrus_cross_reason = f"Close crossed above the top Cirrus line (cloud green, {cfg.CIRRUS_CROSS_TF})"
-            elif cirrus_cross_sell:
-                cirrus_cross_reason = f"Close crossed below the bottom Cirrus line (cloud red, {cfg.CIRRUS_CROSS_TF})"
+        # ── Line retests (21 EMA / VWAP / Dynamic Flow / Cirrus): crossover -> retest -> breakout ──
+        # Detection is ema21_alerts.detect_signals (conditions unchanged, incl. the legacy common-wick
+        # gate); a signal exists only when the breakout is the last closed candle. Each signal is then an
+        # ordinary alert key: it goes through the same checks, state, divergence / exhaustion handling,
+        # dispatch and message as every other alert.
+        retest_flags: Dict[str, bool] = {k: False for k in RETEST_KEYS}
+        retest_text: Dict[str, str] = {}
+        if _enabled_retest_lines():
+            try:
+                for _sg in await asyncio.to_thread(_detect_line_retests, pair_name, data_15m, data_5m, i15):
+                    retest_flags[_sg.key] = True
+                    retest_text[_sg.key] = _retest_alert_text(_sg)
+            except Exception as _rt_exc:
+                logger_pair.warning(f"[{pair_name}] line retest evaluation failed: {_rt_exc!r}")
 
         pullback_confirm_buy, pullback_confirm_sell = False, False
         pullback_confirm_reason = None
@@ -4014,14 +4001,12 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             "fib_reversal_reason": fib_reversal_reason,
             **tl_flags,
             "tl_reasons": gr.tl_reasons or {},
-            "dynamic_flow_cross_buy": dynamic_flow_cross_buy, "dynamic_flow_cross_sell": dynamic_flow_cross_sell,
-            "dynamic_flow_cross_reason": dynamic_flow_cross_reason,
             "momentum_cross_buy": momentum_cross_buy, "momentum_cross_sell": momentum_cross_sell,
             "momentum_cross_reason": momentum_cross_reason,
             "gaussian_cross_buy": gaussian_cross_buy, "gaussian_cross_sell": gaussian_cross_sell,
             "gaussian_cross_reason": gaussian_cross_reason,
-            "cirrus_cross_buy": cirrus_cross_buy, "cirrus_cross_sell": cirrus_cross_sell,
-            "cirrus_cross_reason": cirrus_cross_reason,
+            **retest_flags,
+            "line_retest_text": retest_text,
             "pullback_confirm_buy": pullback_confirm_buy, "pullback_confirm_sell": pullback_confirm_sell,
             "pullback_confirm_reason": pullback_confirm_reason,
             "pbt_trigger_buy": gr.pbt_trigger_buy, "pbt_trigger_sell": gr.pbt_trigger_sell,
@@ -4248,8 +4233,6 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 skip = True
             elif "tl_retest" in requires and not cfg.ENABLE_TL_RETEST_ALERT:
                 skip = True
-            elif "vwap" in requires and not (vwap_available and cfg.ENABLE_VWAP_CROSS_ALERT):
-                skip = True
             elif "ppo_alerts" in requires and not cfg.ENABLE_PPO_ALERTS:
                 skip = True
             elif "rsi_alerts" in requires and not cfg.ENABLE_RSI_ALERTS:
@@ -4286,12 +4269,6 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
 
         # ── Registry for cross-based alerts (same pattern as _build_resets) ─
         _CROSS_HANDLERS: Dict[str, Dict[str, Any]] = {
-            "vwap": {
-                "keys": {"vwap_up", "vwap_down"},
-                "enabled": vwap_available and cfg.ENABLE_VWAP_CROSS_ALERT,
-                "validator": validate_vwap_cross,
-                "ctx_args": ("close_prev", "close_curr", "vwap_prev", "vwap_curr"),
-            },
             "cloud_cross": {
                 "keys": {"cloud_cross_up", "cloud_cross_down"},
                 "enabled": cfg.ENABLE_CLOUD_CROSS_ALERT,
@@ -4338,14 +4315,13 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     continue
 
                 choch_exception = (alert_key == "choch_buy" and choch_reversal_bullish)
-                dynamic_flow_cross_exception = (alert_key == "dynamic_flow_cross_buy" and dynamic_flow_cross_buy)
                 momentum_cross_exception = (alert_key == "momentum_cross_buy" and momentum_cross_buy)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_buy" and gaussian_cross_buy)
-                cirrus_cross_exception = (alert_key == "cirrus_cross_buy" and cirrus_cross_buy)
+                retest_exception = (alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_buy" and pullback_confirm_buy)
                 hidden_div_exception = (alert_key == "hidden_div_buy" and hidden_div_buy)
                 fib_reversal_exception = (alert_key == "fib_reversal_buy" and fib_reversal_buy)
-                if not (is_valid_for_buy or reversal_bullish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or pullback_confirm_exception or hidden_div_exception or fib_reversal_exception):
+                if not (is_valid_for_buy or reversal_bullish or choch_exception or momentum_cross_exception or gaussian_cross_exception or retest_exception or pullback_confirm_exception or hidden_div_exception or fib_reversal_exception):
                     if cfg.DEBUG_MODE:
                         logger_pair.debug(f"Skipping {alert_key}: not valid for buy (wick/body fail, no reversal pattern)")
                     continue
@@ -4357,16 +4333,14 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         f"O={gr.open_curr:.2f} C={close_curr:.2f}"
                     )
                     continue
-
                 choch_exception = (alert_key == "choch_sell" and choch_reversal_bearish)
-                dynamic_flow_cross_exception = (alert_key == "dynamic_flow_cross_sell" and dynamic_flow_cross_sell)
                 momentum_cross_exception = (alert_key == "momentum_cross_sell" and momentum_cross_sell)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_sell" and gaussian_cross_sell)
-                cirrus_cross_exception = (alert_key == "cirrus_cross_sell" and cirrus_cross_sell)
+                retest_exception = (alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_sell" and pullback_confirm_sell)
                 hidden_div_exception = (alert_key == "hidden_div_sell" and hidden_div_sell)
                 fib_reversal_exception = (alert_key == "fib_reversal_sell" and fib_reversal_sell)
-                if not (is_valid_for_sell or reversal_bearish or choch_exception or dynamic_flow_cross_exception or momentum_cross_exception or gaussian_cross_exception or cirrus_cross_exception or pullback_confirm_exception or hidden_div_exception or fib_reversal_exception):
+                if not (is_valid_for_sell or reversal_bearish or choch_exception or momentum_cross_exception or gaussian_cross_exception or retest_exception or pullback_confirm_exception or hidden_div_exception or fib_reversal_exception):
                     if cfg.DEBUG_MODE:
                         logger_pair.debug(f"Skipping {alert_key}: not valid for sell (wick/body fail, no reversal pattern)")
                     continue
@@ -4869,7 +4843,6 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
     buy_common, sell_common = gr.buy_common, gr.sell_common
     hist_curr, hist_m1, hist_m2, hist_m3 = context["hist_curr"], context["hist_m1"], context["hist_m2"], context["hist_m3"]
     hist_reversal_buy, hist_reversal_sell = context["hist_reversal_buy"], context["hist_reversal_sell"]
-    vwap_curr, vwap_prev, vwap_available = context["vwap_curr"], context["vwap_prev"], context["vwap_available"]
     ppo_curr, ppo_prev = context["ppo_curr"], context["ppo_prev"]
     rsi_curr, rsi_prev = context["rsi_curr"], context["rsi_prev"]
     rsi_ema_curr, rsi_ema_prev = context["rsi_ema_curr"], context["rsi_ema_prev"]
@@ -5284,7 +5257,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
 
                 if failing_rate is None:
                     # Passed both gates — keep it.
-                    # ── Trade-quality label (advisory; hard-blocks only when ENABLE_QUALITY_HARD_BLOCK) ─
+                    # ─�� Trade-quality label (advisory; hard-blocks only when ENABLE_QUALITY_HARD_BLOCK) ─
                     if brain_engine and alert_total and alert_total > 0 and alert_score is not None:
                         hyp_ctx: Optional[Dict[str, Any]] = None
                         live_context: Optional[Dict[str, Any]] = None   # reset per alert so a failure below cannot reuse the previous alert's context
@@ -6286,7 +6259,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
 
         # ════════════════════════════════════════════════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
-        # ════════════════════════════════════════════════════════════
+        # ══════════════════════════════════════════════════��═════════
         async def _refund_alert_budget(n: int) -> None:
             """Undo the optimistic budget reservation when a send does not go out."""
             if n > 0 and alerts_sent_ref is not None and alerts_sent_lock is not None:
@@ -6615,37 +6588,9 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             f"RSI<EMA5 blocked: market filter "
                             f"(adx_ok={adx_ok} [{adx_val:.1f} vs {adx_adaptive_threshold:.1f}], "
                             f"rvol_ok={rvol_ok})"
+
                         )
     
-            if cfg.ENABLE_VWAP and cfg.ENABLE_VWAP_CROSS_ALERT and vwap_available:
-                if close_prev <= vwap_prev and close_curr > vwap_curr and not buy_common:
-                    if not base_buy_trend:
-                        reasons.append("VWAP up-cross blocked: base_buy_trend=False")
-                    elif not confirmation_buy:
-                        reasons.append("VWAP up-cross blocked: confirmation_buy=False")
-                    elif not is_valid_for_buy:
-                        reasons.append("VWAP up-cross blocked: Knox rejected candle")
-                    else:
-                        reasons.append(
-                            f"VWAP up-cross blocked: market filter "
-                            f"(adx_ok={adx_ok} [{adx_val:.1f} vs {adx_adaptive_threshold:.1f}], "
-                            f"rvol_ok={rvol_ok})"
-                        )
-            
-                if close_prev >= vwap_prev and close_curr < vwap_curr and not sell_common:
-                    if not base_sell_trend:
-                        reasons.append("VWAP down-cross blocked: base_sell_trend=False")
-                    elif not confirmation_sell:
-                        reasons.append("VWAP down-cross blocked: confirmation_sell=False")
-                    elif not is_valid_for_sell:
-                        reasons.append("VWAP down-cross blocked: Knox rejected candle")
-                    else:
-                        reasons.append(
-                            f"VWAP down-cross blocked: market filter "
-                            f"(adx_ok={adx_ok} [{adx_val:.1f} vs {adx_adaptive_threshold:.1f}], "
-                            f"rvol_ok={rvol_ok})"
-                        )
-
             if cfg.ENABLE_PPO_GATE:
                 if not ppo_gate_ok_buy:
                     reasons.append(f"PPO Gate buy: Gate({ppo_gate_curr:.2f}) <= Signal({ppo_gate_sig_curr:.2f})")

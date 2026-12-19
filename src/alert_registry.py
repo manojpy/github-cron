@@ -30,9 +30,8 @@ __all__ = [
     "pretty_alert", "alert_family_of", "resolve_alert_config_path",
     "get_spec", "keys_for", "redis_key_of", "direction_of", "registry_problems",
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
-    "SMC_REGISTRY", "SMC_KEYS", "is_smc_key",
+    "RETEST_KEYS", "is_stage_research_row",
 ]
-
 BUY = "buy"
 SELL = "sell"
 
@@ -50,7 +49,6 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("tl_bounce_", "Trendline"),
     ("tl_retest_", "Trendline"),
     ("ob_reversal_", "Order-block"),
-    ("vwap_", "VWAP"),
     ("ppo_signal_", "Trend continuation"),
     ("ppo_zero_", "Trend continuation"),
     ("ppo_adaptive_", "Trend continuation"),
@@ -61,10 +59,8 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("tk_conversion_", "Pattern"),
     ("kijun_cross_", "Pattern"),
     ("equilibrium_cross_", "Pattern"),
-    ("dynamic_flow_", "Confluence"),
     ("momentum_cross_", "Confluence"),
     ("gaussian_cross_", "Confluence"),
-    ("cirrus_cross_", "Confluence"),
     ("pullback_confirm_", "Pullback Trigger"),
     ("hidden_div_", "Hidden Divergence"),
     ("elliott_", "Elliott Wave"),
@@ -81,7 +77,7 @@ TOKEN_NAMES: Dict[str, str] = {
     "macd": "MACD", "fib": "Fib", "up": "UP", "down": "DOWN", "buy": "BUY",
     "sell": "SELL", "s1": "S1", "s2": "S2", "s3": "S3", "r1": "R1", "r2": "R2",
     "r3": "R3", "p": "P", "ob": "OB", "fvg": "FVG", "bos": "BOS", "atr": "ATR",
-    "ema": "EMA", "sma": "SMA", "bb": "BB", "ema21": "21 EMA",
+    "ema": "EMA", "sma": "SMA", "bb": "BB", "ema21": "21 EMA", "flow": "Dynamic Flow",
     "elliott": "Elliott", "wave3": "Wave 3", "wave5": "Wave 5", "abc": "ABC",
     "eq": "EQ", "reject": "Rejection",
     "div": "Divergence", "retest": "Retest",
@@ -127,8 +123,14 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("rsi_ema5_up", BUY, "Trend continuation", "ENABLE_RSI_ALERTS"),
     ("rsi_ema5_down", SELL, "Trend continuation", "ENABLE_RSI_ALERTS"),
 
-    ("vwap_up", BUY, "VWAP", "ENABLE_VWAP_CROSS_ALERT"),
-    ("vwap_down", SELL, "VWAP", "ENABLE_VWAP_CROSS_ALERT"),
+    ("ema21_retest_buy", BUY, "21 EMA Retest", "EMA21_RETEST_BUY_ENABLED"),
+    ("ema21_retest_sell", SELL, "21 EMA Retest", "EMA21_RETEST_SELL_ENABLED"),
+    ("vwap_retest_buy", BUY, "VWAP Retest", "VWAP_RETEST_ENABLED"),
+    ("vwap_retest_sell", SELL, "VWAP Retest", "VWAP_RETEST_ENABLED"),
+    ("flow_retest_buy", BUY, "Dynamic Flow Retest", "DYNAMIC_FLOW_RETEST_ENABLED"),
+    ("flow_retest_sell", SELL, "Dynamic Flow Retest", "DYNAMIC_FLOW_RETEST_ENABLED"),
+    ("cirrus_retest_buy", BUY, "Cirrus Retest", "CIRRUS_RETEST_ENABLED"),
+    ("cirrus_retest_sell", SELL, "Cirrus Retest", "CIRRUS_RETEST_ENABLED"),
 
     ("cloud_cross_up", BUY, "Pattern", "ENABLE_CLOUD_CROSS_ALERT"),
     ("cloud_cross_down", SELL, "Pattern", "ENABLE_CLOUD_CROSS_ALERT"),
@@ -175,17 +177,11 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("tl_retest_buy", BUY, "Trendline", "ENABLE_TL_RETEST_ALERT"),
     ("tl_retest_sell", SELL, "Trendline", "ENABLE_TL_RETEST_ALERT"),
 
-    ("dynamic_flow_cross_buy", BUY, "Confluence", "ENABLE_DYNAMIC_FLOW_CROSS_ALERT"),
-    ("dynamic_flow_cross_sell", SELL, "Confluence", "ENABLE_DYNAMIC_FLOW_CROSS_ALERT"),
-
     ("momentum_cross_buy", BUY, "Confluence", "ENABLE_MOMENTUM_CROSS_ALERT"),
     ("momentum_cross_sell", SELL, "Confluence", "ENABLE_MOMENTUM_CROSS_ALERT"),
 
     ("gaussian_cross_buy", BUY, "Confluence", "ENABLE_GAUSSIAN_CROSS_ALERT"),
     ("gaussian_cross_sell", SELL, "Confluence", "ENABLE_GAUSSIAN_CROSS_ALERT"),
-
-    ("cirrus_cross_buy", BUY, "Confluence", "ENABLE_CIRRUS_CROSS_ALERT"),
-    ("cirrus_cross_sell", SELL, "Confluence", "ENABLE_CIRRUS_CROSS_ALERT"),
 
     ("pullback_confirm_buy", BUY, "Pullback Trigger", "ENABLE_PULLBACK_CONFIRM_ALERT"),
     ("pullback_confirm_sell", SELL, "Pullback Trigger", "ENABLE_PULLBACK_CONFIRM_ALERT"),
@@ -242,30 +238,14 @@ ELLIOTT_REGISTRY: Dict[str, AlertSpec] = {
 }
 ELLIOTT_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in ELLIOTT_REGISTRY.items()}
 
-# ── 21 EMA breakout-retest keys (ema21_alerts.py) ───────────────────────
-# Registered as research keys (the registry below keeps its historical name SMC_REGISTRY) so every
-# legacy reader (state.py slot scans and hi-conf stats, archive_reader.py, brain.py) already skips
-# them. The flag is the per-direction ENABLE switch; delivery has its own switch
-# (EMA21_RETEST_DELIVER, default off = shadow only).
-_EMA21_ROWS: List[Tuple[str, str, str, str]] = [
-    ("ema21_retest_buy", BUY, "21 EMA Retest", "EMA21_RETEST_BUY_ENABLED"),
-    ("ema21_retest_sell", SELL, "21 EMA Retest", "EMA21_RETEST_SELL_ENABLED"),
-    ("vwap_retest_buy", BUY, "VWAP Retest", "VWAP_RETEST_ENABLED"),
-    ("vwap_retest_sell", SELL, "VWAP Retest", "VWAP_RETEST_ENABLED"),
-    ("flow_retest_buy", BUY, "Dynamic Flow Retest", "DYNAMIC_FLOW_RETEST_ENABLED"),
-    ("flow_retest_sell", SELL, "Dynamic Flow Retest", "DYNAMIC_FLOW_RETEST_ENABLED"),
-    ("cirrus_retest_buy", BUY, "Cirrus Retest", "CIRRUS_RETEST_ENABLED"),
-    ("cirrus_retest_sell", SELL, "Cirrus Retest", "CIRRUS_RETEST_ENABLED"),
-]
-SMC_REGISTRY: Dict[str, AlertSpec] = {
-    k: AlertSpec(key=k, family=fam, display_name=pretty_alert(k), direction=d,
-                 config_flag=flag, kind="smc")
-    for k, d, fam, flag in _EMA21_ROWS
-}
-SMC_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in SMC_REGISTRY.items()}
+# The four line-retest alerts (ema21_alerts.py detects them, alerts._eval_alerts evaluates them) are
+# ordinary REGISTRY rows above. This set names them for the placeholder-row check below.
+RETEST_KEYS = frozenset({
+    "ema21_retest_buy", "ema21_retest_sell", "vwap_retest_buy", "vwap_retest_sell",
+    "flow_retest_buy", "flow_retest_sell", "cirrus_retest_buy", "cirrus_retest_sell",
+})
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})
-_BY_KEY_LOWER.update({k.lower(): s for k, s in SMC_REGISTRY.items()})
 
 # ── derived views ────────────────────────────────────────────────────────
 ALERT_KEYS: Dict[str, str] = {k: s.redis_key for k, s in REGISTRY.items()}
@@ -284,11 +264,18 @@ ALERT_CONFIG_PREFIX_MAP: Dict[str, str] = {}
 def is_elliott_key(key: str) -> bool:
     return str(key or "").lower() in ELLIOTT_REGISTRY
 
-def is_smc_key(key: str) -> bool:
-    return str(key or "").lower() in SMC_REGISTRY
+def is_stage_research_row(key: str, score: object, total: object) -> bool:
+    """True for an outcome row written by the old separate retest stage: a retest key with the
+    placeholder confluence_score 0.0 / confluence_total 3.0 it stored. Such a row is not a confluence
+    score, so the Brain and the archive reader keep skipping it. Retest alerts evaluated as ordinary
+    alerts store their real score and total and are not matched."""
+    try:
+        return str(key or "").lower() in RETEST_KEYS and float(score) == 0.0 and float(total) == 3.0  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
 
 def get_spec(key: str) -> Optional[AlertSpec]:
-    return REGISTRY.get(key) or ELLIOTT_REGISTRY.get(key) or SMC_REGISTRY.get(key)
+    return REGISTRY.get(key) or ELLIOTT_REGISTRY.get(key)
 
 def redis_key_of(key: str) -> Optional[str]:
     spec = get_spec(key)
@@ -316,16 +303,17 @@ def keys_for(*, kind: Optional[str] = None, family: Optional[str] = None, direct
 def resolve_alert_config_path(alert_key: str) -> Optional[str]:
     flag = ALERT_CONFIG_MAP.get(str(alert_key))
     if flag is None:
-        sp = ELLIOTT_REGISTRY.get(str(alert_key)) or SMC_REGISTRY.get(str(alert_key))
+        sp = ELLIOTT_REGISTRY.get(str(alert_key))
         flag = sp.config_flag if sp else None
     return flag
 
 def registry_problems() -> List[str]:
     problems: List[str] = []
 
-    for k, s in list(REGISTRY.items()) + list(ELLIOTT_REGISTRY.items()) + list(SMC_REGISTRY.items()):
+    for k, s in list(REGISTRY.items()) + list(ELLIOTT_REGISTRY.items()):
         if not s.family or s.family == "Other":
             problems.append(f"{k}: no canonical family assigned")
+
         if s.direction not in (BUY, SELL):
             problems.append(f"{k}: bad direction {s.direction!r}")
 

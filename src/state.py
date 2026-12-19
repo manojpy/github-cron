@@ -14,7 +14,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from plan_replay import outcome_path_fields, outcome_path_stream_fields
 from bot_config import cfg, logger, json_dumps, json_loads, JSONDecodeError, CONFIG_OVERRIDE_ALLOWED_FIELDS, CONFIG_OVERRIDE_METADATA_KEY, BRAIN_DISABLED_KEYS_METADATA_KEY, PAIR_THRESHOLDS_METADATA_KEY, _get_session_from_ts
 from fetcher import compute_backoff
-from alert_registry import direction_of, is_elliott_key, is_smc_key
+from alert_registry import direction_of, is_elliott_key
 
 StreamField = Union[bytes, memoryview, str, int, float]
 BRAIN_KEY_HISTORY_METADATA_KEY = "brain_alert_key_history"
@@ -3298,11 +3298,8 @@ class RedisStateStore:
                 d = json_loads(raw)
                 if d.get("closed_ts") is not None:
                     continue
-
                 ets = int(d["entry_ts"])
                 parts = str(k).split(":")
-                if is_smc_key(parts[-2] if len(parts) >= 2 else ""):
-                    continue            # SMC shadow rows never occupy the legacy / Elliott shadow slot
                 if elliott is not None and is_elliott_key(parts[-2] if len(parts) >= 2 else "") != elliott:
                     continue
                 if best is None or ets > best["entry_ts"]:
@@ -3500,7 +3497,6 @@ class RedisStateStore:
             self._close_event_ids.add(ident)
             _ctx = d.get("context")
             is_ew = isinstance(_ctx, dict) and bool(_ctx.get("elliott_wave_family"))
-            is_smc_row = isinstance(_ctx, dict) and bool(_ctx.get("smc"))
             reason = str(d.get("closed_reason") or "")
             hit_ts = d.get("closed_candle_ts")
             logger_pair.info(
@@ -3521,7 +3517,6 @@ class RedisStateStore:
                     "pct": d.get("horizon_pct"),
                     "win": d.get("horizon_win"),
                     "elliott": is_ew,
-                    "smc": is_smc_row,
                 })
             # With ONE_TRADE_ACROSS_SOURCES (default) an Elliott close starts the same
             # re-entry cooldown as a MACD close; off = the old isolation.
@@ -3695,11 +3690,11 @@ class RedisStateStore:
                                 _co_stats = f"{RedisKeyPrefix.ALERT_STATS_CO}{pair}:{_ck}"
                                 write_pipe.hincrby(_co_stats, "wins" if win else "losses", 1)
                                 write_pipe.expire(_co_stats, stats_ttl)
-                        # Elliott and SMC rows keep their own running totals so the legacy
+                        # Elliott rows keep their own running totals so the legacy
                         # Recorded / Shadowed win rates stay pure MACD.
                         totals_key = (
                             f"{RedisKeyPrefix.OUTCOME_TOTALS}"
-                            f"{'Elliott' if is_elliott_key(str(alert_key)) else 'SMC' if is_smc_key(str(alert_key)) else 'Recorded'}"
+                            f"{'Elliott' if is_elliott_key(str(alert_key)) else 'Recorded'}"
                         )
                         write_pipe.hincrby(totals_key, "wins" if win else "losses", 1)
                         if result.get("outcome_class") == "timeout":
@@ -3995,7 +3990,7 @@ class RedisStateStore:
                         write_pipe.expire(stats_key, stats_ttl)
                         totals_key = (
                             f"{RedisKeyPrefix.OUTCOME_TOTALS}"
-                            f"{'SMC' if is_smc_key(str(alert_key)) else 'Elliott' if is_elliott_key(str(alert_key)) else 'Shadowed'}"
+                            f"{'Elliott' if is_elliott_key(str(alert_key)) else 'Shadowed'}"
                         )
                         write_pipe.hincrby(totals_key, "wins" if win else "losses", 1)
                         if result.get("outcome_class") == "timeout":
@@ -4049,9 +4044,10 @@ class RedisStateStore:
                                     RedisKeyPrefix.SHADOW_LOG_STREAM,
                                     cast(Any, shadow_stream_fields),
                                     maxlen=int(getattr(cfg, "OUTCOME_STREAM_MAXLEN", 1000)),
+
                                     approximate=True,
                                 )
-                            if conf_pct >= hiconf_pct and not is_smc_key(str(alert_key)):
+                            if conf_pct >= hiconf_pct:
                                 hiconf_key = f"{RedisKeyPrefix.SHADOW_HICONF_STATS}{alert_key}"
                                 write_pipe.hincrby(
                                     hiconf_key,
@@ -4114,11 +4110,9 @@ class RedisStateStore:
                                     "macro_multiplier": result.get("macro_multiplier"),
                                     "cluster_penalty": result.get("cluster_penalty"),
                                     "gate_passed": result.get("gate_passed"),
-                                    # SMC rows keep their immutable alert-time context (HTF classification, experiment labels A-F) so
-                                    # smc_report can compare the same events under each classification.
                                     # Only the rows a delivery control dropped keep their context: the learner needs the
                                     # features / stored verdict to re-test the rule or verdict group that dropped them.
-                                    **({"context": row_context} if (shadow_rejection_reason in ("hypothesis_veto", "verdict_firewall") or is_smc_key(str(alert_key))) else {}),
+                                    **({"context": row_context} if shadow_rejection_reason in ("hypothesis_veto", "verdict_firewall") else {}),
                                 })
                     except Exception as e:
                         logger_pair.debug(
@@ -4297,13 +4291,11 @@ class RedisStateStore:
         empty = {"wins": 0, "losses": 0, "timeouts": 0, "timeout_wins": 0, "total": 0}
         out: Dict[str, Dict[str, int]] = {
             "Recorded": dict(empty), "Shadowed": dict(empty), "Elliott": dict(empty),
-            "SMC": dict(empty),
         }
-
         if self.degraded or not self._redis:
             return out
 
-        labels = ("Recorded", "Shadowed", "Elliott", "SMC")
+        labels = ("Recorded", "Shadowed", "Elliott")
         try:
             rows: Dict[str, Dict[str, Any]] = {}
             if not force:
@@ -4350,7 +4342,6 @@ class RedisStateStore:
         # Elliott outcomes (Recorded and Shadowed alike) are summed into their own
         # bucket and kept out of the two legacy ones.
         elliott_totals: Dict[str, Any] = {f: 0 for f in self.OUTCOME_TOTALS_FIELDS}
-        smc_totals: Dict[str, Any] = {f: 0 for f in self.OUTCOME_TOTALS_FIELDS}   # SMC engine (shadow rows only)
 
         for label, prefix in prefix_map.items():
             totals: Dict[str, Any] = {f: 0 for f in self.OUTCOME_TOTALS_FIELDS}
@@ -4363,7 +4354,6 @@ class RedisStateStore:
                 logger.warning(f"get_cumulative_outcome_stats: scan of '{prefix}*' failed ({e}) — totals are PARTIAL")
                 totals["partial"] = 1
                 elliott_totals["partial"] = 1
-                smc_totals["partial"] = 1
                 result[label] = totals
                 continue
             # Base key = exactly one ":" after the statistics prefix.
@@ -4378,13 +4368,12 @@ class RedisStateStore:
                     if not data:
                         continue
                     _ak = str(k).rsplit(":", 1)[-1]
-                    bucket = smc_totals if is_smc_key(_ak) else elliott_totals if is_elliott_key(_ak) else totals
+                    bucket = elliott_totals if is_elliott_key(_ak) else totals
                     for field in self.OUTCOME_TOTALS_FIELDS:
                         bucket[field] += int(data.get(field, 0) or 0)
             result[label] = totals
 
         result["Elliott"] = elliott_totals
-        result["SMC"] = smc_totals
 
         # Monotonic totals: the per-key stats hashes expire after STATE_EXPIRY_DAYS, so a
         # fresh SCAN only sees the recent window. A reconcile must never lower a total the
@@ -4447,7 +4436,7 @@ class RedisStateStore:
                     continue
                 # pending key = <prefix><pair>:<alert_key>:<entry_ts>
                 _pak = str(pkey).rsplit(":", 2)[-2]
-                bucket_label = "SMC" if is_smc_key(_pak) else "Elliott" if is_elliott_key(_pak) else label
+                bucket_label = "Elliott" if is_elliott_key(_pak) else label
 
                 try:
                     data = json_loads(raw)

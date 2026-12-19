@@ -359,14 +359,10 @@ class GateResult:
     # -- Dynamic Flow Ribbon (optional, cloud-group vote + confluence vote) --
     dynamic_flow_ok_buy: Optional[bool] = None
     dynamic_flow_ok_sell: Optional[bool] = None
-    dynamic_flow_cross_up: bool = False
-    dynamic_flow_cross_down: bool = False 
     momentum_cross_up: bool = False
     momentum_cross_down: bool = False
     gaussian_cross_up: bool = False
     gaussian_cross_down: bool = False
-    cirrus_cross_up: bool = False
-    cirrus_cross_down: bool = False
     rma_cloud_slow_curr: float = float("nan")
 
 def _cloud_group_decision(cirrus_ok: Optional[bool], gaussian_ok: Optional[bool],
@@ -847,7 +843,6 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
         momentum_osc_arr = gate_indicators["momentum_osc"]
         rma_cloud_fast_arr = gate_indicators["rma_cloud_fast_15"]
         dynamic_flow_trend_arr = gate_indicators["dynamic_flow_trend_15"]
-        dynamic_flow_line_arr = gate_indicators["dynamic_flow_line_15"]
         cpr_ok = bool(gate_indicators.get('cpr_ok', not cfg.ENABLE_CPR))
         nr_cpr = float(gate_indicators.get('nr_cpr', float('nan')))
         prev_day_close = gate_indicators.get('prev_day_close', float('nan'))
@@ -855,10 +850,6 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
         # Ichimoku crosses (cloud / TK / kijun) use their own TF, independent of Dynamic Flow.
         _ichimoku_cross_tf = getattr(cfg, "ICHIMOKU_CROSS_ALERT_TF", "5m")
         _use_5m_ichimoku_cross = (_ichimoku_cross_tf == "5m")
-
-        # Dynamic Flow cross keeps the original CROSS_ALERT_TF.
-        _df_cross_tf = getattr(cfg, "CROSS_ALERT_TF", "5m")
-        _use_5m_df_cross = (_df_cross_tf == "5m")
 
         # Ichimoku cloud — used by the cloud-cross alerts only.
         if _use_5m_ichimoku_cross and i5 >= 1:
@@ -1128,55 +1119,9 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             cirrus_ok_buy = None
             cirrus_ok_sell = None
 
-        dynamic_flow_cross_up = False
-        dynamic_flow_cross_down = False
-
-        if cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT and cfg.DYNAMIC_FLOW_RIBBON_ENABLED:
-            if _use_5m_df_cross and i5 >= 1:
-                df_trend_5m = gate_indicators["dynamic_flow_trend_5m"]
-                df_line_5m = gate_indicators["dynamic_flow_line_5m"]
-                df_curr_5 = df_trend_5m[i5]
-                df_line_c = df_line_5m[i5]
-                df_line_p = df_line_5m[i5 - 1]
-                c_prev_5 = data_5m.close[i5 - 1]
-                c_curr_5 = data_5m.close[i5]
-                # 15m must be green (bullish = -1.0) for a buy cross
-                df_15m_green = bool(np.isclose(dynamic_flow_curr, -1.0, atol=1e-9))
-                df_15m_red = bool(np.isclose(dynamic_flow_curr, 1.0, atol=1e-9))
-                if (not np.isnan(df_curr_5) and not np.isnan(df_line_c)
-                        and not np.isnan(df_line_p) and not np.isnan(c_prev_5)):
-                    dynamic_flow_cross_up = bool(
-                        np.isclose(df_curr_5, -1.0, atol=1e-9)
-                        and c_prev_5 < df_line_p
-                        and c_curr_5 > df_line_c
-                        and df_15m_green
-                    )
-                    dynamic_flow_cross_down = bool(
-                        np.isclose(df_curr_5, 1.0, atol=1e-9)
-                        and c_prev_5 > df_line_p
-                        and c_curr_5 < df_line_c
-                        and df_15m_red
-                    )
-            elif i15 >= 1:
-                dynamic_flow_line_curr = dynamic_flow_line_arr[i15]
-                dynamic_flow_line_prev = dynamic_flow_line_arr[i15 - 1]
-                if (not np.isnan(dynamic_flow_curr) and not np.isnan(dynamic_flow_line_curr)
-                        and not np.isnan(dynamic_flow_line_prev) and not np.isnan(close_prev)):
-                    dynamic_flow_cross_up = bool(
-                        np.isclose(dynamic_flow_curr, -1.0, atol=1e-9)
-                        and close_prev < dynamic_flow_line_prev
-                        and close_curr > dynamic_flow_line_curr
-                    )
-                    dynamic_flow_cross_down = bool(
-                        np.isclose(dynamic_flow_curr, 1.0, atol=1e-9)
-                        and close_prev > dynamic_flow_line_prev
-                        and close_curr < dynamic_flow_line_curr
-                    )
-
-        # ── Gaussian Filter Trend line cross (same structure as the Dynamic Flow cross) ──
+        # ── Gaussian Filter Trend line cross ──
         gaussian_cross_up = False
         gaussian_cross_down = False
-
         if cfg.ENABLE_GAUSSIAN_CROSS_ALERT and cfg.GAUSSIAN_TREND_ENABLED:
             if cfg.GAUSSIAN_CROSS_TF == "5m" and i5 >= 1:
                 g_dir_5m = gate_indicators["gaussian_trend_dir_5m"]
@@ -1218,55 +1163,9 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
                         and close_curr < g_line_curr
                     )
 
-        # ── Cirrus Cloud cross: the 15m close crosses the TOP Cirrus line while the cloud is
-        # green (buy), or the BOTTOM line while it is red (sell). CIRRUS_CROSS_TF picks the Cirrus:
-        # '5m' = the 5m Cirrus read at the 5m bar that closes with this 15m candle (and the one
-        # before it for the previous close); '15m' = a Cirrus calculated on 15m closes. ──
-        cirrus_cross_up = False
-        cirrus_cross_down = False
-
-        if cfg.ENABLE_CIRRUS_CROSS_ALERT and cfg.CIRRUS_CLOUD_ENABLED and i15 >= 1:
-            _cx_up = _cx_dn = False
-            _cx_top_c = _cx_top_p = _cx_bot_c = _cx_bot_p = float("nan")
-            if cfg.CIRRUS_CROSS_TF == "5m":
-                _t15 = int(normalize_timestamp(int(data_15m.ts[i15])))
-                _want = np.array([_t15 + 600, _t15 - 300], dtype=np.int64)   # last 5m bar of this / the previous 15m candle
-                _pos = np.searchsorted(ts_5m_arr, _want)
-                if (np.all(_pos < len(ts_5m_arr))
-                        and int(ts_5m_arr[_pos[0]]) == int(_want[0])
-                        and int(ts_5m_arr[_pos[1]]) == int(_want[1])):
-                    _jc, _jp = int(_pos[0]), int(_pos[1])
-                    _cx_up = bool(gate_indicators["cirrus_trend_up_5m"][_jc])
-                    _cx_dn = bool(gate_indicators["cirrus_trend_dn_5m"][_jc])
-                    _cx_top_c = float(gate_indicators["cirrus_top_5m"][_jc])
-                    _cx_top_p = float(gate_indicators["cirrus_top_5m"][_jp])
-                    _cx_bot_c = float(gate_indicators["cirrus_bot_5m"][_jc])
-                    _cx_bot_p = float(gate_indicators["cirrus_bot_5m"][_jp])
-            else:
-                _cx_up = bool(gate_indicators["cirrus_up_15"][i15])
-                _cx_dn = bool(gate_indicators["cirrus_dn_15"][i15])
-                _cx_top_c = float(gate_indicators["cirrus_top_15"][i15])
-                _cx_top_p = float(gate_indicators["cirrus_top_15"][i15 - 1])
-                _cx_bot_c = float(gate_indicators["cirrus_bot_15"][i15])
-                _cx_bot_p = float(gate_indicators["cirrus_bot_15"][i15 - 1])
-            if not np.isnan(close_prev):
-                cirrus_cross_up = bool(
-                    _cx_up
-                    and not np.isnan(_cx_top_c) and not np.isnan(_cx_top_p)
-                    and close_prev < _cx_top_p
-                    and close_curr > _cx_top_c
-                )
-                cirrus_cross_down = bool(
-                    _cx_dn
-                    and not np.isnan(_cx_bot_c) and not np.isnan(_cx_bot_p)
-                    and close_prev > _cx_bot_p
-                    and close_curr < _cx_bot_c
-                )
-
-        #Momentum Oscillator zero-line cross (same structure as the Dynamic Flow cross) ──
+        # Momentum Oscillator zero-line cross ──
         momentum_cross_up = False
         momentum_cross_down = False
-
         if cfg.ENABLE_MOMENTUM_CROSS_ALERT and cfg.MOMENTUM_OSCILLATOR_ENABLED:
             if cfg.MOMENTUM_CROSS_TF == "5m" and i5 >= 1:
                 mom_5m = gate_indicators["momentum_osc_5m"]
@@ -1571,9 +1470,10 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
         _rt_any = bool(rev_turn_buy or rev_turn_sell)
         reversal_candidate = _pbt_any or _rt_any or (
             (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
-             or cfg.ENABLE_DYNAMIC_FLOW_CROSS_ALERT or cfg.ENABLE_FIB_REVERSAL_ALERT
+             or cfg.ENABLE_FIB_REVERSAL_ALERT
              or cfg.ENABLE_MOMENTUM_CROSS_ALERT or cfg.ENABLE_GAUSSIAN_CROSS_ALERT
-             or cfg.ENABLE_CIRRUS_CROSS_ALERT
+             or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
+             or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
              or cfg.ENABLE_HIDDEN_DIV_ALERT
              or cfg.ENABLE_TRENDLINE_ALERTS)
             and (buy_trend_common_relaxed or sell_trend_common_relaxed or early_trend_buy or early_trend_sell)
@@ -1758,10 +1658,8 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             choch_poi_tap_buy=choch_poi_tap_buy, choch_poi_tap_sell=choch_poi_tap_sell,
             atr_short_arr=atr_short_arr,
             tl_events=tl_events, tl_reasons=tl_reasons,
-            dynamic_flow_cross_up=dynamic_flow_cross_up, dynamic_flow_cross_down=dynamic_flow_cross_down,
             momentum_cross_up=momentum_cross_up, momentum_cross_down=momentum_cross_down,
             gaussian_cross_up=gaussian_cross_up, gaussian_cross_down=gaussian_cross_down,
-            cirrus_cross_up=cirrus_cross_up, cirrus_cross_down=cirrus_cross_down,
             ppo_gate_momentum_ok_buy=ppo_gate_momentum_ok_buy,
             ppo_gate_momentum_ok_sell=ppo_gate_momentum_ok_sell,
             rsi_guard_momentum_ok_buy=rsi_guard_momentum_ok_buy,
