@@ -6112,7 +6112,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     }, None
                 elif reconfirmed is False:
                     logger_pair.warning(
-                        f"[{pair_name}] 🔁 Confirmed repaint in send-queue window �� "
+                        f"[{pair_name}] 🔁 Confirmed repaint in send-queue window — ""
                         f"alert suppressed, dedup claim released (nothing was sent)"
                     )
                     DEDUP_STATS["kept_repaint"] += 1
