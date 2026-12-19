@@ -355,7 +355,7 @@ def _clean_setup_title(title: str) -> str:
 def _leading_emoji(title: str) -> str:
     """Take the leading emoji/symbol run from an alert title.
     e.g. '🟢🔄 Strong Reversal BUY' → '🟢🔄'
-         '🌊🟢 Dynamic Flow Cross BUY' → '🌊🟢'
+         '🌊🟢 Dynamic Flow Retest BUY' → '🌊🟢'
          '🔴🌀 Fib Pivot Reversal SELL' → '🔴🌀'
     Falls back to empty string if none found.
     """
@@ -1780,7 +1780,7 @@ def _merge_enabled() -> bool:
     return getattr(cfg, "ALERT_MERGE_SAME_CANDLE", False) is True
 
 async def merge_into_confluence(tg: Any, pair: str, direction: str, ts: int, names: List[str]) -> bool:
-    """Show later same-candle signals (EMA21 / SMC / Elliott) on the setup line of
+    """Show later same-candle signals (Elliott) on the setup line of
     the confluence message already sent for the same pair, direction and candle,
     by editing that message. Display only: the caller still does all of its own
     claims, caps, one-trade verdicts and recording, and treats True as "delivered".
@@ -1836,7 +1836,7 @@ def _dominant_sell(bias_context: Optional[BiasContext]) -> bool:
     return bias_context is not None and bias_context.down_pct > bias_context.up_pct
 
 async def send_stage_message(tg: Any, message: str, direction: Optional[str], bias_context: Optional[BiasContext]) -> bool:
-    """Send a message built by the EMA21 / SMC / Elliott stage, as ONE message with the alerts
+    """Send a message built by the Elliott stage, as ONE message with the alerts
     already sent for the same candle (ALERT_MERGE_SAME_CANDLE). The stage message is cut into
     its pair block(s) (everything up to the last divider line) and its footer (bias bar and date
     line). When a message sent earlier in this run has the same footer, has no Took/Skip buttons
@@ -2583,7 +2583,7 @@ def _div_momentum(h: Any, l: Any, c: Any) -> Optional[np.ndarray]:
         return None
 
 def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int], v: Any = None) -> Dict[int, Dict[str, Any]]:
-    """For the modules that run outside _eval_alerts (SMC, Elliott): {closed-candle index: {"div_info_buy": ...,
+    """For the modules that run outside _eval_alerts (Elliott): {closed-candle index: {"div_info_buy": ...,
     "div_info_sell": ...}} from plain 15m OHLC arrays, using the same detector and oscillators as the main loop
     (PPO(7,16,5) histogram, Smoothed RSI(14,9,5)). Stateless: each index sees only candles up to itself.
     {} when both divergence rules are off, there is nothing to evaluate, or anything fails (callers then treat the
@@ -2607,7 +2607,7 @@ def divergence_contexts(o: Any, h: Any, l: Any, c: Any, idxs: List[int], v: Any 
                     out[i][f"hid_info_{side}"] = _hidden_divergence_state(oo, hh, ll, cc, atr, hist, srsi, i, is_buy, cfg, vv, mmv)
         return out
     except Exception as exc:
-        logger.warning(f"divergence state for SMC / Elliott failed (not blocking): {exc!r}")
+        logger.warning(f"divergence state for Elliott failed (not blocking): {exc!r}")
         return {}
 
 def divergence_block_reason(context: Dict[str, Any], alert_key: str) -> Optional[str]:
@@ -2620,7 +2620,7 @@ def divergence_block_reason(context: Dict[str, Any], alert_key: str) -> Optional
     return div_off_reason(context, alert_key)
 
 def divergence_fields_from_info(info: Optional[Dict[str, Any]], alert_key: str, pb_state: Optional[str] = None) -> Dict[str, Any]:
-    """Flat fields stored with a Recorded / Shadowed row (shared by the MACD and EMA21 paths).
+    """Flat fields stored with a Recorded / Shadowed row (shared by the alert paths).
     div_would_block = 1 when the rule would stop this alert (it is only really stopped in live mode)."""
     out: Dict[str, Any] = {}
     if pb_state:
@@ -6477,7 +6477,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     await _refund_alert_budget(len(alerts_to_send))
                 logger_pair.error(
                     f"Alert dispatch exception for {pair_name}: {e} | "
-                    f"State NOT marked ACTIVE, dedup key retained, budget refunded — "
+                    f"State NOT marked ACTIVE, dedup key retained, budget refunded ��� "
                     f"will not retry until window expires"
                 )
         if all_state_changes:

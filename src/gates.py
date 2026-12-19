@@ -52,7 +52,7 @@ def legacy_common_wick_check(
     allow_early: bool = False,
 ) -> Dict[str, Tuple[bool, str, Dict[str, Any]]]:
     """The ONE definition of "passes the legacy common conditions" for every module that sits
-    outside the legacy alert pipeline (Elliott, EMA21 and the line retests).
+    outside the main alert checks (Elliott, and the EMA21 / line-retest detector).
 
     Per side:   ok  <=>  buy_trend_common_relaxed  AND  (buy wick ratio <= MIN_WICK_RATIO
                          OR a bullish reversal candle)            (sell mirrored)

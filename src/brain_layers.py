@@ -61,7 +61,7 @@ LAYER_OF: Dict[str, str] = {
     "pathrecon": INFRA, "feedback": INFRA, "brain_layers": INFRA, "alert_registry": INFRA,
     # Elliott Wave wiring (Redis, Telegram, outcome rows) and its follow-up tracker
     "elliott_alerts": INFRA, "elliott_tracker": INFRA,
-    # 21 EMA breakout-retest wiring (Redis claims, shadow rows, Telegram message)
+    # 21 EMA / line breakout-retest detection (called from alerts._eval_alerts)
     "ema21_alerts": INFRA,
 }
 # Modules that must be pure computation: no Redis, no state store, no files.

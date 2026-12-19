@@ -136,8 +136,8 @@ def _jsonable(x: Any) -> Any:
     return x
 
 # ── the legacy common-relaxed + wick gate ────────────────────────────────
-# The check itself is gates.legacy_common_wick_check(), shared with the EMA21 / line retests and
-# SMC so the three modules cannot drift. This wrapper only keeps the veto / detail shape the
+# The check itself is gates.legacy_common_wick_check(), shared with the EMA21 / line retests
+# so the modules cannot drift. This wrapper only keeps the veto / detail shape the
 # Elliott analysis expects.
 def legacy_gate(pair: str, pd_15m: Any, i: int
                 ) -> Tuple[Optional[Dict[str, Optional[str]]], Dict[str, Dict[str, Any]]]:
