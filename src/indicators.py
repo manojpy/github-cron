@@ -1957,13 +1957,137 @@ def _choch_poi_tap(o, h, l, c, br, sweep_idx, is_buy, cfg_obj):
                 return True
     return False
 
-def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
+_CHOCH_FVG_QUALITY_RANK = {"basic": 1, "moderate": 2, "strong": 3}
+
+def _choch_fvg_candle_quality(o, h, l, c, j: int, is_buy: bool, atr_j: float, cfg_obj, pattern: str) -> int:
+    """CHOCH_FVG_REJECT rejection-candle grade for candle j in the trade direction:
+    0 = not a rejection candle (wrong colour or no range), 1 = basic (right colour only, or too much
+    wick on the other side), 2 = moderate, 3 = strong. `pattern` is the candlestick-pattern verdict
+    for candle j in this direction ('' = none)."""
+    rng = float(h[j]) - float(l[j])
+    if not rng > 0.0:
+        return 0
+    oj, cj = float(o[j]), float(c[j])
+    if is_buy:
+        if not cj > oj:
+            return 0
+        rej = oj - float(l[j])                  # lower wick
+        opp = float(h[j]) - cj                  # upper wick
+        close_loc = (cj - float(l[j])) / rng
+        engulf = bool(j >= 1 and c[j - 1] < o[j - 1] and cj >= float(o[j - 1]) and oj <= float(c[j - 1]))
+    else:
+        if not cj < oj:
+            return 0
+        rej = float(h[j]) - oj                  # upper wick
+        opp = cj - float(l[j])                  # lower wick
+        close_loc = (float(h[j]) - cj) / rng
+        engulf = bool(j >= 1 and c[j - 1] > o[j - 1] and cj <= float(o[j - 1]) and oj >= float(c[j - 1]))
+    body = abs(cj - oj)
+    body_pct, rej_pct, opp_pct = body / rng, rej / rng, opp / rng
+    if opp_pct > cfg_obj.CHOCH_FVG_MAX_OPPOSITE_WICK_PCT:
+        return 1
+    body_atr_ok = bool(atr_j > 0.0 and body / atr_j >= cfg_obj.CHOCH_FVG_MIN_BODY_ATR)
+    wick_candle = bool(
+        rej_pct >= cfg_obj.CHOCH_FVG_MIN_REJECT_WICK_PCT
+        and body_pct >= cfg_obj.CHOCH_FVG_MIN_BODY_PCT and body_atr_ok
+    )
+    pattern_ok = bool(pattern) and (body_pct >= cfg_obj.CHOCH_FVG_MIN_BODY_PCT or "Pinbar" in pattern)
+    if not (engulf or pattern_ok or wick_candle):
+        return 1
+    strong = bool(
+        engulf or pattern_ok
+        or (wick_candle and body_pct >= cfg_obj.CHOCH_FVG_STRONG_BODY_PCT
+            and close_loc >= cfg_obj.CHOCH_FVG_STRONG_CLOSE_LOC)
+    )
+    return 3 if strong else 2
+
+def _choch_fvg_reject_scan(o, h, l, c, ts, i15: int, st, fvg_arr, atr, is_buy: bool, cfg_obj, reversal_fn):
+    """CHOCH_FVG_REJECT for one side. Walks the newest CHoCH events (LuxAlgo SMC, CHOCH_SMC_SCOPE) of
+    this direction that are at most CHOCH_FVG_MAX_AGE candles old. For each, every LuxAlgo Fair Value
+    Gap (_pine_fvg_flags) that completes on the CHoCH candle or within CHOCH_FVG_ASSOC_WINDOW candles
+    after it and is at least CHOCH_FVG_MIN_ATR ATR wide is followed candle by candle: a close through
+    the far edge (or midpoint, CHOCH_FVG_INVALIDATE_ON) cancels it; the first later candle that
+    touches the gap and closes in the trade direction with at least CHOCH_FVG_MIN_QUALITY is the
+    signal, and it counts only when that candle is i15 (live on that candle only).
+    Returns (ok, reason)."""
+    bias = 1 if is_buy else -1
+    side = 'Bullish' if is_buy else 'Bearish'
+    scope = cfg_obj.CHOCH_SMC_SCOPE
+    max_age = cfg_obj.CHOCH_FVG_MAX_AGE
+    assoc = cfg_obj.CHOCH_FVG_ASSOC_WINDOW
+    min_q = _CHOCH_FVG_QUALITY_RANK[cfg_obj.CHOCH_FVG_MIN_QUALITY]
+    use_ce = cfg_obj.CHOCH_FVG_INVALIDATE_ON == "ce"
+    min_gap_atr = cfg_obj.CHOCH_FVG_MIN_ATR
+    note: Optional[str] = None
+    for ev in reversed(st.events):
+        if ev.tag != 'CHoCH' or ev.bias != bias:
+            continue
+        if scope == 'internal' and not ev.internal:
+            continue
+        if scope == 'swing' and ev.internal:
+            continue
+        age = i15 - ev.bar
+        if age > max_age:
+            continue
+        if age < 1:
+            note = note or f"{side} CHoCH @idx{ev.bar} just formed, waiting for a Fair Value Gap and a rejection"
+            continue
+        first = max(ev.bar - 2, 0)
+        if any((ts[x] - ts[x - 1]) != 900 for x in range(first + 1, i15 + 1)):
+            note = note or f"{side} CHoCH @idx{ev.bar}: data gap before now @{i15}"
+            continue
+        for k in range(max(ev.bar, 2), min(ev.bar + assoc, i15 - 1) + 1):
+            if not fvg_arr[k]:
+                continue
+            if is_buy:
+                near, far = float(l[k]), float(h[k - 2])          # gap = [far, near]; price returns down into it
+                size = near - far
+            else:
+                near, far = float(h[k]), float(l[k - 2])          # gap = [near, far]; price returns up into it
+                size = far - near
+            atr_k = float(atr[k])
+            if not (atr_k > 0.0 and size >= min_gap_atr * atr_k):
+                continue
+            inval = (near + far) * 0.5 if use_ce else far
+            for j in range(k + 1, i15 + 1):
+                cj = float(c[j])
+                if (is_buy and cj <= inval) or ((not is_buy) and cj >= inval):
+                    note = note or f"{side} FVG @idx{k} cancelled: close {cj:.4g} through {'midpoint' if use_ce else 'far edge'} {inval:.4g}"
+                    break
+                if (is_buy and float(l[j]) > near) or ((not is_buy) and float(h[j]) < near):
+                    continue                                       # has not touched the gap yet
+                pattern = ""
+                if reversal_fn is not None:
+                    rb, rs, pname = reversal_fn(j)
+                    pattern = pname if (rb if is_buy else rs) else ""
+                q = _choch_fvg_candle_quality(o, h, l, c, j, is_buy, float(atr[j]), cfg_obj, pattern)
+                if q < min_q:
+                    continue
+                if j != i15:
+                    note = note or f"{side} FVG @idx{k}: rejection already printed @idx{j}"
+                    break
+                grade = {1: "basic", 2: "moderate", 3: "strong"}[q]
+                return True, (
+                    f"{side} {'internal' if ev.internal else 'swing'} CHoCH FVG rejection (SMC): "
+                    f"close {c[ev.bar]:.4g} broke {ev.level:.4g} @idx{ev.bar} | "
+                    f"FVG {min(near, far):.4g}-{max(near, far):.4g} ({size / atr_k:.2f} ATR) @idx{k} | "
+                    f"{grade} rejection candle{(' (' + pattern + ')') if pattern else ''} "
+                    f"{age} candles after the CHoCH"
+                )
+            else:
+                note = note or f"{side} FVG @idx{k}: no qualifying rejection candle yet"
+    return False, note
+
+def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj, reversal_fn: Optional[Callable[[int], Tuple[bool, bool, str]]] = None):
     """CHoCH alert = the Smart Money Concepts [LuxAlgo] CHoCH, exactly: a close that breaks the
     last internal (length 5) and/or swing (OB_LOOKBACK_CANDLES) pivot AGAINST the current
     structure trend (calculate_smc_structure). The signal is live for CHOCH_PERSISTENCE_CANDLES
     closed candles after the break while the close stays beyond the broken level.
     CHOCH_REQUIRE_FVG / CHOCH_CHECK_POI_TAP stay as the bot's own optional confluence
     (an unfilled Pine FVG, or an order-block tap, between the broken pivot and the break).
+    With CHOCH_FVG_REJECT the signal is instead the first strong rejection candle that returns
+    into a Fair Value Gap formed by the CHoCH (_choch_fvg_reject_scan); `reversal_fn(k)` supplies
+    the candlestick-pattern verdict (bullish, bearish, name) for candle k.
     atr_short_arr is unused; kept so the gates.py call does not change."""
     pair = PAIR_ID.get() or "?"
     n = len(c)
@@ -1981,6 +2105,20 @@ def _choch_gate_reason(o, h, l, c, ts, atr_short_arr, i15, cfg_obj):
         swing_len=cfg_obj.OB_LOOKBACK_CANDLES, internal_len=5,
         internal_confluence=cfg_obj.CHOCH_INTERNAL_CONFLUENCE_FILTER,
     )
+    if getattr(cfg_obj, "CHOCH_FVG_REJECT", False):
+        fvg_bull, fvg_bear = _pine_fvg_flags(o[:end], h[:end], l[:end], c[:end])
+        atr_fvg = calculate_atr_rma(h[:end], l[:end], c[:end], cfg_obj.CHOCH_FVG_ATR_LEN)
+        ok_buy, why_buy = _choch_fvg_reject_scan(
+            o, h, l, c, ts, i15, st, fvg_bull, atr_fvg, True, cfg_obj, reversal_fn)
+        ok_sell, why_sell = _choch_fvg_reject_scan(
+            o, h, l, c, ts, i15, st, fvg_bear, atr_fvg, False, cfg_obj, reversal_fn)
+        why = why_buy if ok_buy else (why_sell if ok_sell else (why_buy or why_sell))
+        logger.debug(
+            f"[{pair}] CHoCH FVG-reject diag | ok_buy={ok_buy} ok_sell={ok_sell} | "
+            f"reason={why or 'no SMC CHoCH found'}"
+        )
+        return ok_buy, ok_sell, why, ok_buy, ok_sell, False, False
+
     fvg_bull, fvg_bear = _pine_fvg_flags(o, h, l, c)
     fvg_removed = _pine_fvg_removal_bars(h, l, fvg_bull, fvg_bear, i15)
 

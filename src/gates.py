@@ -1570,11 +1570,15 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
         choch_fvg_buy = choch_fvg_sell = False
         choch_poi_tap_buy = choch_poi_tap_sell = False
         if cfg.ENABLE_CHOCH_ALERT:
+            _choch_rev_fn = (
+                (lambda _k: detect_reversal_candle_pattern_with_context(data_15m, int(_k))[:3])
+                if cfg.CHOCH_FVG_REJECT else None
+            )
             (choch_gate_ok_buy, choch_gate_ok_sell, choch_reason, choch_fvg_buy, choch_fvg_sell,
              choch_poi_tap_buy, choch_poi_tap_sell) = await asyncio.to_thread(
                 _choch_gate_reason,
                 data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
-                atr_short_arr, i15, cfg,
+                atr_short_arr, i15, cfg, _choch_rev_fn,
             )
             if choch_reason:
                 logger_pair.debug(f"[{pair_name}] CHoCH gate: {choch_reason}")
