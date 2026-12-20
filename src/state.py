@@ -1559,7 +1559,9 @@ class RedisStateStore:
         merged: Dict[str, int] = {}
         if self.degraded or not self._redis:
             return dict(updates)
-        raw = await self.get_metadata(self.LAST_SUCCESSFUL_CANDLES_KEY)
+        _read_ok, raw = await self.read_metadata_checked(self.LAST_SUCCESSFUL_CANDLES_KEY)
+        if not _read_ok:
+            return dict(updates)     # a failed read must not turn into "empty" and overwrite the stored map
         if raw:
             try:
                 data = json_loads(raw)
@@ -2909,6 +2911,10 @@ class RedisStateStore:
         except Exception as e:
             logger.warning(f"[{pair}] book_check_and_reserve failed (fail open): {e}")
             return True, 0, cap
+
+    def book_release(self, pair: str) -> None:
+        """Give back the slot book_check_and_reserve() took for `pair` when its alert is not sent. No I/O."""
+        self.__dict__.get("_book_reserved", {}).pop(pair, None)
 
     def note_recorded_this_run(self, pair: str, alert_key: str, direction: str, entry_ts: int) -> None:
         """Remember a Recorded trade written in this run (see get_active_trade). No I/O."""

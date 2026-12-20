@@ -263,13 +263,19 @@ class TelegramQueue:
         since every existing call site depends on send() returning bool.
         Returns None on failure — treat the same as a failed send()."""
         try:
-            return await asyncio.wait_for(
+            _mid = await asyncio.wait_for(
                 self._send_impl_with_markup(message, reply_markup),
                 timeout=self._send_budget_sec(),
             )
+            if _mid is not None:
+                self.sent_ok += 1
+            else:
+                self.sent_failed += 1
+            return _mid
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            self.sent_failed += 1
             logger.error(f"Telegram send_with_markup failed: {e}")
             if cfg.FAIL_ON_TELEGRAM_DOWN:
                 raise
@@ -5058,9 +5064,9 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                         macro_multiplier = Constants.MACRO_MULT_MODERATE
                     else:
                         macro_multiplier = Constants.MACRO_MULT_FULL
-                if relative_strength is not None and relative_strength > 0:
+                _rs_dir = None if relative_strength is None else (relative_strength if is_buy_batch else -relative_strength)
+                if _rs_dir is not None and _rs_dir > 0:
                     macro_multiplier = max(1.0, macro_multiplier * Constants.MACRO_RS_EASE_FACTOR)
-
             macro_shadow = {
                 "correlation": None if np.isnan(corr) else round(corr, 3),
                 "relative_strength": None if relative_strength is None else round(relative_strength, 5),
@@ -6020,6 +6026,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
         async def _release_dedup_claims() -> None:
             """Releases whichever kind of claim was taken in step 4 above."""
             DEDUP_STATS["released"] += 1
+            sdb.book_release(pair_name)      # an alert that is not sent must not keep its directional-book slot
             if coalesced_dedup_key:
                 await sdb.release_recent_alert(pair_name, coalesced_dedup_key)
             else:
