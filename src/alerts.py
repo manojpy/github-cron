@@ -653,8 +653,11 @@ async def _record_counterfactual_block(sdb: "RedisStateStore", pair_name: str, a
     # Structured "why rejected" surface (roadmap #26)
     if getattr(cfg, "ENABLE_ALERT_WHY_REJECTED", True) and logger_pair is not None:
         try:
+            _gate_refused = block_reason in ("pbt_confirm_gate", "pbt_confirm_wick", "hidden_div_gate", "hidden_div_wick")
             for title, _extra, alert_key in alerts_to_send:
                 detail_bits = [f"reason={block_reason}"]
+                if _gate_refused:
+                    detail_bits.append(str(_extra))     # "Trigger level broken, entry blocked: <failing component>"
                 if effective_score is not None and effective_required is not None:
                     # effective score (after cluster/macro adjustments) vs the
                     # floor it had to clear; "x/y" read like a fraction of a total.
@@ -667,7 +670,7 @@ async def _record_counterfactual_block(sdb: "RedisStateStore", pair_name: str, a
                         detail_bits.append(f"conf={sc:.1f}/{tot:.1f}")
                 logger_pair.info(
                     f"🧠 BRAIN FILTER | {pair_name} {alert_key} | "
-                    f"Signal gates: PASS | Action: BLOCKED | "
+                    f"Signal gates: {'REFUSED' if _gate_refused else 'PASS'} | Action: BLOCKED | "
                     + " | ".join(detail_bits)
                 )
         except Exception as e:
@@ -2737,28 +2740,54 @@ def _join_lines(*parts: Optional[str]) -> Optional[str]:
 # real alerts: (pair, dedup_key, escaped_block, side, candle_ts). One process = one run,
 # so a module list is safe; it is emptied by flush_pullback_watch().
 _PULLBACK_WATCH_QUEUE: List[Tuple[str, str, str, str, int]] = []
-# Unescaped lines of the pullback TRIGGER and the hidden-divergence TRIGGER heads-ups queued this run, keyed by
-# (pair, side, candle ts). flush_pullback_watch() joins the two of one candle into ONE message.
+# Unescaped lines of the pullback TRIGGER ("pbt"), hidden-divergence TRIGGER ("hid") and reversal TRIGGER ("rev")
+# heads-ups queued this run, keyed by (pair, side, candle ts). flush_pullback_watch() joins the ones of one
+# pair, side and candle into ONE message.
 _TRIGGER_PARTS: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
-# (pair, dedup key of the joined message) -> dedup key of the other heads-up, so a failed send releases both claims
-_TRIGGER_EXTRA_KEYS: Dict[Tuple[str, str], str] = {}
-
+# (pair, dedup key of the joined message) -> dedup keys of the other heads-ups, so a failed send releases every claim
+_TRIGGER_EXTRA_KEYS: Dict[Tuple[str, str], List[str]] = {}
 
 def _combine_trigger_parts(parts: Dict[str, Any]) -> str:
-    """One heads-up for a candle that is both a pullback TRIGGER and a hidden-divergence TRIGGER. Built from the
-    hidden-divergence lines (they already carry the pullback depth, the trigger candle and the entry level);
-    the pullback heading mark is added and the pullback's own notes (earlier trigger broken, divergence risk) are kept."""
-    hid, pbt = parts["hid"], parts["pbt"]
-    lines = list(hid["lines"])
-    lines[0] = lines[0].replace("🔥", "🔥↩️", 1)
-    if not any(x.startswith("Deep Pullback:") for x in lines):
-        lines.insert(2 if len(lines) > 2 else len(lines), pbt["pb_line"])
-    for x in pbt["extra"]:
-        if x.startswith("🚨"):
-            lines.insert(0, x)
-        else:
-            lines.insert(1, x)
-    return "\n".join(escape_markdown_v2(x) for x in lines)
+    """ONE heads-up for a candle that raised more than one trigger heads-up on the same pair and side: the pullback
+    TRIGGER (pbt), the hidden-divergence TRIGGER (hid) and the reversal TRIGGER (rev: Strong / Fib / Order Block
+    reversal, or the Elliott stage). The hid lines (they already carry the pullback depth, the trigger candle and the
+    entry level) are the base when present, else the pbt lines, else the rev lines. The pullback heading mark is added
+    and the pullback's own notes (earlier trigger broken, divergence risk) are kept. The reversal adds one line:
+    its own description, plus its trigger / void level when those differ from the base."""
+    if "hid" in parts:
+        lines = list(parts["hid"]["lines"])
+        if "pbt" in parts:
+            pbt = parts["pbt"]
+            lines[0] = lines[0].replace("🔥", "🔥↩️", 1)
+            if not any(x.startswith("Deep Pullback:") for x in lines):
+                lines.insert(2 if len(lines) > 2 else len(lines), pbt["pb_line"])
+            for x in pbt["extra"]:
+                if x.startswith("🚨"):
+                    lines.insert(0, x)
+                else:
+                    lines.insert(1, x)
+    elif "pbt" in parts:
+        lines = list(parts["pbt"]["lines"])
+    else:
+        lines = list(parts["rev"]["lines"])
+    rev = parts.get("rev")
+    if rev is not None and len(parts) > 1:
+        h = next((i for i, x in enumerate(lines) if "heads-up, not an entry yet" in x), 0)
+        for dot in ("🔵", "🟣"):
+            if dot in lines[h]:
+                lines[h] = lines[h].replace(dot, "🔁" + dot, 1)
+                break
+        buy = bool(rev["buy"])
+        also = str(rev["also"])
+        entry_line = next((x for x in lines if x.startswith(("Entry only if", "The alert comes", "Early-entry"))), "")
+        v = next((i for i, x in enumerate(lines) if x.startswith("Void on a close")), len(lines))
+        void_line = lines[v] if v < len(lines) else ""
+        if str(rev["level_txt"]) not in entry_line:
+            also += f" Its trigger level is {rev['level_txt']}."
+        if str(rev["stop_txt"]) not in void_line:
+            also += f" Void on a close {'below' if buy else 'above'} {rev['stop_txt']}."
+        lines.insert(v, "🔁 " + also)
+    return "\\n".join(escape_markdown_v2(x) for x in lines)
 
 async def send_pullback_watch(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger) -> int:
     """Informational WATCH: pullback shows exhaustion, trigger candle not closed yet.
@@ -2906,6 +2935,11 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                  "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))})
             if divergence_vetoes(context, _dv_key):
                 continue
+        if not await _headsup_ichi_allows(
+                sdb, gr.pair_name, side, int(gr.ts_curr), _headsup_ichi_from_gate(gr, side),
+                {"level": float(level), "stop_level": float(stop), "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))},
+                logger_pair, kind="pullback_trigger", label="pullback trigger"):
+            continue
         dedup_key = f"pbtrig_{side}_{info.get('ts')}"
         claim = await sdb.claim_recent_alert(
             gr.pair_name, dedup_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC),
@@ -2951,8 +2985,10 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                 lines.append(
                     "⏸ Cooldown — recording paused until the "
                     f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
+
         _TRIGGER_PARTS.setdefault((gr.pair_name, side, int(gr.ts_curr)), {})["pbt"] = {
             "key": dedup_key,
+            "lines": list(lines),
             "extra": [x for x in lines if x.startswith(("🚨", "ℹ️"))],
             "pb_line": (f"Deep Pullback: {float(info.get('retrace') or 0) * 100:.0f}% of the prior "
                         f"{'rise' if is_buy else 'fall'}, {float(info.get('depth_atr') or 0):.1f} ATR deep."),
@@ -3044,6 +3080,10 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
                 await sdb.log_candidate_event(gr.pair_name, f"hidden_div_{tier}", side, int(gr.ts_curr),
                                               "hidden_div_suppressed_open_trade", _extra)
                 continue
+        if deliver and tier == "trigger" and not await _headsup_ichi_allows(
+                sdb, gr.pair_name, side, int(gr.ts_curr), _headsup_ichi_from_gate(gr, side), _extra, logger_pair,
+                kind="hidden_div_trigger", label="hidden divergence trigger"):
+            continue
         if deliver and len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
             break               # no claim taken, so the heads-up is offered again next run
         dedup_key = f"hidtrig_{side}_{pick.get('ts')}" if tier == "trigger" else watch_key
@@ -3141,6 +3181,19 @@ def _headsup_ichi_state(is_buy: bool, close: Any, cloud_upper: Any, cloud_lower:
         return False
     return bool(c > u and bool(future_green)) if is_buy else bool(c < l and bool(future_red))
 
+def _headsup_ichi_from_gate(gr: GateResult, side: str) -> Optional[bool]:
+    """HEADSUP_ICHIMOKU_FILTER test on the gate candle of a GateResult (the pullback / hidden-divergence trigger
+    heads-ups). None = filter off (nothing checked), False = cloud unreadable (fail closed)."""
+    if str(cfg.HEADSUP_ICHIMOKU_FILTER) == "off":
+        return None
+    try:
+        _gi, _k = gr.gate_indicators, int(gr.i15)
+        return _headsup_ichi_state(
+            side == "buy", gr.close_curr, _gi["ichimoku_cloud_upper"][_k], _gi["ichimoku_cloud_lower"][_k],
+            _gi["ichimoku_future_green"][_k], _gi["ichimoku_future_red"][_k])
+    except Exception:
+        return False
+
 
 def headsup_ichimoku_from_series(high: Any, low: Any, close: Any, idx: int, is_buy: bool) -> Optional[bool]:
     """HEADSUP_ICHIMOKU_FILTER for the heads-ups that have no GateResult (the Elliott stage): the Ichimoku test
@@ -3164,9 +3217,9 @@ def headsup_ichimoku_from_series(high: Any, low: Any, close: Any, idx: int, is_b
     except Exception:
         return False
 
-
 async def _headsup_ichi_allows(sdb: RedisStateStore, pair: str, side: str, ts: int, ok: Optional[bool],
-                               extra: Dict[str, Any], logger_pair: logging.Logger) -> bool:
+                               extra: Dict[str, Any], logger_pair: logging.Logger,
+                               kind: str = "reversal_trigger", label: str = "reversal") -> bool:
     """HEADSUP_ICHIMOKU_FILTER decision for one reversal heads-up that is about to be queued. ok None = not
     checked (filter off). A failing heads-up is still sent in shadow (one candidate row says the filter would
     have blocked it) and dropped in live (candidate row headsup_ichimoku_block). Returns True = go on."""
@@ -3177,13 +3230,12 @@ async def _headsup_ichi_allows(sdb: RedisStateStore, pair: str, side: str, ts: i
     if ok:
         return True
     if mode == "shadow":
-        await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts), "headsup_ichimoku_shadow", extra)
+        await sdb.log_candidate_event(pair, kind, side, int(ts), "headsup_ichimoku_shadow", extra)
         return True
-    logger_pair.info(f"[{pair}] reversal {side.upper()} heads-up not sent: HEADSUP_ICHIMOKU_FILTER "
+    logger_pair.info(f"[{pair}] {label} {side.upper()} heads-up not sent: HEADSUP_ICHIMOKU_FILTER "
                      f"(close not {'above the cloud with a green' if side == 'buy' else 'below the cloud with a red'} future cloud)")
-    await sdb.log_candidate_event(pair, "reversal_trigger", side, int(ts), "headsup_ichimoku_block", extra)
+    await sdb.log_candidate_event(pair, kind, side, int(ts), "headsup_ichimoku_block", extra)
     return False
-
 
 async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger, raw_alerts: Optional[List[Tuple[str, str, str]]] = None) -> int:
     """Early heads-up on the close of a TURN candle while a reversal setup (Strong Reversal, Fib Pivot
@@ -3285,6 +3337,7 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
         ]
         if cfg.REVERSAL_PB_FIRST_MODE == "live":
             lines[2] = _pbf_headsup_line(is_buy, level, int(cfg.REVERSAL_PB_CONFIRM_BARS))
+        _rev_also = lines[1]
         _dv_line = divergence_message_line(context, side, _keys, hidden=False)
         if _dv_line:
             if _dv_line.startswith("🚨"):
@@ -3298,6 +3351,10 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                 lines.append(
                     "⏸ Cooldown — recording paused until the "
                     f"{format_ist_time(_cd_hit + int(cfg.TRADE_CLOSE_COOLDOWN_CANDLES) * 900 + 900, '%H:%M IST')} candle")
+        _TRIGGER_PARTS.setdefault((gr.pair_name, side, int(gr.ts_curr)), {})["rev"] = {
+            "key": dedup_key, "lines": list(lines), "also": _rev_also, "buy": is_buy,
+            "level_txt": _fmt_level(level), "stop_txt": _fmt_level(stop),
+        }
         _PULLBACK_WATCH_QUEUE.append(
             (gr.pair_name, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines),
              side, int(gr.ts_curr))
@@ -3360,6 +3417,10 @@ async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: st
         f"within the next {n} candle{'s' if n > 1 else ''}. The regular alert still waits for the trend gate.",
         f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(stop)}. Price {_format_price(price)}",
     ]
+    if _extra.get("pb_first"):
+        lines[1] = f"{what} on the closed candle, after a {float(_extra.get('depth_atr') or 0):.1f} ATR {'fall' if is_buy else 'rally'}."
+        lines[2] = _pbf_headsup_line(is_buy, level, int(cfg.REVERSAL_PB_CONFIRM_BARS))
+    _rev_also = lines[1]
     div_line = without_hidden_line(div_line)
     if div_line:
         if str(div_line).startswith("🚨"):
@@ -3367,9 +3428,10 @@ async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: st
             lines[1] = lines[1].replace("🔁", "", 1)
         else:
             lines.append(str(div_line))
-    if _extra.get("pb_first"):
-        lines[1] = f"{what} on the closed candle, after a {float(_extra.get('depth_atr') or 0):.1f} ATR {'fall' if is_buy else 'rally'}."
-        lines[2] = _pbf_headsup_line(is_buy, level, int(cfg.REVERSAL_PB_CONFIRM_BARS))
+    _TRIGGER_PARTS.setdefault((pair, side, int(ts)), {})["rev"] = {
+        "key": dedup_key, "lines": list(lines), "also": _rev_also, "buy": is_buy,
+        "level_txt": _fmt_level(level), "stop_txt": _fmt_level(stop),
+    }
     _PULLBACK_WATCH_QUEUE.append((pair, dedup_key, "\n".join(escape_markdown_v2(x) for x in lines), side, int(ts)))
     return True
 
@@ -3400,12 +3462,12 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
     _PULLBACK_WATCH_QUEUE.clear()
     parts_by_key: Dict[Tuple[str, str], Tuple[Tuple[str, str, int], Dict[str, Any]]] = {}
     for _pk, _pv in list(_TRIGGER_PARTS.items()):
-        if "pbt" in _pv and "hid" in _pv:
-            parts_by_key[(_pk[0], _pv["pbt"]["key"])] = (_pk, _pv)
-            parts_by_key[(_pk[0], _pv["hid"]["key"])] = (_pk, _pv)
+        if len(_pv) >= 2:
+            for _part in _pv.values():
+                parts_by_key[(_pk[0], _part["key"])] = (_pk, _pv)
     _TRIGGER_PARTS.clear()
     if parts_by_key:
-        # A pullback TRIGGER and a hidden-divergence TRIGGER on the same pair / side / candle are ONE heads-up.
+        # Pullback, hidden-divergence and reversal TRIGGER heads-ups on the same pair / side / candle are ONE heads-up.
         merged: List[Tuple[str, str, str, str, int]] = []
         seen_parts: Set[Tuple[str, str, int]] = set()
         for it in items:
@@ -3416,8 +3478,8 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
             if hit[0] in seen_parts:
                 continue
             seen_parts.add(hit[0])
-            _hk, _pk2 = hit[1]["hid"]["key"], hit[1]["pbt"]["key"]
-            _TRIGGER_EXTRA_KEYS[(it[0], _hk)] = _pk2
+            _hk = (hit[1].get("hid") or hit[1].get("pbt") or hit[1]["rev"])["key"]
+            _TRIGGER_EXTRA_KEYS[(it[0], _hk)] = [p["key"] for p in hit[1].values() if p["key"] != _hk]
             merged.append((it[0], _hk, _combine_trigger_parts(hit[1]), it[3], it[4]))
         items = merged
     if not items:
@@ -3440,8 +3502,7 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
             await _log_watch_suppressed(sdb, it[0], {}, _open, it[4], logger_run, side=it[3])
             try:
                 await sdb.release_recent_alert(it[0], it[1])
-                _other = _TRIGGER_EXTRA_KEYS.pop((it[0], it[1]), None)
-                if _other:
+                for _other in _TRIGGER_EXTRA_KEYS.pop((it[0], it[1]), None) or []:
                     await sdb.release_recent_alert(it[0], _other)
             except Exception as e:
                 logger_run.debug(f"[{it[0]}] pullback WATCH claim release failed: {e}")
@@ -3479,8 +3540,7 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
             for it in chunk:
                 try:
                     await sdb.release_recent_alert(it[0], it[1])
-                    _other = _TRIGGER_EXTRA_KEYS.pop((it[0], it[1]), None)
-                    if _other:
+                    for _other in _TRIGGER_EXTRA_KEYS.pop((it[0], it[1]), None) or []:
                         await sdb.release_recent_alert(it[0], _other)
                 except Exception as e:
                     logger_run.debug(f"[{it[0]}] pullback WATCH claim release failed: {e}")
@@ -6245,7 +6305,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 }
             }, payload
 
-        # ════════════════════════════════════════════════════════════
+        # ═══════���════════════════════════════════════════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
         # ═══════════════════════════════════════════════════════════
         async def _refund_alert_budget(n: int) -> None:
@@ -6422,7 +6482,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                         # as processed so this exact candle is not re-evaluated.
                         await sdb.set_last_processed_candle_ts(pair_name, ts_curr)
                         logger_pair.info(
-                            f"🔔🎯🟢 Sent {len(alerts_to_send)} alerts for {pair_name} | "
+                            f"🔔����� Sent {len(alerts_to_send)} alerts for {pair_name} | "
                             f"Keys: {[ak for _, _, ak in alerts_to_send]}"
                         )
                     elif confirmation_blocked:
