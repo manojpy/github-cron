@@ -2200,5 +2200,63 @@ def test_elliott_reversal_headsup_respects_spike_guard(monkeypatch):
         [("XAUTUSD", s, True)], {"XAUTUSD": (calm, None, None)}, params, _mini_store(), LOG))
     assert calls == [("XAUTUSD", "sell")]
 
+# ======================================================================
+# PPO ±0.11 level cross edge semantics
+# ======================================================================
+def test_ppo_level_cross_edge_semantics():
+    """Boundary semantics of the PPO_CROSS_LEVEL (±0.11) alerts:
+    - `prev` exactly at the level counts as 'below' (allows firing).
+    - `curr` exactly at the level does NOT fire (strict > / <).
+    """
+    from bot_config import Constants
+    lvl = Constants.PPO_CROSS_LEVEL
+    
+    # Fetch the raw definitions
+    ppo_up_def = next(d for d in A.ALERT_DEFINITIONS if d.key == "ppo_up")
+    ppo_down_def = next(d for d in A.ALERT_DEFINITIONS if d.key == "ppo_down")
+    
+    # Base context that passes all non-PPO gates
+    base_ctx = {
+        "buy_common_wick": True,
+        "sell_common_wick": True,
+        "ppo_gate_curr": 0.0,  # well within PPO_RSI_GUARD limits
+    }
+    ppo_sig = {"prev": 0.0, "curr": 0.0}
+    rsi = {"prev": 50.0, "curr": 50.0}
+    
+    # --- BUY side (ppo_up) ---
+    # 1. Normal cross: fires
+    ppo = {"prev": 0.10, "curr": 0.12}
+    assert ppo_up_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is True
+    
+    # 2. prev exactly at level: fires (prev <= lvl is True)
+    ppo = {"prev": lvl, "curr": 0.12}
+    assert ppo_up_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is True
+    
+    # 3. curr exactly at level: does NOT fire (curr > lvl is False)
+    ppo = {"prev": 0.10, "curr": lvl}
+    assert ppo_up_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
+    
+    # 4. Both exactly at level: does NOT fire
+    ppo = {"prev": lvl, "curr": lvl}
+    assert ppo_up_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
+
+    # --- SELL side (ppo_down) ---
+    # 1. Normal cross: fires
+    ppo = {"prev": -0.10, "curr": -0.12}
+    assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is True
+    
+    # 2. prev exactly at -level: fires (prev >= -lvl is True)
+    ppo = {"prev": -lvl, "curr": -0.12}
+    assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is True
+    
+    # 3. curr exactly at -level: does NOT fire (curr < -lvl is False)
+    ppo = {"prev": -0.10, "curr": -lvl}
+    assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
+    
+    # 4. Both exactly at -level: does NOT fire
+    ppo = {"prev": -lvl, "curr": -lvl}
+    assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
+
 
 
