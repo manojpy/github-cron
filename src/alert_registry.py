@@ -50,7 +50,6 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("tl_retest_", "Trendline"),
     ("ob_reversal_", "Order-block"),
     ("ppo_signal_", "Trend continuation"),
-    ("ppo_zero_", "Trend continuation"),
     ("ppo_adaptive_", "Trend continuation"),
     ("ppohist_", "Trend continuation"),
     ("hist_rma_", "Trend continuation"),

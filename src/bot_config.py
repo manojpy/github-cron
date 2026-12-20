@@ -38,7 +38,7 @@ class BotConfig(BaseModel):
     RMA_50_PERIOD: int = Field(default=50, ge=10, le=200, description="RMA 50 period")
     RMA_200_PERIOD: int = Field(default=200, ge=50, le=500, description="RMA 200 period")
     VOLUME_EMA_LENGTH: int = Field(default=20, ge=2, le=100, description="EMA period for 15m volume, used as wide-CPR confirmation (candle volume > EMA)")
-    ENABLE_PPO_ALERTS: bool = Field(default=True, description="Master switch for PPO cross alerts: signal-line cross, zero-line cross, adaptive-threshold cross (6 alert types)")
+    ENABLE_PPO_ALERTS: bool = Field(default=True, description="Master switch for PPO cross alerts: signal-line cross, ±0.11 level cross, adaptive-threshold cross (6 alert types)")
     ENABLE_PPOHIST_ALERT: bool = Field(default=True, description="Enable PPO Histogram Reversal alerts (ppohist_buy/sell). Independent of ENABLE_PPO_GATE, which drives the unrelated PPO trend-gate/confluence logic")   
     ENABLE_RSI_ALERTS: bool = Field(default=True, description="Master switch for RSI cross alerts: EMA5 cross, adaptive-threshold cross (4 alert types). Independent of RSI_GUARD_ENABLED, which is an unrelated trend gate")
     ENABLE_HIST_RMA: bool = Field(default=True, description="Enable RMA 10/30 histogram reversal alerts")

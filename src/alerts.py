@@ -4827,6 +4827,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
     adx_val, adx_adaptive_threshold, adx_ok = gr.adx_val, gr.adx_adaptive_threshold, gr.adx_ok
     rvol_ok = gr.rvol_ok
     ppo_static_level = Constants.PPO_CROSS_STATIC
+    ppo_cross_level = Constants.PPO_CROSS_LEVEL
     buy_common, sell_common = gr.buy_common, gr.sell_common
     hist_curr, hist_m1, hist_m2, hist_m3 = context["hist_curr"], context["hist_m1"], context["hist_m2"], context["hist_m3"]
     hist_reversal_buy, hist_reversal_sell = context["hist_reversal_buy"], context["hist_reversal_sell"]
@@ -6534,11 +6535,37 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     reasons.append("PPO<-static blocked: Knox rejected candle")
                 else:
                     reasons.append(
-                        f"PPO<-{ppo_static_level:.2f} blocked: market filter "
+                    f"PPO<-{ppo_static_level:.2f} blocked: market filter "
+                    f"(adx_ok={adx_ok} [{adx_val:.1f} vs {adx_adaptive_threshold:.1f}], "
+                    f"rvol_ok={rvol_ok})"
+                )
+            if ppo_prev <= ppo_cross_level and ppo_curr > ppo_cross_level and not buy_common:
+                if not base_buy_trend:
+                    reasons.append(f"PPO>+{ppo_cross_level:.2f} blocked: base_buy_trend=False")
+                elif not confirmation_buy:
+                    reasons.append(f"PPO>+{ppo_cross_level:.2f} blocked: confirmation_buy=False (future cloud)")
+                elif not is_valid_for_buy:
+                    reasons.append(f"PPO>+{ppo_cross_level:.2f} blocked: Knox rejected candle")
+                else:
+                    reasons.append(
+                        f"PPO>+{ppo_cross_level:.2f} blocked: market filter "
                         f"(adx_ok={adx_ok} [{adx_val:.1f} vs {adx_adaptive_threshold:.1f}], "
                         f"rvol_ok={rvol_ok})"
-                    )      
+                    )
 
+            if ppo_prev >= -ppo_cross_level and ppo_curr < -ppo_cross_level and not sell_common:
+                if not base_sell_trend:
+                    reasons.append(f"PPO<-{ppo_cross_level:.2f} blocked: base_sell_trend=False")
+                elif not confirmation_sell:
+                    reasons.append(f"PPO<-{ppo_cross_level:.2f} blocked: confirmation_sell=False (future cloud)")
+                elif not is_valid_for_sell:
+                    reasons.append(f"PPO<-{ppo_cross_level:.2f} blocked: Knox rejected candle")
+                else:
+                    reasons.append(
+                        f"PPO<-{ppo_cross_level:.2f} blocked: market filter "
+                        f"(adx_ok={adx_ok} [{adx_val:.1f} vs {adx_adaptive_threshold:.1f}], "
+                        f"rvol_ok={rvol_ok})"
+                    )
             if rsi_prev <= rsi_ema_prev and rsi_curr > rsi_ema_curr:
                 if rsi_curr >= Constants.RSI_SIGNAL_CROSS_MAX_BUY:
                     reasons.append(f"RSI>EMA5 blocked: RSI={rsi_curr:.2f} ≥ cap {Constants.RSI_SIGNAL_CROSS_MAX_BUY:g}")
