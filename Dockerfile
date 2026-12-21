@@ -5,7 +5,7 @@
 # ---------- STAGE 1: UV INSTALLER ----------
 FROM python:3.15-slim-trixie AS uv-installer
 
-RUN pip install --no-cache-dir uv==0.13.15
+RUN pip install --no-cache-dir uv==0.14.0
 
 # ---------- STAGE 2: DEPENDENCIES BUILDER ----------
 FROM python:3.15-slim-trixie AS deps-builder
