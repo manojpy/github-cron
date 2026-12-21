@@ -3260,12 +3260,18 @@ async def _headsup_ichi_allows(sdb: RedisStateStore, pair: str, side: str, ts: i
 def _headsup_quality_from_context(context: Dict[str, Any], gr: GateResult, side: str) -> Tuple[bool, str]:
     """(ok, why) for HEADSUP_QUALITY_GATE_MODE on the trigger candle of a legacy heads-up:
     the shared *_common_relaxed_wick verdict (common-relaxed gate AND the relaxed wick-or-
-    reversal test). why names the first failing component when blocked."""
+    reversal test). Common-relaxed already includes CPR (effective_cpr_ok), trend, Ichimoku,
+    and the 45m Gaussian filter when enabled. why names the first failing component when
+    blocked (preferring 'cpr' when that is the failing piece)."""
     ok = bool(context.get(f"{side}_common_relaxed_wick", False))
     if ok or str(cfg.HEADSUP_QUALITY_GATE_MODE) == "off":
         return ok, ""
     try:
-        why = legacy_common_wick_check(gr.pair_name, gr.data_15m, gr.i15)[side][1] or "gate"
+        _detail = legacy_common_wick_check(gr.pair_name, gr.data_15m, gr.i15)[side]
+        why = str(_detail[1] or "gate")
+        # Prefer an explicit CPR label when the snapshot says CPR is the first failure.
+        if why in ("gate", "relaxed_common") and not bool((_detail[2] or {}).get("cpr", True)):
+            why = "cpr"
     except Exception:
         why = "gate_unavailable"
     return False, str(why)
@@ -3436,6 +3442,14 @@ async def send_blocked_confirm_notices(context: Dict[str, Any], gr: GateResult, 
     if not sdb or sdb.degraded:
         return 0
     queued = 0
+
+    # Gate-component refusals (cpr / trend / ichimoku / …) are already filtered at
+    # heads-up time by HEADSUP_QUALITY_GATE_MODE. Do not fire a second message when
+    # the confirming candle fails the same common-relaxed conditions.
+    _GATE_WHYS = frozenset({
+        "cpr", "trend", "trend_gate", "ichimoku", "gaussian45",
+        "relaxed_common", "gate", "gate_unavailable",
+    })
     for _fam, _blocked, _emoji, _name in (
         ("pbt", context.get("pbt_confirm_blocked") or {}, "↩️", "Pullback trigger"),
         ("hid", context.get("hid_confirm_blocked") or {}, "🔥", "Hidden divergence trigger"),
@@ -3443,6 +3457,9 @@ async def send_blocked_confirm_notices(context: Dict[str, Any], gr: GateResult, 
         for _side, _blk in _blocked.items():
             if _fam == "pbt" and "pbt" in (_TRIGGER_PARTS.get((gr.pair_name, _side, int(gr.ts_curr))) or {}):
                 continue        # the heads-up on this candle already carries the ℹ️ line
+            _why = str(_blk.get("why") or "gate")
+            if _why in _GATE_WHYS:
+                continue        # common-relaxed (incl. CPR) failed — no Telegram noise
             if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
                 break
             _lv = _blk.get("level")
@@ -3455,7 +3472,6 @@ async def send_blocked_confirm_notices(context: Dict[str, Any], gr: GateResult, 
             if _claim is not True:
                 continue
             _is_buy = _side == "buy"
-            _why = str(_blk.get("why") or "gate")
             _why_txt = ("the wick / reversal-candle test failed" if _why == "wick"
                         else f"the common-relaxed gate failed ({_why})")
             _lines = [
