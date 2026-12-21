@@ -49,6 +49,7 @@ from alerts import (
     TelegramQueue, _eval_alerts, _apply_and_dispatch_alerts, escape_markdown_v2,
     DEDUP_STATS, reset_dedup_stats, DLQ_STATS, reset_dlq_stats, replay_telegram_dlq, format_dedup_summary,
     send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch, send_hidden_div_headsup,
+    send_blocked_confirm_notices,
     send_shadow_alert_notice,
 )
 from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key
@@ -381,6 +382,8 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
             await send_hidden_div_headsup(context, gr, sdb, telegram_queue, logger_pair)
         if cfg.REVERSAL_TRIGGER_MODE != "off":
             await send_reversal_trigger(context, gr, sdb, telegram_queue, logger_pair, raw_alerts)
+        if cfg.PBT_SEND_BLOCK_NOTICE:
+            await send_blocked_confirm_notices(context, gr, sdb, telegram_queue, logger_pair)
         return await _apply_and_dispatch_alerts(
             gr, context, conditional_states, raw_alerts, sdb, telegram_queue, fetcher, symbol,
             correlation_id, logger_pair, alerts_sent_ref, alerts_sent_lock, max_alerts_per_run,

@@ -2946,6 +2946,13 @@ async def send_pullback_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                 {"level": float(level), "stop_level": float(stop), "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))},
                 logger_pair, kind="pullback_trigger", label="pullback trigger"):
             continue
+        _q_ok, _q_why = _headsup_quality_from_context(context, gr, side)
+        if not await _headsup_quality_allows(
+                sdb, gr.pair_name, side, int(gr.ts_curr), _q_ok, _q_why,
+                {"level": float(level), "stop_level": float(stop),
+                 "snap": candidate_snapshot(context, gr, ts=int(gr.ts_curr))},
+                logger_pair, kind="pullback_trigger", label="pullback trigger"):
+            continue
         dedup_key = f"pbtrig_{side}_{info.get('ts')}"
         claim = await sdb.claim_recent_alert(
             gr.pair_name, dedup_key, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC),
@@ -3090,6 +3097,12 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
                 sdb, gr.pair_name, side, int(gr.ts_curr), _headsup_ichi_from_gate(gr, side), _extra, logger_pair,
                 kind="hidden_div_trigger", label="hidden divergence trigger"):
             continue
+        if deliver and tier == "trigger":
+            _q_ok, _q_why = _headsup_quality_from_context(context, gr, side)
+            if not await _headsup_quality_allows(
+                    sdb, gr.pair_name, side, int(gr.ts_curr), _q_ok, _q_why, _extra, logger_pair,
+                    kind="hidden_div_trigger", label="hidden divergence trigger"):
+                continue
         if deliver and len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
             break               # no claim taken, so the heads-up is offered again next run
         dedup_key = f"hidtrig_{side}_{pick.get('ts')}" if tier == "trigger" else watch_key
@@ -3240,7 +3253,46 @@ async def _headsup_ichi_allows(sdb: RedisStateStore, pair: str, side: str, ts: i
         return True
     logger_pair.info(f"[{pair}] {label} {side.upper()} heads-up not sent: HEADSUP_ICHIMOKU_FILTER "
                      f"(close not {'above the cloud with a green' if side == 'buy' else 'below the cloud with a red'} future cloud)")
+
     await sdb.log_candidate_event(pair, kind, side, int(ts), "headsup_ichimoku_block", extra)
+    return False
+
+def _headsup_quality_from_context(context: Dict[str, Any], gr: GateResult, side: str) -> Tuple[bool, str]:
+    """(ok, why) for HEADSUP_QUALITY_GATE_MODE on the trigger candle of a legacy heads-up:
+    the shared *_common_relaxed_wick verdict (common-relaxed gate AND the relaxed wick-or-
+    reversal test). why names the first failing component when blocked."""
+    ok = bool(context.get(f"{side}_common_relaxed_wick", False))
+    if ok or str(cfg.HEADSUP_QUALITY_GATE_MODE) == "off":
+        return ok, ""
+    try:
+        why = legacy_common_wick_check(gr.pair_name, gr.data_15m, gr.i15)[side][1] or "gate"
+    except Exception:
+        why = "gate_unavailable"
+    return False, str(why)
+
+async def _headsup_quality_allows(sdb: RedisStateStore, pair: str, side: str, ts: int,
+                                  ok: Optional[bool], why: str,
+                                  extra: Dict[str, Any], logger_pair: logging.Logger,
+                                  kind: str, label: str) -> bool:
+    """HEADSUP_QUALITY_GATE_MODE decision for one TRIGGER heads-up about to be queued. The
+    trigger candle itself must pass the legacy common-relaxed gate AND the relaxed wick test
+    (wick ratio <= MIN_WICK_RATIO OR a strong reversal candle); colour and reversal-candle
+    shape are already enforced by the trigger detectors. ok None / False = failed (fails
+    closed). shadow = still sent + candidate row headsup_quality_shadow; live = not sent +
+    candidate row headsup_quality_block. Returns True = go on."""
+    mode = str(cfg.HEADSUP_QUALITY_GATE_MODE)
+    if mode == "off":
+        return True
+    extra["quality_ok"] = bool(ok)
+    extra["quality_why"] = str(why or "")
+    if ok:
+        return True
+    if mode == "shadow":
+        await sdb.log_candidate_event(pair, kind, side, int(ts), "headsup_quality_shadow", extra)
+        return True
+    logger_pair.info(f"[{pair}] {label} {side.upper()} heads-up not sent: HEADSUP_QUALITY_GATE_MODE "
+                     f"(common-relaxed + wick/reversal test failed: {why or 'gate_unavailable'})")
+    await sdb.log_candidate_event(pair, kind, side, int(ts), "headsup_quality_block", extra)
     return False
 
 async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger, raw_alerts: Optional[List[Tuple[str, str, str]]] = None) -> int:
@@ -3316,6 +3368,11 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                 continue
         if not await _headsup_ichi_allows(sdb, gr.pair_name, side, int(gr.ts_curr), _ichi_ok, _extra, logger_pair):
             continue
+        _q_ok, _q_why = _headsup_quality_from_context(context, gr, side)
+        if not await _headsup_quality_allows(
+                sdb, gr.pair_name, side, int(gr.ts_curr), _q_ok, _q_why, _extra, logger_pair,
+                kind="reversal_trigger", label="reversal"):
+            continue
         if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
             break      # no claim taken, so the heads-up is offered again next run (while it is the newest candle)
         dedup_key = f"revtrig_{side}_{info.get('ts')}"
@@ -3368,10 +3425,55 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
         queued += 1
     return queued
 
+async def send_blocked_confirm_notices(context: Dict[str, Any], gr: GateResult, sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_pair: logging.Logger) -> int:
+    """PBT_SEND_BLOCK_NOTICE: the trigger level WAS broken on this closed candle but the entry
+    was refused (common-relaxed gate or the wick / reversal-candle test). Say so on Telegram
+    instead of a silent candidate row, so a missing pullback_confirm / hidden_div alert is
+    explainable. Skipped when a pullback heads-up on the same pair / side / candle already
+    carries the ℹ️ line. Never an entry, never recorded."""
+    if not cfg.PBT_SEND_BLOCK_NOTICE or cfg.DRY_RUN_MODE:
+        return 0
+    if not sdb or sdb.degraded:
+        return 0
+    queued = 0
+    for _fam, _blocked, _emoji, _name in (
+        ("pbt", context.get("pbt_confirm_blocked") or {}, "↩️", "Pullback trigger"),
+        ("hid", context.get("hid_confirm_blocked") or {}, "🔥", "Hidden divergence trigger"),
+    ):
+        for _side, _blk in _blocked.items():
+            if _fam == "pbt" and "pbt" in (_TRIGGER_PARTS.get((gr.pair_name, _side, int(gr.ts_curr))) or {}):
+                continue        # the heads-up on this candle already carries the ℹ️ line
+            if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
+                break
+            _lv = _blk.get("level")
+            if (isinstance(_lv, bool) or not isinstance(_lv, (int, float))
+                    or not np.isfinite(_lv) or _lv <= 0):
+                continue
+            _dedup = f"{_fam}blk_{_side}_{int(_blk.get('trigger_ts') or 0)}"
+            _claim = await sdb.claim_recent_alert(
+                gr.pair_name, _dedup, gr.ts_curr, window_sec=int(cfg.PULLBACK_WATCH_DEDUP_SEC))
+            if _claim is not True:
+                continue
+            _is_buy = _side == "buy"
+            _why = str(_blk.get("why") or "gate")
+            _why_txt = ("the wick / reversal-candle test failed" if _why == "wick"
+                        else f"the common-relaxed gate failed ({_why})")
+            _lines = [
+                f"{_emoji}{'🟢' if _is_buy else '🟣'} {gr.pair_name} — {_name} {'BUY' if _is_buy else 'SELL'}: level broken, NO entry",
+                f"The trigger candle's {'high' if _is_buy else 'low'} {_fmt_level(_lv)} was broken on this closed candle, but {_why_txt}. Nothing is recorded.",
+                f"Price {_format_price(gr.close_curr)}",
+            ]
+            _PULLBACK_WATCH_QUEUE.append(
+                (gr.pair_name, _dedup, "\n".join(escape_markdown_v2(x) for x in _lines),
+                 _side, int(gr.ts_curr))
+            )
+            queued += 1
+    return queued
+
 async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: str, ts: int,
         level: Any, stop: Any, price: Any, what: str, div_line: Optional[str], div_off: Optional[str],
         extra: Dict[str, Any], logger_pair: logging.Logger,
-        ichi: Optional[bool] = None) -> bool:
+        ichi: Optional[bool] = None, quality: Optional[Tuple[bool, str]] = None) -> bool:
     """Reversal heads-up for a signal of the Elliott stage (Elliott Wave 3 / 5 pullback reversal candle, Elliott ABC)
     whose ONLY missing condition on its candle is the shared trend gate (the gate that holds the
     regular alert back). Same rules and the same message as send_reversal_trigger (REVERSAL_TRIGGER_MODE,
@@ -3406,6 +3508,12 @@ async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: st
                                           "reversal_trigger_suppressed_open_trade", _extra)
             return False
     if not await _headsup_ichi_allows(sdb, pair, side, int(ts), ichi, _extra, logger_pair):
+        return False
+    if not await _headsup_quality_allows(
+            sdb, pair, side, int(ts),
+            None if quality is None else bool(quality[0]),
+            "" if quality is None else str(quality[1]),
+            _extra, logger_pair, kind="reversal_trigger", label="reversal"):
         return False
     if len(_PULLBACK_WATCH_QUEUE) >= int(cfg.PULLBACK_WATCH_MAX_PER_RUN):
         return False

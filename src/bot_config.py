@@ -436,6 +436,7 @@ class BotConfig(BaseModel):
     PULLBACK_CONFIRM_WINDOW_BARS: int = Field(default=1, ge=1, le=4, description="A trigger close on any of the last N candles confirms the setup. 1 = the current candle only (strict). 2 lets a host alert that fires one candle after the trigger still be tagged")
     ENABLE_PULLBACK_CONFIRM_ALERT: bool = Field(default=False, description="Legacy alert pullback_confirm_buy / pullback_confirm_sell. BUY: in the main trend a deep retracement ends with a TRIGGER candle (a green candle closing above the previous red candle's high, or a strong bullish reversal candle); if a candle within the next PBT_CONFIRM_BARS candles breaks the trigger candle's high (see PBT_BREAK_BY), is green, and passes buy_trend_common_relaxed AND the wick-or-reversal test, the alert fires and the trade is Recorded (or Shadowed) like every legacy alert. SELL mirrors it. Goes through the normal legacy pipeline: cooldown, one trade per pair, Recorded/Shadowed rows, DLQ.")
     PBT_SEND_TRIGGER: bool = Field(default=False, description="Send a prompt heads-up Telegram message on the close of the trigger candle (not an entry; it states the level to break and the level that voids it). Replaces the old exhaustion WATCH (PULLBACK_SEND_WATCH should be off). Uses PULLBACK_WATCH_MAX_PER_RUN / PULLBACK_WATCH_DEDUP_SEC.")
+    PBT_SEND_BLOCK_NOTICE: bool = Field(default=True, description="Send a short Telegram notice (with the pullback heads-ups) when a pullback / hidden-divergence trigger level WAS broken on the closed candle but the entry was refused by the common-relaxed gate or the wick / reversal-candle test. Explains a missing pullback_confirm / hidden_div alert instead of a silent candidate row. Never an entry, never recorded. Uses PULLBACK_WATCH_MAX_PER_RUN / PULLBACK_WATCH_DEDUP_SEC.")
     PBT_MIN_RETRACE: float = Field(default=0.382, ge=0.05, le=0.9, description="Minimum depth of the retracement as a fraction of the trend leg for a trigger (0.382 = first Fibonacci level, 0.5 = half, 0.618 = golden ratio). The upper bound is PULLBACK_MAX_RETRACE.")
     PBT_MIN_DEPTH_ATR: float = Field(default=1.5, ge=0.2, le=10.0, description="Minimum retracement depth in ATR_SHORT multiples for a trigger, so a shallow wiggle is not a deep pullback.")
     PBT_MAX_BARS_FROM_LOW: int = Field(default=2, ge=0, le=6, description="The pullback low must be the trigger candle itself or at most this many candles before it, so the trigger is the first turn out of the low and not a late bounce.")
@@ -446,6 +447,7 @@ class BotConfig(BaseModel):
     REVTRIG_MIN_LEG_BARS: int = Field(default=3, ge=1, le=20, description="Fewest candles between the top and the low of the move.")
     REVTRIG_MAX_BARS_FROM_LOW: int = Field(default=2, ge=0, le=6, description="The low must be the turn candle itself or at most this many candles before it, so the heads-up is the FIRST turn candle.")
     HEADSUP_ICHIMOKU_FILTER: str = Field(default="off", pattern="^(off|shadow|live)$", description="Ichimoku cloud filter for the pullback TRIGGER and hidden-divergence TRIGGER heads-ups and for the EARLY REVERSAL heads-ups (Strong / Fib / Order Block reversal heads-up, Elliott Wave 3 / 5 pullback reversal-candle heads-up, Elliott ABC heads-up). BUY needs the heads-up candle close ABOVE the 15m Ichimoku cloud and the future cloud green (Span A >= Span B); SELL needs the close BELOW the cloud and the future cloud red (Span A <= Span B). Same cloud and periods as ENABLE_ICHIMOKU_COMMON_FILTER (BIAS_ICHIMOKU_*), but this switch is independent of it and needs ICHIMOKU_CLOUD_ENABLED. Fails closed when the cloud is not ready. off = no filter. shadow = the heads-up is still sent, and a candidate row (headsup_ichimoku_shadow) records each one the filter would have blocked. live = a heads-up that fails the test is not sent (candidate row headsup_ichimoku_block). Pullback-trigger and hidden-divergence heads-ups are not affected")
+    HEADSUP_QUALITY_GATE_MODE: str = Field(default="live", pattern="^(off|shadow|live)$", description="Mandatory quality filter on the TRIGGER candle of every heads-up family (pullback TRIGGER, hidden-divergence TRIGGER, Strong / Fib / Order Block reversal TRIGGER, Elliott Wave 3 / 5 pullback reversal-candle and Elliott ABC heads-ups): the trigger candle must pass buy/sell_trend_common_relaxed AND the relaxed wick test (wick ratio <= MIN_WICK_RATIO OR a strong reversal candle). Colour and reversal-candle shape are already enforced by the trigger detectors. live also pins the confirmation rule (validated at startup): PBT_CONFIRM_BARS / HIDDEN_DIV_CONFIRM_BARS / REVERSAL_PB_CONFIRM_BARS = 2 and PBT_BREAK_BY / HIDDEN_DIV_BREAK_BY / REVERSAL_PB_BREAK_BY = close, i.e. the Recorded alert comes only when one of the NEXT 2 candles is green (red for SELL) and CLOSES beyond the trigger candle. Fails closed when the gate snapshot is missing. off = no filter; shadow = heads-up still sent + candidate row headsup_quality_shadow; live = a failing heads-up is not sent (candidate row headsup_quality_block). The hidden-divergence WATCH tier has no trigger candle and is not filtered. NOTE: the Elliott ABC heads-up exists only when the shared gate has NOT agreed, so in live it is suppressed by design.")
     REVERSAL_PB_FIRST_MODE: str = Field(default="off", pattern="^(off|live)$", description="off = the Strong / Fib / Order Block reversal alerts fire on the reversal candle itself, as before. live = pullback-first: the alert waits. The reversal candle must be a TURN candle (a considerable fall into it, see REVTRIG_*; heads-up via REVERSAL_TRIGGER_MODE), and the real alert fires only when a later candle, within REVERSAL_PB_CONFIRM_BARS candles, is green (red for SELL) and breaks that candle's high (low) with the usual gate and wick test passing on the breaking candle. The old same-candle alert is not sent; it is shadow-tracked as pb_first_wait. Set REVERSAL_TRIGGER_MODE to live to receive the heads-ups")
     REVERSAL_PB_CONFIRM_BARS: int = Field(default=2, ge=1, le=4, description="Pullback-first reversals: the breaking candle must come at most this many candles after the reversal (turn) candle")
     REVERSAL_PB_BREAK_BY: str = Field(default="close", pattern="^(close|high)$", description="Pullback-first reversals: close = the breaking candle must CLOSE beyond the turn candle's high (low for SELL); high = its high / low beyond it is enough")
@@ -823,6 +825,22 @@ class BotConfig(BaseModel):
                 f'ADAPTIVE_MULT_CALM ({self.ADAPTIVE_MULT_CALM}) must be < '
                 f'ADAPTIVE_MULT_VOLATILE ({self.ADAPTIVE_MULT_VOLATILE})'
             )
+        return self
+    @model_validator(mode='after')
+    def validate_headsup_confirm_rule(self) -> 'BotConfig':
+        if self.HEADSUP_QUALITY_GATE_MODE == "live":
+            for _k in ("PBT_CONFIRM_BARS", "HIDDEN_DIV_CONFIRM_BARS", "REVERSAL_PB_CONFIRM_BARS"):
+                if int(getattr(self, _k)) != 2:
+                    raise ValueError(
+                        f'HEADSUP_QUALITY_GATE_MODE=live requires {_k}=2 (got {getattr(self, _k)}): '
+                        f'the Recorded alert comes only if one of the NEXT 2 candles closes beyond the trigger candle'
+                    )
+            for _k in ("PBT_BREAK_BY", "HIDDEN_DIV_BREAK_BY", "REVERSAL_PB_BREAK_BY"):
+                if str(getattr(self, _k)) != "close":
+                    raise ValueError(
+                        f'HEADSUP_QUALITY_GATE_MODE=live requires {_k}="close" (got {getattr(self, _k)!r}): '
+                        f'a wick through the trigger level is not a confirmation'
+                    )
         return self
     @model_validator(mode='after')
     def validate_oi_divergence_window(self) -> 'BotConfig':

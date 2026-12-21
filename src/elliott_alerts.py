@@ -790,12 +790,16 @@ async def _pbf_headsups(scanned, params, parsed_cache, sdb, log) -> None:
                 price = float(pd_15m.close[_ix]) if pd_15m is not None else float(n["level"])
                 _ichi = (headsup_ichimoku_from_series(pd_15m.high, pd_15m.low, pd_15m.close, _ix, str(n["direction"]) == "buy")
                          if pd_15m is not None else None)
+                _q: Optional[Tuple[bool, str]] = None
+                if pd_15m is not None and str(cfg.HEADSUP_QUALITY_GATE_MODE) != "off":
+                    _q_ok, _q_why, _ = legacy_common_wick_check(pair, pd_15m, _ix)[str(n["direction"])]
+                    _q = (bool(_q_ok), str(_q_why))
                 await queue_stage_reversal_trigger(
                     sdb, pair, str(n["direction"]), int(n["ts"]), float(n["level"]), float(n["stop_level"]), price,
                     f"Elliott {'Wave 3' if n['family'] == 'wave3' else 'Wave 5'} pullback reversal candle ({str(n['direction']).upper()})",
                     None, None,
                     {"families": [f"elliott_{n['family']}"], "kind": "elliott_pb_first", "pb_first": True,
-                     "depth_atr": float(n["depth_atr"])}, log, ichi=_ichi)
+                     "depth_atr": float(n["depth_atr"])}, log, ichi=_ichi, quality=_q)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -825,12 +829,16 @@ async def _reversal_headsups(all_c, parsed_cache, params, sdb, log) -> None:
             hi, lo = float(pd_15m.high[idx]), float(pd_15m.low[idx])
             buy = s.direction == "buy"
             _ichi = headsup_ichimoku_from_series(pd_15m.high, pd_15m.low, pd_15m.close, idx, buy)
+            _q: Optional[Tuple[bool, str]] = None
+            if str(cfg.HEADSUP_QUALITY_GATE_MODE) != "off":
+                _q_ok, _q_why, _ = legacy_common_wick_check(pair, pd_15m, idx)[s.direction]
+                _q = (bool(_q_ok), str(_q_why))
             await queue_stage_reversal_trigger(
                 sdb, pair, s.direction, int(s.signal_ts), hi if buy else lo, lo if buy else hi, float(pd_15m.close[idx]),
                 f"Elliott ABC correction complete ({s.direction.upper()})", s.features.get("elliott_div_line"),
                 "divergence_reversal_off" if s.features.get("elliott_div_block") == "divergence_reversal_off" else None,
                 {"families": ["elliott_abc"], "kind": "elliott_setup", "score": float(s.score),
-                 "gate": str(s.reason)}, log, ichi=_ichi)
+                 "gate": str(s.reason)}, log, ichi=_ichi, quality=_q)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
