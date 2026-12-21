@@ -310,6 +310,8 @@ async def _clear_all_redis_states(sdb: RedisStateStore, pairs: List[str], logger
             alert_stats_keys = await _scan_keys_with_timeout(f"{RedisKeyPrefix.ALERT_STATS}*", count=100)
             alert_stats_keys = list(alert_stats_keys) + list(
                 await _scan_keys_with_timeout(f"{RedisKeyPrefix.ALERT_STATS_CO}*", count=100)
+            ) + list(
+                await _scan_keys_with_timeout(f"{RedisKeyPrefix.COHORT_POOL}*", count=100)
             )
             deleted_alert_stats = await _batch_unlink(alert_stats_keys)
             await _batch_unlink([f"{RedisKeyPrefix.OUTCOME_TOTALS}Recorded",
@@ -350,6 +352,8 @@ async def _clear_all_redis_states(sdb: RedisStateStore, pairs: List[str], logger
                 RedisKeyPrefix.CUSUM_WATERMARK,
                 RedisKeyPrefix.VOTE_COUNT_HISTORY,
                 RedisKeyPrefix.THRESHOLD_HISTORY,
+                RedisKeyPrefix.CANDIDATE_RESOLVED,
+                RedisKeyPrefix.CANDIDATE_STATS,
             ):
                 derived_keys += await _scan_keys_with_timeout(f"{prefix}*", count=200)
             derived_keys += [
@@ -2133,6 +2137,7 @@ class RedisStateStore:
                 _rc(self._redis).set(key, payload, ex=ttl),
                 timeout=2.0,
             )
+            self._shadow_registered_this_run[pair] = (int(entry_ts), ratio, key)
             if replace_key is not None and replace_key != key:
                 try:
                     old_raw = await asyncio.wait_for(_rc(self._redis).get(replace_key), timeout=2.0)
@@ -2148,9 +2153,10 @@ class RedisStateStore:
                              "snap": candidate_snapshot(context, ts=int(old.get("entry_ts", entry_ts)))})
                 except Exception as e:
                     logger.debug(f"[{pair}] replaced shadow not kept as candidate: {e}")
-                await asyncio.wait_for(_rc(self._redis).delete(replace_key), timeout=2.0)
-
-            self._shadow_registered_this_run[pair] = (int(entry_ts), ratio, key)
+                try:
+                    await asyncio.wait_for(_rc(self._redis).delete(replace_key), timeout=2.0)
+                except Exception as e:
+                    logger.warning(f"[{pair}] weaker shadow row {replace_key} not deleted (the stronger row is stored): {e}")
             if getattr(cfg, "ENABLE_SHADOW_ALERT_NOTICE", False):
                 try:
                     _nctx = context or {}
@@ -4334,6 +4340,9 @@ class RedisStateStore:
 
         except Exception as e:
             logger.warning(f"get_cumulative_outcome_stats failed: {e}")
+            for _row in out.values():            # keep total = wins + losses even when a later step failed
+                _row["total"] = _row["wins"] + _row["losses"]
+                _row["partial"] = 1
 
         return out
 
