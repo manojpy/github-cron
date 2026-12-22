@@ -3548,7 +3548,9 @@ async def queue_stage_reversal_trigger(sdb: RedisStateStore, pair: str, side: st
         f"Void on a close {'below' if is_buy else 'above'} {_fmt_level(stop)}. Price {_format_price(price)}",
     ]
     if _extra.get("pb_first"):
-        lines[1] = f"{what} on the closed candle, after a {float(_extra.get('depth_atr') or 0):.1f} ATR {'fall' if is_buy else 'rally'}."
+        _deep = _extra.get("deep_retrace")
+        lines[1] = (f"{what} on the closed candle, after a {float(_extra.get('depth_atr') or 0):.1f} ATR {'fall' if is_buy else 'rally'}"
+                    + (f" that gave back {float(_deep):.0%} of the prior {'rise' if is_buy else 'fall'}." if _deep else "."))
         lines[2] = _pbf_headsup_line(is_buy, level, int(cfg.REVERSAL_PB_CONFIRM_BARS))
     _rev_also = lines[1]
     div_line = without_hidden_line(div_line)

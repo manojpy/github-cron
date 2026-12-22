@@ -106,6 +106,8 @@ class ElliottParams:
     pb_min_depth_atr: float = 1.5       # the Wave 2 / Wave 4 pullback must be at least this deep, in ATR
     pb_min_retr2: float = 0.382         # ... and retrace at least this much of Wave 1
     pb_min_retr4: float = 0.236         # ... and of Wave 3 (Wave 4)
+    pb_deep_min_retr: float = 0.0       # ... and of the whole move before the pullback (0 = off)
+    pb_deep_lookback: int = 48          # candles before the pullback searched for that move's origin
 
 @dataclass(frozen=True)
 
@@ -944,7 +946,7 @@ def _eval_exhaustion(ctx: _Ctx) -> Optional[WaveEvent]:
         atr=atr_e, features=feats, pair=ctx.pair,
     )
 
-def _pb_first(ctx: _Ctx, family: str, low_i: int, top_p: float, low_p: float, leg: float,
+def _pb_first(ctx: _Ctx, family: str, top_i: int, low_i: int, top_p: float, low_p: float, leg: float,
               min_retr: float) -> Any:
     """Pullback-first trigger for Wave 3 (after Wave 2) and Wave 5 (after Wave 4), in the transformed
     "higher is with the trade" space. Returns (r, info) or a reason string.
@@ -958,6 +960,11 @@ def _pb_first(ctx: _Ctx, family: str, low_i: int, top_p: float, low_p: float, le
     depth = top_p - low_p
     if leg <= 0 or depth < P.pb_min_depth_atr * ctx.atr_e or depth / leg < min_retr:
         return "pb_shallow"
+    # Deep-pullback rule: measured against the whole preceding move, not only the last swing leg.
+    whole = top_p - float(np.min(ctx.Lt[max(0, top_i - int(P.pb_deep_lookback)):top_i + 1]))
+    deep = float(depth / whole) if whole > 0 else 0.0
+    if deep < P.pb_deep_min_retr:
+        return "pb_shallow_vs_move"
 
     def _is_rev(k: int) -> bool:
         return bool(k > low_i and ctx.Ct[k] > ctx.Ot[k] and ctx.Ct[k - 1] < ctx.Ot[k - 1] and ctx.Ct[k] > ctx.Ht[k - 1])
@@ -975,7 +982,7 @@ def _pb_first(ctx: _Ctx, family: str, low_i: int, top_p: float, low_p: float, le
     if _is_rev(e):
         ctx.notes.append({"family": family, "direction": ctx.direction, "ts": int(ctx.ts[e]),
                           "level": float(ctx.s * ctx.Ht[e]), "stop_level": float(ctx.s * ctx.Lt[e]),
-                          "depth_atr": round(float(depth / ctx.atr_e), 2)})
+                          "depth_atr": round(float(depth / ctx.atr_e), 2), "deep_retrace": round(deep, 3)})
         return "pb_first_wait"
     return "pb_no_reversal_break"
 
@@ -1002,7 +1009,7 @@ def _eval_wave3(ctx: _Ctx) -> Any:
     trig, real = _internal_trigger(ctx.Ht, ctx.ip, p1.idx, p2.idx, P.pivot_len)
     pb_info: Optional[Dict[str, Any]] = None
     if P.pb_first:
-        pb = _pb_first(ctx, "wave3", p2.idx, p1.price, p2.price, p1.price - p0.price, P.pb_min_retr2)
+        pb = _pb_first(ctx, "wave3", p1.idx, p2.idx, p1.price, p2.price, p1.price - p0.price, P.pb_min_retr2)
         if isinstance(pb, str):
             return pb
         trig, real, pb_info = float(ctx.Ht[pb[0]]), False, pb[1]
@@ -1073,7 +1080,7 @@ def _eval_wave3_early(ctx: _Ctx) -> Optional[WaveSetup]:
         return None                                        # the low was undercut: Wave 2 still extending
     pb_info: Optional[Dict[str, Any]] = None
     if P.pb_first:
-        pb = _pb_first(ctx, "wave3", p2.idx, p1.price, p2.price, w1, P.pb_min_retr2)
+        pb = _pb_first(ctx, "wave3", p1.idx, p2.idx, p1.price, p2.price, w1, P.pb_min_retr2)
         if isinstance(pb, str):
             return None
         r, pb_info = pb
@@ -1135,7 +1142,7 @@ def _eval_wave5(ctx: _Ctx) -> Any:
     trig = p3.price                                         # break of the Wave 3 extreme
     pb_info: Optional[Dict[str, Any]] = None
     if P.pb_first:
-        pb = _pb_first(ctx, "wave5", p4.idx, p3.price, p4.price, p3.price - p2.price, P.pb_min_retr4)
+        pb = _pb_first(ctx, "wave5", p3.idx, p4.idx, p3.price, p4.price, p3.price - p2.price, P.pb_min_retr4)
         if isinstance(pb, str):
             return pb
         trig, pb_info = float(ctx.Ht[pb[0]]), pb[1]

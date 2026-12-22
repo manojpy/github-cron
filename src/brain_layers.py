@@ -46,6 +46,7 @@ LAYER_OF: Dict[str, str] = {
     "intelligence": RESEARCH, "autotune": RESEARCH,
     # Elliott Wave engine: pure computation on candles, proposes nothing live
     "elliott_wave": RESEARCH,
+    "htf_sr": RESEARCH,
     # ── validation ──
     "threshold_validation": VALIDATION, "repair_ledger": VALIDATION, "brain_audit": VALIDATION,
 
@@ -63,13 +64,15 @@ LAYER_OF: Dict[str, str] = {
     "elliott_alerts": INFRA, "elliott_tracker": INFRA,
     # 21 EMA / line breakout-retest detection (called from alerts._eval_alerts)
     "ema21_alerts": INFRA,
+    # HTF support / resistance wiring (Redis, Telegram); the maths is in the pure htf_sr
+    "htf_sr_alerts": INFRA,
 }
 # Modules that must be pure computation: no Redis, no state store, no files.
 
 PURE = frozenset({
     "feature_store", "hypothesis_gen", "plan_replay", "rulemine", "autopsy", "threshold_stats",
     "threshold_analysis", "threshold_models", "threshold_quality", "threshold_repair",
-    "threshold_validation", "intelligence", "autotune", "elliott_wave",
+    "threshold_validation", "intelligence", "autotune", "elliott_wave", "htf_sr",
 })
 # State-store methods that change what the bot does.
 

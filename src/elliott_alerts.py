@@ -111,6 +111,8 @@ def params_from_cfg() -> ElliottParams:
         pb_min_depth_atr=float(cfg.ELLIOTT_WAVE_PB_MIN_DEPTH_ATR),
         pb_min_retr2=float(cfg.ELLIOTT_WAVE_PB_MIN_RETR2),
         pb_min_retr4=float(cfg.ELLIOTT_WAVE_PB_MIN_RETR4),
+        pb_deep_min_retr=float(cfg.ELLIOTT_WAVE_PB_DEEP_MIN_RETRACE),
+        pb_deep_lookback=int(cfg.ELLIOTT_WAVE_PB_DEEP_LOOKBACK),
     )
 
 def alert_key_of(s: WaveSetup) -> str:
@@ -799,7 +801,8 @@ async def _pbf_headsups(scanned, params, parsed_cache, sdb, log) -> None:
                     f"Elliott {'Wave 3' if n['family'] == 'wave3' else 'Wave 5'} pullback reversal candle ({str(n['direction']).upper()})",
                     None, None,
                     {"families": [f"elliott_{n['family']}"], "kind": "elliott_pb_first", "pb_first": True,
-                     "depth_atr": float(n["depth_atr"])}, log, ichi=_ichi, quality=_q)
+                     "depth_atr": float(n["depth_atr"]), "deep_retrace": float(n["deep_retrace"])},
+                    log, ichi=_ichi, quality=_q)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

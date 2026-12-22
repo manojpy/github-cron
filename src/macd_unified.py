@@ -54,6 +54,7 @@ from alerts import (
 )
 from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key
 from elliott_alerts import run_elliott_scan
+from htf_sr_alerts import run_htf_sr_scan
 
 _pair_eval_counter = 0
 STALE_NOTICE_COOLDOWN_SEC = 7200   # repeat a stale-candle Telegram notice at most every 2h
@@ -1630,6 +1631,18 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         ELLIOTT_RUN_STATS.clear()
         ELLIOTT_RUN_STATS.update(_ew_stats or {})
 
+    # HTF support / resistance: alert only, independent of every alert above.
+    htf_sr_sent = 0
+    if cfg.ENABLE_HTF_SR_ALERTS:
+        htf_sr_sent = await run_htf_sr_scan(
+            parsed_cache, [t[0] for t in prepared_tasks], reference_time,
+            state_db, telegram_queue, logger_main,
+            suppress_delivery=bool(kill_switch_active_run or kill_switch_tripped_this_run),
+            bias_context=bias_context,
+        )
+        if htf_sr_sent:
+            logger_main.info(f"🧱 HTF S/R: {htf_sr_sent} alert(s) sent")
+
     if cfg.ENABLE_PULLBACK_CONTINUATION or cfg.REVERSAL_TRIGGER_MODE == "live":
         pullback_sent = await flush_pullback_watch(
             state_db, telegram_queue, logger_main,
@@ -1652,7 +1665,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     # the Elliott scan, which is the last thing that can send an alert.
     _ew_delivered = int((_ew_stats or {}).get("delivered", 0)) if cfg.ENABLE_ELLIOTT_WAVE else 0
     any_notification_sent = (
-        (sent > 0) or (pullback_sent > 0) or (trade_close_sent > 0) or (_ew_delivered > 0)
+        (sent > 0) or (pullback_sent > 0) or (trade_close_sent > 0) or (_ew_delivered > 0) or (htf_sr_sent > 0)
     )
     if not any_notification_sent:
         try:
