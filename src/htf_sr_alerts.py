@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import htf_sr
 from alerts import (
     DIVIDER, _format_bias_header, _format_price, escape_markdown_v2, queue_failed_alert,
-    send_stage_message,
+    send_stage_message, append_to_pair_block,
 )
 from bot_config import Constants, cfg, format_ist_time, json_dumps, json_loads, logger
 from fetcher import detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array
@@ -185,41 +185,30 @@ async def run_htf_sr_scan(parsed_cache: Dict[str, Any], pairs: List[str], refere
                 await _save_state(sdb, {}, expired)
             return 0
         items.sort(key=lambda x: htf_sr.TF_RANK[x[1][0][0].tf])
-
-        # Split so that one message never exceeds Telegram's limit.
-        chunks: List[List[int]] = [[]]
-        for n in range(len(items)):
-            trial = chunks[-1] + [n]
-            if chunks[-1] and len(_message([items[k] for k in trial], bias_context)) > 4096:
-                chunks.append([n])
-            else:
-                chunks[-1] = trial
-
         changed: Dict[str, List[int]] = {}
         delivered = 0
-        for chunk in chunks:
-            part = [items[k] for k in chunk]
-            message = _message(part, bias_context)
-            sides = {cand["side"] for cand, _ in part}
+        for n, (cand, picked) in enumerate(items):
+            # One alert per pair: join the block this pair already has for this candle, else send
+            # (send_stage_message puts different pairs into the same Telegram message).
+            lines = "\n".join(escape_markdown_v2(_level_line(cand, lv, m)) for lv, m in picked)
+            message = _message([(cand, picked)], bias_context)
             try:
-                sent = bool(await send_stage_message(
-                    tg, message, next(iter(sides)) if len(sides) == 1 else None, bias_context))
+                sent = (await append_to_pair_block(tg, cand["pair"], cand["ts"], lines)
+                        or bool(await send_stage_message(tg, message, cand["side"], bias_context)))
             except Exception as exc:
                 log.error(f"HTF S/R Telegram send raised: {exc!r}")
                 sent = False
             owed = sent or await queue_failed_alert(
-                sdb, "HTF_SR", message, int(reference_time), [], "htf_sr", log)
+                sdb, cand["pair"], message, int(reference_time), [], "htf_sr", log)
             if not owed:
-                for k in chunk:
-                    await sdb.release_recent_alert(*claims[k])
+                await sdb.release_recent_alert(*claims[n])
                 continue
-            delivered += len(part) if sent else 0
-            for cand, picked in part:
-                for level, mode in picked:
-                    name = f"{cand['pair']}|{level.level_id}"
-                    entry = list(changed.get(name) or state.get(name) or [0, 0])
-                    entry[0 if mode == "RETEST" else 1] = cand["ts"]
-                    changed[name] = entry
+            delivered += 1 if sent else 0
+            for level, mode in picked:
+                name = f"{cand['pair']}|{level.level_id}"
+                entry = list(changed.get(name) or state.get(name) or [0, 0])
+                entry[0 if mode == "RETEST" else 1] = cand["ts"]
+                changed[name] = entry
         if changed or expired:
             await _save_state(sdb, changed, expired)
         return delivered

@@ -67,7 +67,7 @@ from alerts import (
     DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
     escape_markdown_v2, format_cloud_votes, queue_failed_alert, divergence_block_reason,
     divergence_contexts, divergence_message_line, divergence_trade_fields, merge_into_confluence,
-    send_stage_message, queue_stage_reversal_trigger, headsup_ichimoku_from_series,
+    send_stage_message, append_to_pair_block, queue_stage_reversal_trigger, headsup_ichimoku_from_series,
 )
 from bot_config import cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
@@ -405,7 +405,7 @@ def _outcome_kwargs(pair: str, s: WaveSetup, disposition: str) -> Dict[str, Any]
     }
 
 
-# ── claims ───────────────────────────────────────────────────────────────
+# ── claims ───────────────────────��───────────────────────────────────────
 # A claim's value is this run's token, not "1". Attempt 1 is a plain SET NX EX
 # (one command per name, exactly like claim_notice). Only if that pipeline's
 # reply is lost does attempt 2 run the Lua below, which treats a key already
@@ -1184,6 +1184,10 @@ async def _deliver(selected: List[Tuple[str, WaveSetup]], reference_time: int,
         _side = "BUY" if _s.direction == "buy" else "SELL"
         if await merge_into_confluence(tg, _p, _s.direction, int(_s.signal_ts),
                                        [f"Elliott {_FAMILY_TITLE[_s.family]} {_side}"]):
+            merged_ids.add(_s.event_id)
+        elif await append_to_pair_block(tg, _p, int(_s.signal_ts), _setup_block(
+                _s, (verdicts or {}).get(_s.family), _evidence_lines_for(_s, evidence_cards),
+                record_lines.get(_s.event_id), cloud_lines.get(_s.event_id))):
             merged_ids.add(_s.event_id)
         else:
             standalone.append(it)

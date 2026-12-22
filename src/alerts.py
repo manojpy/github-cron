@@ -1844,6 +1844,51 @@ def _dominant_sell(bias_context: Optional[BiasContext]) -> bool:
     """True when the market bias is mostly SELL: SELL blocks then lead a message, otherwise BUY blocks do."""
     return bias_context is not None and bias_context.down_pct > bias_context.up_pct
 
+async def append_to_pair_block(tg: Any, pair: str, ts: int, text: str) -> bool:
+    """One alert per pair per candle (ALERT_MERGE_SAME_CANDLE): add `text` (already MarkdownV2
+    escaped) to the block this pair already has in a message sent this run for candle `ts`, by
+    editing that message. Works for either direction. Returns False when the switch is off, the
+    pair has no block yet, the message would exceed Telegram's limit or the edit fails; the
+    caller then sends as usual. Never raises."""
+    if not _merge_enabled() or not text or not callable(getattr(tg, "edit_message_text", None)):
+        return False
+    try:
+        stamp = escape_markdown_v2(format_ist_time(int(ts), "%H:%M IST"))
+        token = re.compile(rf"(?<![A-Z0-9]){re.escape(escape_markdown_v2(pair))}(?![A-Z0-9])")
+        for host in _MERGE_HOSTS:
+            if stamp not in host.suffix:
+                continue
+            async with host.lock:
+                for pos, block in enumerate(host.blocks):
+                    body, sep, tail = block.rpartition("\n" + DIVIDER)
+                    if not sep:
+                        continue
+                    key = host.keys[pos]
+                    parts = body.split("\n\n")
+                    if key is not None:
+                        if key[0] != pair or key[2] != int(ts):
+                            continue
+                        at = len(parts) - 1
+                    else:
+                        # A stage block may hold several pairs: find this pair's heading.
+                        at = next((n for n, part in enumerate(parts)
+                                   if token.search("\n".join(part.split("\n")[:2]))), -1)
+                        if at < 0:
+                            continue
+                    parts[at] += "\n" + text
+                    blocks = list(host.blocks)
+                    blocks[pos] = "\n\n".join(parts) + sep + tail
+                    full = "\n".join(blocks) + host.suffix
+                    if len(full) > 4096 or not await tg.edit_message_text(host.message_id, full, host.markup):
+                        return False
+                    host.blocks[pos] = blocks[pos]
+                    return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning(f"append_to_pair_block failed for {pair}: {e}")
+    return False
+
 async def send_stage_message(tg: Any, message: str, direction: Optional[str], bias_context: Optional[BiasContext]) -> bool:
     """Send a message built by the Elliott stage, as ONE message with the alerts
     already sent for the same candle (ALERT_MERGE_SAME_CANDLE). The stage message is cut into
@@ -3644,8 +3689,20 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
     bias_footer = ""
     if cfg.ENABLE_BIAS_HEADER and bias_context is not None:
         bias_footer = "\n" + _format_bias_header(bias_context)
+    # One alert per pair: a heads-up for a pair already alerted on this candle joins its block.
+    appended = 0
+    if not suppress:
+        remaining: List[Tuple[str, str, str, str, int]] = []
+        for it in items:
+            if await append_to_pair_block(telegram_queue, it[0], it[4], it[2]):
+                appended += 1
+            else:
+                remaining.append(it)
+        items = remaining
     chunks: List[List[Tuple[str, str, str, str, int]]] = [[]]
     size = 0
+    # Entries of the same pair sit next to each other and share one block (no divider between them).
+    items.sort(key=lambda x: (x[0], x[4]))
     for it in items:
         cost = len(it[2]) + len(DIVIDER) + 2
         if chunks[-1] and size + cost > 3700:
@@ -3655,6 +3712,8 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
         size += cost
     sent = 0
     for chunk in chunks:
+        if not chunk:
+            continue
         ok = False
         if not suppress:
             try:
@@ -3662,7 +3721,11 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
                 _datetime_line = (
                     f"📆  {escape_markdown_v2(format_ist_time(_ts, '%d-%m-%Y'))}" + " " * 24
                     + f"⏰ {escape_markdown_v2(format_ist_time(_ts, '%H:%M IST'))}")
-                _msg = "\n".join(it[2] + "\n" + DIVIDER for it in chunk) + bias_footer + "\n" + _datetime_line
+                _blocks: Dict[Tuple[str, int], str] = {}
+                for it in chunk:
+                    _k = (it[0], int(it[4]))
+                    _blocks[_k] = f"{_blocks[_k]}\n{it[2]}" if _k in _blocks else it[2]
+                _msg = "\n".join(b + "\n" + DIVIDER for b in _blocks.values()) + bias_footer + "\n" + _datetime_line
                 ok = bool(await telegram_queue.send(_msg))
             except Exception as e:
                 logger_run.warning(f"pullback WATCH send failed: {e}")
@@ -3677,7 +3740,7 @@ async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQu
                 except Exception as e:
                     logger_run.debug(f"[{it[0]}] pullback WATCH claim release failed: {e}")
     _TRIGGER_EXTRA_KEYS.clear()
-    return sent
+    return sent + appended
 
 async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[Dict[str, np.ndarray]],
     reference_time: int, sdb: RedisStateStore, correlation_id: str, logger_pair: logging.Logger,
