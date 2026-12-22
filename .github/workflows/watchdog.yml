@@ -29,7 +29,37 @@ jobs:
           set -uo pipefail
           REPO="${{ github.repository }}"
 
-          if ! LATEST_JSON=$(gh api "repos/${REPO}/actions/workflows/run-bot.yml/runs?per_page=1"); then
+          # GitHub's run listing can return stale results (seen with ?status=success:
+          # an old run came back while newer ones had succeeded). So read the recent
+          # runs WITHOUT that filter, pick the newest success here, and if it still
+          # looks too old, ask again before raising an alarm.
+          LATEST_STATUS="none"; LATEST_CONCLUSION="none"; LATEST_CREATED="none"; LATEST_URL="none"
+          LAST_SUCCESS=""; API_OK=0
+          for ATTEMPT in 1 2 3; do
+            if RUNS_JSON=$(gh api "repos/${REPO}/actions/workflows/run-bot.yml/runs?per_page=30"); then
+              API_OK=1
+              LATEST=$(echo "$RUNS_JSON" | jq -c '[.workflow_runs[]] | max_by(.created_at) // {}')
+              CREATED=$(echo "$LATEST" | jq -r '.created_at // "none"')
+              # Keep the newest answer seen across the attempts (ISO times sort as text).
+              if [ "$CREATED" != "none" ] && { [ "$LATEST_CREATED" = "none" ] || [[ ! "$CREATED" < "$LATEST_CREATED" ]]; }; then
+                LATEST_CREATED="$CREATED"
+                LATEST_STATUS=$(echo "$LATEST" | jq -r '.status // "none"')
+                LATEST_CONCLUSION=$(echo "$LATEST" | jq -r '.conclusion // "none"')
+                LATEST_URL=$(echo "$LATEST" | jq -r '.html_url // "none"')
+              fi
+              FOUND=$(echo "$RUNS_JSON" | jq -r '[.workflow_runs[] | select(.conclusion == "success") | .created_at] | max // empty')
+              if [[ "$FOUND" > "$LAST_SUCCESS" ]]; then
+                LAST_SUCCESS="$FOUND"
+              fi
+              if [ -n "$LAST_SUCCESS" ] \
+                 && [ $(( ($(date -u +%s) - $(date -u -d "$LAST_SUCCESS" +%s)) / 60 )) -lt "${MAX_SILENCE_MIN}" ]; then
+                break
+              fi
+            fi
+            if [ "$ATTEMPT" -lt 3 ]; then sleep 20; fi
+          done
+
+          if [ "$API_OK" -eq 0 ]; then
             {
               echo "send_alert=true"
               echo "alert_msg<<EOF"
@@ -38,25 +68,8 @@ jobs:
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          LATEST_STATUS=$(echo "$LATEST_JSON" | jq -r '.workflow_runs[0].status // "none"')
-          LATEST_CONCLUSION=$(echo "$LATEST_JSON" | jq -r '.workflow_runs[0].conclusion // "none"')
-          LATEST_CREATED=$(echo "$LATEST_JSON" | jq -r '.workflow_runs[0].created_at // "none"')
-          LATEST_URL=$(echo "$LATEST_JSON" | jq -r '.workflow_runs[0].html_url // "none"')
 
           echo "Latest run → status=$LATEST_STATUS conclusion=$LATEST_CONCLUSION created=$LATEST_CREATED"
-
-          if ! SUCCESS_JSON=$(gh api "repos/${REPO}/actions/workflows/run-bot.yml/runs?status=success&per_page=1"); then
-            {
-              echo "send_alert=true"
-              echo "alert_msg<<EOF"
-              echo "⚠️ Watchdog could not read the last successful run (gh api failed) — bot health unknown"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          LAST_SUCCESS=$(echo "$SUCCESS_JSON" | jq -r '.workflow_runs[0].created_at // empty')
-
           NOW_EPOCH=$(date -u +%s)
           if [ -n "$LAST_SUCCESS" ]; then
             SUCCESS_EPOCH=$(date -u -d "$LAST_SUCCESS" +%s)
