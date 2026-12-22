@@ -171,6 +171,9 @@ async def run_htf_sr_scan(parsed_cache: Dict[str, Any], pairs: List[str], refere
         state, expired = loaded
         items: List[Tuple[Dict[str, Any], List[Tuple[htf_sr.Level, str]]]] = []
         claims: List[Tuple[str, str]] = []
+        # Optimistic durable marks: written BEFORE send so a second run for the
+        # same candle cannot select the same levels even if the pair claim is lost.
+        changed: Dict[str, List[int]] = {}
         for cand in cands:
             picked = _select(cand, state)
             if not picked:
@@ -178,14 +181,25 @@ async def run_htf_sr_scan(parsed_cache: Dict[str, Any], pairs: List[str], refere
             key = f"htfsr_{cand['side']}_{cand['ts']}"          # one per ticker, side, candle
             if await sdb.claim_recent_alert(cand["pair"], key, cand["ts"], window_sec=3600) is not True:
                 continue
+            # Mark every selected level as alerted in local state + pending Redis write
+            # so a concurrent/next run sees retest_ts / bounce_ts already set.
+            for level, mode in picked:
+                name = f"{cand['pair']}|{level.level_id}"
+                entry = list(changed.get(name) or state.get(name) or [0, 0])
+                entry[0 if mode == "RETEST" else 1] = cand["ts"]
+                changed[name] = entry
+                state[name] = entry
             items.append((cand, picked))
             claims.append((cand["pair"], key))
         if not items:
             if expired:
                 await _save_state(sdb, {}, expired)
             return 0
+        # Persist marks before any Telegram call (fail-closed on Redis error).
+        if changed or expired:
+            await _save_state(sdb, changed, expired)
+            expired = []
         items.sort(key=lambda x: htf_sr.TF_RANK[x[1][0][0].tf])
-        changed: Dict[str, List[int]] = {}
         delivered = 0
         for n, (cand, picked) in enumerate(items):
             # One alert per pair: join the block this pair already has for this candle, else send
@@ -201,16 +215,11 @@ async def run_htf_sr_scan(parsed_cache: Dict[str, Any], pairs: List[str], refere
             owed = sent or await queue_failed_alert(
                 sdb, cand["pair"], message, int(reference_time), [], "htf_sr", log)
             if not owed:
+                # Delivery failed and not queued: release pair claim so a later run can retry.
+                # Leave durable level marks in place — better a missed retry than a double send.
                 await sdb.release_recent_alert(*claims[n])
                 continue
             delivered += 1 if sent else 0
-            for level, mode in picked:
-                name = f"{cand['pair']}|{level.level_id}"
-                entry = list(changed.get(name) or state.get(name) or [0, 0])
-                entry[0 if mode == "RETEST" else 1] = cand["ts"]
-                changed[name] = entry
-        if changed or expired:
-            await _save_state(sdb, changed, expired)
         return delivered
     except asyncio.CancelledError:
         raise
