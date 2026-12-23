@@ -3,8 +3,7 @@
 Called once per run, after the legacy and Elliott alerts.
 
 A level touch (bounce or retest) qualifies only when ALL of these hold on the
-closed 15m candle. These are the only conditions: the legacy common gate and the
-candle-spike veto are not used here.
+closed 15m candle. The legacy common gate is not used here.
 
     BUY                                  SELL
     green candle                         red candle
@@ -13,6 +12,7 @@ candle-spike veto are not used here.
     45m close above the 45m Gaussian     45m close below the 45m Gaussian
     CPR condition (same rule as the gate)
     strong reversal candle, OR upper (BUY) / lower (SELL) wick under 20%
+    not stopped by the candle-spike veto (gates.candle_spike_veto)
 
 A qualifying touch is sent and written as a Recorded outcome (one trade per pair
 and cooldown apply). A touch that is not delivered (a condition failed, or
@@ -37,6 +37,7 @@ from alerts import (
 from bot_config import Constants, cfg, format_ist_time, json_dumps, json_loads, logger
 from config_base import CprNotReadyError
 from fetcher import detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array
+from gates import candle_spike_veto
 from indicators import (
     _find_closed_daily_candle, calculate_gaussian_45m_maps_numpy, calculate_ichimoku_numpy,
 )
@@ -44,7 +45,7 @@ from state import RedisStateStore, _rc
 
 STATE_KEY = "htf_sr:state"      # field = pair|tf|H/L|pivot_ts -> [retest, bounce, shadow retest, shadow bounce]
 INTERVAL_MIN = 15
-CONDITION_COUNT = 5
+CONDITION_COUNT = 6
 
 
 def _lengths() -> Dict[str, int]:
@@ -67,8 +68,7 @@ def _cpr_ok(daily: Any, close: float, reference_time: int) -> bool:
         return True
     return bool(d_close > 0 and abs(close - d_close) / d_close * 100.0 >= cfg.CPR_WIDE_MIN_MOVE_PCT)
 
-
-def _failed_conditions(pd_15m: Any, daily: Any, i: int, side: str, strong: bool,
+def _failed_conditions(pair: str, pd_15m: Any, daily: Any, i: int, side: str, strong: bool,
                        wick: float, reference_time: int) -> List[str]:
     """Names of the conditions this candle does not meet (colour already decided the side).
     Missing data counts as failed."""
@@ -95,8 +95,10 @@ def _failed_conditions(pd_15m: Any, daily: Any, i: int, side: str, strong: bool,
 
     if not (strong or wick < Constants.MIN_WICK_RATIO):
         failed.append("wick")
-    return failed
 
+    if candle_spike_veto(pair, pd_15m, i, side)[0]:
+        failed.append("candle spike")
+    return failed
 
 def _scan_pair(pair: str, pd_15m: Any, daily: Any, reference_time: int) -> List[Dict[str, Any]]:
     """CPU only. At most one entry: a candle is either green or red."""
@@ -121,7 +123,7 @@ def _scan_pair(pair: str, pd_15m: Any, daily: Any, reference_time: int) -> List[
     bull, bear, _name, _leg = detect_reversal_candle_pattern_with_context(pd_15m, i)
     strong = bool(bull if side == "buy" else bear)
     wick = (h - max(o, c)) / (h - l) if side == "buy" else (min(o, c) - l) / (h - l)
-    failed = _failed_conditions(pd_15m, daily, i, side, strong, wick, reference_time)
+    failed = _failed_conditions(pair, pd_15m, daily, i, side, strong, wick, reference_time)
     return [{"pair": pair, "side": side, "ts": int(ts[i]), "price": c, "strong": strong,
              "failed": failed, "touches": touches, "t": ts, "close": close}]
 
