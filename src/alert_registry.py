@@ -30,6 +30,7 @@ __all__ = [
     "pretty_alert", "alert_family_of", "resolve_alert_config_path",
     "get_spec", "keys_for", "redis_key_of", "direction_of", "registry_problems",
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
+    "HTF_SR_REGISTRY", "is_htf_sr_key", "is_own_book_key",
     "RETEST_KEYS", "is_stage_research_row",
 ]
 BUY = "buy"
@@ -63,6 +64,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("pullback_confirm_", "Pullback Trigger"),
     ("hidden_div_", "Hidden Divergence"),
     ("elliott_", "Elliott Wave"),
+    ("htf_sr_", "HTF Support/Resistance"),
     ("ema21_retest_", "21 EMA Retest"),
     ("vwap_retest_", "VWAP Retest"),
     ("flow_retest_", "Dynamic Flow Retest"),
@@ -77,6 +79,7 @@ TOKEN_NAMES: Dict[str, str] = {
     "sell": "SELL", "s1": "S1", "s2": "S2", "s3": "S3", "r1": "R1", "r2": "R2",
     "r3": "R3", "p": "P", "ob": "OB", "fvg": "FVG", "bos": "BOS", "atr": "ATR",
     "ema": "EMA", "sma": "SMA", "bb": "BB", "ema21": "21 EMA", "flow": "Dynamic Flow",
+    "htf": "HTF", "sr": "S/R",
     "elliott": "Elliott", "wave3": "Wave 3", "wave5": "Wave 5", "abc": "ABC",
     "eq": "EQ", "reject": "Rejection",
     "div": "Divergence", "retest": "Retest",
@@ -237,6 +240,14 @@ ELLIOTT_REGISTRY: Dict[str, AlertSpec] = {
 }
 ELLIOTT_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in ELLIOTT_REGISTRY.items()}
 
+# HTF Support / Resistance (htf_sr_alerts.py). Kept outside REGISTRY for the same reason as
+# Elliott: it is detected and sent by its own module. The flag is the DELIVERY switch.
+HTF_SR_REGISTRY: Dict[str, AlertSpec] = {
+    k: AlertSpec(key=k, family="HTF Support/Resistance", display_name=pretty_alert(k), direction=d,
+                 config_flag="HTF_SR_DELIVER", kind="htf_sr")
+    for k, d in (("htf_sr_buy", BUY), ("htf_sr_sell", SELL))
+}
+
 # The four line-retest alerts (ema21_alerts.py detects them, alerts._eval_alerts evaluates them) are
 # ordinary REGISTRY rows above. This set names them for the placeholder-row check below.
 RETEST_KEYS = frozenset({
@@ -245,6 +256,7 @@ RETEST_KEYS = frozenset({
 })
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})
+_BY_KEY_LOWER.update({k.lower(): s for k, s in HTF_SR_REGISTRY.items()})
 
 # ── derived views ────────────────────────────────────────────────────────
 ALERT_KEYS: Dict[str, str] = {k: s.redis_key for k, s in REGISTRY.items()}
@@ -263,6 +275,14 @@ ALERT_CONFIG_PREFIX_MAP: Dict[str, str] = {}
 def is_elliott_key(key: str) -> bool:
     return str(key or "").lower() in ELLIOTT_REGISTRY
 
+def is_htf_sr_key(key: str) -> bool:
+    return str(key or "").lower() in HTF_SR_REGISTRY
+
+def is_own_book_key(key: str) -> bool:
+    """Elliott or HTF S/R: their score is not a confluence score, so they have their own totals,
+    stay out of legacy learning, and never use the legacy shadow slot."""
+    return is_elliott_key(key) or is_htf_sr_key(key)
+
 def is_stage_research_row(key: str, score: object, total: object) -> bool:
     """True for an outcome row written by the old separate retest stage: a retest key with the
     placeholder confluence_score 0.0 / confluence_total 3.0 it stored. Such a row is not a confluence
@@ -274,7 +294,7 @@ def is_stage_research_row(key: str, score: object, total: object) -> bool:
         return False
 
 def get_spec(key: str) -> Optional[AlertSpec]:
-    return REGISTRY.get(key) or ELLIOTT_REGISTRY.get(key)
+    return REGISTRY.get(key) or ELLIOTT_REGISTRY.get(key) or HTF_SR_REGISTRY.get(key)
 
 def redis_key_of(key: str) -> Optional[str]:
     spec = get_spec(key)
@@ -302,14 +322,13 @@ def keys_for(*, kind: Optional[str] = None, family: Optional[str] = None, direct
 def resolve_alert_config_path(alert_key: str) -> Optional[str]:
     flag = ALERT_CONFIG_MAP.get(str(alert_key))
     if flag is None:
-        sp = ELLIOTT_REGISTRY.get(str(alert_key))
+        sp = ELLIOTT_REGISTRY.get(str(alert_key)) or HTF_SR_REGISTRY.get(str(alert_key))
         flag = sp.config_flag if sp else None
     return flag
 
 def registry_problems() -> List[str]:
     problems: List[str] = []
-
-    for k, s in list(REGISTRY.items()) + list(ELLIOTT_REGISTRY.items()):
+    for k, s in [*REGISTRY.items(), *ELLIOTT_REGISTRY.items(), *HTF_SR_REGISTRY.items()]:
         if not s.family or s.family == "Other":
             problems.append(f"{k}: no canonical family assigned")
 

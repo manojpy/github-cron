@@ -14,8 +14,7 @@ import time
 from collections import defaultdict, Counter
 from typing import Any, Dict, List, Optional, Tuple, Sequence
 from alerts import escape_markdown_v2
-from alert_registry import is_elliott_key, is_stage_research_row
-
+from alert_registry import is_own_book_key, is_stage_research_row
 from bot_config import cfg, json_dumps, json_loads, format_ist_time, CONFLUENCE_WEIGHTS
 from state import RedisKeyPrefix, RedisStateStore, _rc
 from plan_replay import coerce_path_fields, recost_rows
@@ -1535,7 +1534,7 @@ class BrainCore:
             try:
                 # Elliott Wave outcomes live in the same streams but carry a 0-100 wave
                 # score, not a confluence score: never feed them to legacy analysis.
-                if is_elliott_key(str(f.get("alert_key") or "")):
+                if is_own_book_key(str(f.get("alert_key") or "")):
                     continue
                 score = float(f["score"])
                 total = float(f["total"])

@@ -14,7 +14,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from plan_replay import outcome_path_fields, outcome_path_stream_fields
 from bot_config import cfg, logger, json_dumps, json_loads, JSONDecodeError, CONFIG_OVERRIDE_ALLOWED_FIELDS, CONFIG_OVERRIDE_METADATA_KEY, BRAIN_DISABLED_KEYS_METADATA_KEY, PAIR_THRESHOLDS_METADATA_KEY, _get_session_from_ts
 from fetcher import compute_backoff
-from alert_registry import direction_of, is_elliott_key
+from alert_registry import direction_of, is_elliott_key, is_htf_sr_key, is_own_book_key
 
 StreamField = Union[bytes, memoryview, str, int, float]
 BRAIN_KEY_HISTORY_METADATA_KEY = "brain_alert_key_history"
@@ -316,12 +316,15 @@ async def _clear_all_redis_states(sdb: RedisStateStore, pairs: List[str], logger
             deleted_alert_stats = await _batch_unlink(alert_stats_keys)
             await _batch_unlink([f"{RedisKeyPrefix.OUTCOME_TOTALS}Recorded",
                                  f"{RedisKeyPrefix.OUTCOME_TOTALS}Elliott",
+                                 f"{RedisKeyPrefix.OUTCOME_TOTALS}HTF",
                                  f"{RedisKeyPrefix.OUTCOME_TOTALS}SMC"])
+
         if clear_shadow_stats:
             shadow_stats_keys = await _scan_keys_with_timeout(f"{RedisKeyPrefix.SHADOW_STATS}*", count=100)
             deleted_shadow_stats = await _batch_unlink(shadow_stats_keys)
             await _batch_unlink([f"{RedisKeyPrefix.OUTCOME_TOTALS}Shadowed",
                                  f"{RedisKeyPrefix.OUTCOME_TOTALS}Elliott",
+                                 f"{RedisKeyPrefix.OUTCOME_TOTALS}HTF",
                                  f"{RedisKeyPrefix.OUTCOME_TOTALS}SMC"])
             hiconf_keys = await _scan_keys_with_timeout(f"{RedisKeyPrefix.SHADOW_HICONF_STATS}*", count=100)
             deleted_shadow_hiconf = await _batch_unlink(hiconf_keys)
@@ -438,6 +441,15 @@ def outcome_totals_from_rows(rows: Optional[List[Dict[str, Any]]]) -> Dict[str, 
             out["timeout_wins" if win else "timeouts"] += 1
     out["total"] = out["wins"] + out["losses"]
     return out
+
+def _totals_bucket(alert_key: Any, default: str) -> str:
+    """Which running-total hash an outcome belongs to. Elliott and HTF S/R keep their own, so
+    the Recorded / Shadowed win rates stay pure MACD."""
+    if is_elliott_key(str(alert_key)):
+        return "Elliott"
+    if is_htf_sr_key(str(alert_key)):
+        return "HTF"
+    return default
 
 def format_outcome_totals(source: str, stats: Optional[Dict[str, int]], icon: str = "") -> str:
     """One-line all-time Recorded/Shadowed totals, for example
@@ -2061,9 +2073,9 @@ class RedisStateStore:
 
         # Live cooldown (Recorded trades only). It no longer blocks shadowing;
         # it is only stored as a flag on the row.
-        # Elliott rows never see the legacy cooldown (see record_pending_outcome) and
-        # never share the legacy "one open shadow trade per pair" slot (see below).
-        _is_ew = is_elliott_key(alert_key)
+        # Elliott and HTF S/R shadows never see the legacy cooldown and never share the
+        # legacy "one open shadow trade per pair" slot (see below).
+        _own_book = is_own_book_key(alert_key)
 
         key = f"{RedisKeyPrefix.SHADOW_PENDING}{pair}:{alert_key}:{entry_ts}"
         ratio = (
@@ -2071,7 +2083,7 @@ class RedisStateStore:
             if confluence_score is not None and confluence_total else -1.0
         )
         replace_key: Optional[str] = None
-        if getattr(cfg, "ENABLE_SINGLE_ACTIVE_SHADOW", True) and not _is_ew:
+        if getattr(cfg, "ENABLE_SINGLE_ACTIVE_SHADOW", True) and not _own_book:
             mine = self._shadow_registered_this_run.get(pair)
             if mine is not None and mine[0] == int(entry_ts):
                 if ratio <= mine[1]:
@@ -2100,7 +2112,7 @@ class RedisStateStore:
         # Only now is a row going to be written, so only now are the cooldown and the open
         # Recorded trade needed (they only become flags on the row). The two early returns
         # above (same_candle_weaker, skipped_active) used to pay for both reads first.
-        _cd_hit = None if _is_ew else await self.in_trade_cooldown(pair, entry_ts)
+        _cd_hit = None if _own_book else await self.in_trade_cooldown(pair, entry_ts)
         cooldown_active = _cd_hit is not None
         # Mirror of cooldown_active: a Recorded trade (any source) is open on this pair, so
         # this shadow could not have been followed. Reports leave such rows out of the
@@ -2137,7 +2149,10 @@ class RedisStateStore:
                 _rc(self._redis).set(key, payload, ex=ttl),
                 timeout=2.0,
             )
-            self._shadow_registered_this_run[pair] = (int(entry_ts), ratio, key)
+
+            if not is_htf_sr_key(alert_key):       # an HTF row never competes for the MACD slot
+                self._shadow_registered_this_run[pair] = (int(entry_ts), ratio, key)
+
             if replace_key is not None and replace_key != key:
                 try:
                     old_raw = await asyncio.wait_for(_rc(self._redis).get(replace_key), timeout=2.0)
@@ -3314,6 +3329,8 @@ class RedisStateStore:
                 parts = str(k).split(":")
                 if elliott is not None and is_elliott_key(parts[-2] if len(parts) >= 2 else "") != elliott:
                     continue
+                if elliott is False and is_htf_sr_key(parts[-2] if len(parts) >= 2 else ""):
+                    continue                           # HTF shadows never block a MACD shadow
                 if best is None or ets > best["entry_ts"]:
                     best = {"pair": pair, "alert_key": parts[-2] if len(parts) >= 2 else "",
                             "direction": str(d.get("direction", "")), "entry_ts": ets}
@@ -3702,12 +3719,9 @@ class RedisStateStore:
                                 _co_stats = f"{RedisKeyPrefix.ALERT_STATS_CO}{pair}:{_ck}"
                                 write_pipe.hincrby(_co_stats, "wins" if win else "losses", 1)
                                 write_pipe.expire(_co_stats, stats_ttl)
-                        # Elliott rows keep their own running totals so the legacy
-                        # Recorded / Shadowed win rates stay pure MACD.
-                        totals_key = (
-                            f"{RedisKeyPrefix.OUTCOME_TOTALS}"
-                            f"{'Elliott' if is_elliott_key(str(alert_key)) else 'Recorded'}"
-                        )
+                        # Elliott and HTF S/R rows keep their own running totals so the
+                        # legacy Recorded / Shadowed win rates stay pure MACD.
+                        totals_key = f"{RedisKeyPrefix.OUTCOME_TOTALS}{_totals_bucket(alert_key, 'Recorded')}"
                         write_pipe.hincrby(totals_key, "wins" if win else "losses", 1)
                         if result.get("outcome_class") == "timeout":
                             write_pipe.hincrby(totals_key, "timeout_wins" if win else "timeouts", 1)
@@ -4000,10 +4014,7 @@ class RedisStateStore:
                         if result.get("outcome_class") == "timeout":
                             write_pipe.hincrby(stats_key, "timeout_wins" if win else "timeouts", 1)
                         write_pipe.expire(stats_key, stats_ttl)
-                        totals_key = (
-                            f"{RedisKeyPrefix.OUTCOME_TOTALS}"
-                            f"{'Elliott' if is_elliott_key(str(alert_key)) else 'Shadowed'}"
-                        )
+                        totals_key = f"{RedisKeyPrefix.OUTCOME_TOTALS}{_totals_bucket(alert_key, 'Shadowed')}"
                         write_pipe.hincrby(totals_key, "wins" if win else "losses", 1)
                         if result.get("outcome_class") == "timeout":
                             write_pipe.hincrby(totals_key, "timeout_wins" if win else "timeouts", 1)
@@ -4302,12 +4313,12 @@ class RedisStateStore:
         """
         empty = {"wins": 0, "losses": 0, "timeouts": 0, "timeout_wins": 0, "total": 0}
         out: Dict[str, Dict[str, int]] = {
-            "Recorded": dict(empty), "Shadowed": dict(empty), "Elliott": dict(empty),
+            "Recorded": dict(empty), "Shadowed": dict(empty), "Elliott": dict(empty), "HTF": dict(empty),
         }
         if self.degraded or not self._redis:
             return out
 
-        labels = ("Recorded", "Shadowed", "Elliott")
+        labels = ("Recorded", "Shadowed", "Elliott", "HTF")
         try:
             rows: Dict[str, Dict[str, Any]] = {}
             if not force:
@@ -4354,9 +4365,10 @@ class RedisStateStore:
         partial result is returned for display but NOT stored."""
         prefix_map = {"Recorded": RedisKeyPrefix.ALERT_STATS, "Shadowed": RedisKeyPrefix.SHADOW_STATS}
         result: Dict[str, Dict[str, Any]] = {}
-        # Elliott outcomes (Recorded and Shadowed alike) are summed into their own
-        # bucket and kept out of the two legacy ones.
-        elliott_totals: Dict[str, Any] = {f: 0 for f in self.OUTCOME_TOTALS_FIELDS}
+        # Elliott and HTF S/R outcomes (Recorded and Shadowed alike) are summed into their
+        # own buckets and kept out of the two legacy ones.
+        own_totals: Dict[str, Dict[str, Any]] = {
+            name: {f: 0 for f in self.OUTCOME_TOTALS_FIELDS} for name in ("Elliott", "HTF")}
 
         for label, prefix in prefix_map.items():
             totals: Dict[str, Any] = {f: 0 for f in self.OUTCOME_TOTALS_FIELDS}
@@ -4368,7 +4380,8 @@ class RedisStateStore:
             except Exception as e:
                 logger.warning(f"get_cumulative_outcome_stats: scan of '{prefix}*' failed ({e}) — totals are PARTIAL")
                 totals["partial"] = 1
-                elliott_totals["partial"] = 1
+                for _own in own_totals.values():
+                    _own["partial"] = 1
                 result[label] = totals
                 continue
             # Base key = exactly one ":" after the statistics prefix.
@@ -4383,12 +4396,12 @@ class RedisStateStore:
                     if not data:
                         continue
                     _ak = str(k).rsplit(":", 1)[-1]
-                    bucket = elliott_totals if is_elliott_key(_ak) else totals
+                    bucket = own_totals.get(_totals_bucket(_ak, ""), totals)
                     for field in self.OUTCOME_TOTALS_FIELDS:
                         bucket[field] += int(data.get(field, 0) or 0)
             result[label] = totals
 
-        result["Elliott"] = elliott_totals
+        result.update(own_totals)
 
         # Monotonic totals: the per-key stats hashes expire after STATE_EXPIRY_DAYS, so a
         # fresh SCAN only sees the recent window. A reconcile must never lower a total the
@@ -4451,8 +4464,8 @@ class RedisStateStore:
                     continue
                 # pending key = <prefix><pair>:<alert_key>:<entry_ts>
                 _pak = str(pkey).rsplit(":", 2)[-2]
-                bucket_label = "Elliott" if is_elliott_key(_pak) else label
 
+                bucket_label = _totals_bucket(_pak, label)
                 try:
                     data = json_loads(raw)
                 except Exception:

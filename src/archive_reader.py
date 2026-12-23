@@ -7,8 +7,7 @@ import logging
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-from alert_registry import is_elliott_key, is_stage_research_row
+from alert_registry import is_own_book_key, is_stage_research_row
 from bot_config import cfg
 from plan_replay import coerce_path_fields, recost_rows
 from outcome_storage import (
@@ -80,7 +79,7 @@ def _parse_jsonl_row(raw: dict, *, drop_stale_schema: bool = True, include_ellio
             return None
         # Elliott Wave rows are archived for their own report, but their 0-100 score is
         # not a confluence score: keep them out of every legacy Brain / threshold analysis.
-        if not include_elliott and is_elliott_key(str(raw.get("alert_key") or "")):
+        if not include_elliott and is_own_book_key(str(raw.get("alert_key") or "")):
             return None
         # ── Class 2: migrate rows written under an older schema ──
         # Missing schema_version means pre-versioning (implicit v1).
@@ -384,7 +383,7 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
                         stats["kept"] += 1
                         if migrated:
                             stats["migrated_forward"] += 1
-                    elif not include_elliott and is_elliott_key(str(raw.get("alert_key") or "")):
+                    elif not include_elliott and is_own_book_key(str(raw.get("alert_key") or "")):
                         stats["dropped_elliott"] += 1
                     elif is_stage_research_row(str(raw.get("alert_key") or ""), raw.get("score", 0), raw.get("total", 0)):
                         stats["dropped_stage_rows"] += 1

@@ -52,7 +52,7 @@ from alerts import (
     send_blocked_confirm_notices,
     send_shadow_alert_notice,
 )
-from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_elliott_key
+from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_own_book_key
 from elliott_alerts import run_elliott_scan
 from htf_sr_alerts import run_htf_sr_scan
 
@@ -1439,9 +1439,9 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             recent = await asyncio.to_thread(
                 load_recent_outcomes, hours=cfg.KILL_SWITCH_LOOKBACK_HOURS
             )
-            # Elliott runs on its own switch and is quarantined from the legacy kill switch,
-            # so its losses can never pause the MACD alerts.
-            recent = [r for r in recent if not is_elliott_key(str(r.get("alert_key") or ""))]
+            # Elliott and HTF S/R run on their own switches and are quarantined from the legacy
+            # kill switch, so their losses can never pause the MACD alerts.
+            recent = [r for r in recent if not is_own_book_key(str(r.get("alert_key") or ""))]
             ks_state = engine.KillSwitch(
                 max_consecutive_losses=cfg.KILL_SWITCH_MAX_CONSECUTIVE_LOSSES,
                 max_drawdown_pct=cfg.KILL_SWITCH_MAX_DRAWDOWN_PCT,
@@ -1631,7 +1631,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         ELLIOTT_RUN_STATS.clear()
         ELLIOTT_RUN_STATS.update(_ew_stats or {})
 
-    # HTF support / resistance: alert only, independent of every alert above.
+    # HTF support / resistance: its own conditions and its own Recorded / Shadowed rows.
     htf_sr_sent = 0
     if cfg.ENABLE_HTF_SR_ALERTS:
         htf_sr_sent = await run_htf_sr_scan(
@@ -1699,12 +1699,14 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     # even when no trade resolved this cycle.
     try:
         cum = await state_db.get_cumulative_outcome_stats(reuse_prescan=True)
-        for source, icon in (("Recorded", "📝"), ("Shadowed", "👁"), ("Elliott", "🌊")):
+        for source, icon in (("Recorded", "📝"), ("Shadowed", "👁"), ("Elliott", "🌊"), ("HTF", "🧱")):
             _line = format_outcome_totals(source, cum.get(source), icon)
             if source == "Elliott":
                 # This bucket holds delivered AND shadowed Elliott outcomes; the Brain brief
                 # counts delivered ones only, so say which this is.
                 _line = _line.replace("Elliott -", "Elliott (delivered + shadow) -", 1)
+            elif source == "HTF":
+                _line = _line.replace("HTF -", "HTF S/R (delivered + shadow) -", 1)
             logger_main.info(_line)
     except Exception as exc:
         logger_main.warning(f"Cumulative outcome stats log failed: {exc}")

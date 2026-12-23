@@ -53,6 +53,7 @@ from alert_registry import (
     registry_problems as _registry_problems,
     resolve_alert_config_path as _registry_resolve_config_path,
     is_elliott_key,
+    is_htf_sr_key,
     RETEST_KEYS,
 ) 
 from fetcher import (
@@ -1614,7 +1615,8 @@ async def send_open_trades_notice(
         # Rows without a stored total show no suffix rather than "(0)".
         _tot = t.get("confluence_total") or 0.0
         score_str = _fmt_score(t.get("confluence_score"), _tot) if _tot > 0 else ""
-        src_str = " · Elliott" if is_elliott_key(str(t["alert_key"])) else ""
+        src_str = " · Elliott" if is_elliott_key(str(t["alert_key"])) else (
+            " · HTF S/R" if is_htf_sr_key(str(t["alert_key"])) else "")
         lines.append(f"{icon} {t['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Trade open since {format_ist_time(t['entry_ts'], '%H:%M')} IST{src_str}")
         lines.append(DIVIDER)
@@ -1730,7 +1732,8 @@ async def send_shadow_alert_notice(
         score_str = _fmt_score(e.get("score"), _tot) if _tot > 0 else ""
         raw = str(e.get("reason") or "")
         why = _SHADOW_REASON_TEXT.get(raw) or raw.replace("rejected:", "rejected - ").replace("_", " ") or "shadow-tracked"
-        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else ""
+        src_str = " · Elliott" if is_elliott_key(str(e["alert_key"])) else (
+            " · HTF S/R" if is_htf_sr_key(str(e["alert_key"])) else "")
         lines.append(f"{icon} {e['pair']} — {side} | {price_str}{score_str}")
         lines.append(f"Why: {why}{src_str} · {format_ist_time(int(e['entry_ts']), '%H:%M')} IST candle")
         lines.append(DIVIDER)
