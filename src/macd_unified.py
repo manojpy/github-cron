@@ -906,9 +906,12 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             f"📅 Daily cache: hits={daily_cache_hits} misses={daily_cache_misses}"
             + (" (settle bypass)" if daily_cache_bypassed else "")
         )
-
     fetch_elapsed = time.time() - fetch_start
     logger_main.info(f"🌀 Phase 1 complete: {fetch_elapsed:.1f}s")
+    if state_db and state_db.degraded:
+        # Valkey may have come back during the fetch; without this the run-level
+        # reads below (kill switch, disabled keys, thresholds) are all skipped.
+        await state_db.maybe_recover_from_degraded()
     oi_gate_data: Dict[str, Dict[str, Any]] = {}
 
     if cfg.ENABLE_OI_FUNDING_FILTER:
@@ -2328,6 +2331,16 @@ async def run_once() -> Optional[bool]:
             except Exception as e:
                 logger_run.debug(f"Run diagnostic Telegram failed: {e}")
 
+        if pairs_to_process and not all_results and not deferred_pairs:
+            logger_run.critical("🚨 0 pairs completed evaluation this run (fetch/parse/evaluation all failed) - marking run failed")
+            try:
+                if await sdb.claim_notice("zero_pairs_completed", 3600):
+                    await telegram_queue.send(escape_markdown_v2(
+                        f"🚨 {cfg.BOT_NAME}: 0/{len(pairs_to_process)} pairs completed evaluation this run. Check the run log."
+                    ))
+            except Exception as e:
+                logger_run.warning(f"Zero-completed notice failed: {e}")
+            return False
         return True
 
     except asyncio.TimeoutError:
