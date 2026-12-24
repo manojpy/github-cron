@@ -6499,7 +6499,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     extra_context={"advisor_seen": _adv} if _adv else None,
                 )
 
-            # ── Delivery firewall flag (restrict-only; live drops, shadow only logs; fail-open) ─��
+            # ── Delivery firewall flag (restrict-only; live drops, shadow only logs; fail-open) ─
             _fw_drop = False
             _fw_mode = str(getattr(cfg, "ALERT_FIREWALL_MODE", "off"))
             if _fw_mode != "off" and pair_verdict and pair_verdict != "TAKE" and brain_engine is not None:
