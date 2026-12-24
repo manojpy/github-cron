@@ -2253,7 +2253,85 @@ def test_ppo_level_cross_edge_semantics():
     # 3. curr exactly at -level: does NOT fire (curr < -lvl is False)
     ppo = {"prev": -0.10, "curr": -lvl}
     assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
-    
+
+
+
+
+
+# ── SR Channel (15m) ─────────────────────────────────────────────────────
+
+def _sr_bars(tail):
+    """Range market oscillating 100..110 (builds pivots and channels), then `tail` closes."""
+    import numpy as np
+
+    wave = [105.0 + 5.0 * np.sin(2 * np.pi * i / 40) for i in range(600)]
+    close = np.array(wave + list(tail))
+    open_ = np.r_[close[0], close[:-1]]
+    high = np.maximum(open_, close) + 0.05
+    low = np.minimum(open_, close) - 0.05
+    ts = (np.arange(close.size) * 900 + 1_700_000_100 // 900 * 900).astype(np.int64)
+    return open_, high, low, close, ts
+
+
+def _sr_scan(tail, **flags):
+    import sr_channel
+
+    o, h, low, c, ts = _sr_bars(tail)
+    kwargs = {"buy": True, "sell": True}
+    kwargs.update(flags)
+    return sr_channel.scan(o, h, low, c, ts, c.size - 1, sr_channel.Params(), **kwargs)
+
+
+def test_sr_channel_breakout_is_detected_on_the_crossing_candle_only():
+    import sr_channel
+
+    first = _sr_scan([105.0, 108.0, 116.0])
+    assert any(hit.mode == sr_channel.CROSS and hit.side == sr_channel.BUY for hit in first)
+    after = _sr_scan([105.0, 108.0, 116.0, 116.5])
+    assert not any(hit.mode == sr_channel.CROSS for hit in after)
+
+
+def test_sr_channel_side_flags_limit_the_scan():
+    import sr_channel
+
+    hits = _sr_scan([105.0, 108.0, 116.0], buy=False)
+    assert not any(hit.side == sr_channel.BUY for hit in hits)
+
+
+def test_sr_channel_marks_block_repeats_until_price_moves_away():
+    import numpy as np
+    import sr_channel
+
+    params = sr_channel.Params()
+    hit = sr_channel.Hit(sr_channel.BOUNCE, sr_channel.BUY, 99.0, 100.0, 900, 40)
+    marks = sr_channel.add_marks({"b": [], "r": []}, [hit], 900, params)
+    ts = np.array([900, 1800, 2700], dtype=np.int64)
+
+    near = np.array([100.2, 100.3, 100.3])
+    blocked = sr_channel.apply_marks([hit], marks, near, ts, 2, params, retest_on=True, bounce_on=True)
+    assert blocked == []
+
+    away = np.array([100.2, 101.0, 100.3])
+    allowed = sr_channel.apply_marks([hit], marks, away, ts, 2, params, retest_on=True, bounce_on=True)
+    assert allowed == [hit]
+
+
+def test_sr_channel_bad_marks_payload_is_ignored():
+    import sr_channel
+
+    for raw in (None, "", "not json", "[1]", '{"b": 5}'):
+        assert sr_channel.parse_marks(raw) == {"b": [], "r": []}
+
+
+def test_sr_channel_keys_are_registered_with_definitions():
+    import alert_registry
+    import alerts
+
+    assert len(alert_registry.SR_CHANNEL_KEYS) == 6
+    assert alert_registry.SR_CHANNEL_KEYS <= set(alerts.ALERT_KEYS)
+    defined = {d.key for d in alerts.ALERT_DEFINITIONS}
+    assert alert_registry.SR_CHANNEL_KEYS <= defined
+
     # 4. Both exactly at -level: does NOT fire
     ppo = {"prev": -lvl, "curr": -lvl}
     assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
