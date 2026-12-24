@@ -197,6 +197,7 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
          or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
          or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
          or cfg.ENABLE_HIDDEN_DIV_ALERT
+         or cfg.ENABLE_SR_CHANNEL_ALERTS
          or cfg.ENABLE_TRENDLINE_ALERTS)
         and (gr.buy_trend_common_relaxed or gr.sell_trend_common_relaxed
              or gr.early_trend_buy or gr.early_trend_sell)

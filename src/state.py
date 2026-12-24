@@ -4511,10 +4511,12 @@ class RedisStateStore:
             logger.debug(f"preload_pair_states skipped (per-pair reads will run): {e!r}")
             return 0
 
-    async def batch_get_all_alert_states(self, pair: str, alert_keys: List[str], timeout: float = 3.0) -> Dict[str, bool]:
+    async def batch_get_all_alert_states(self, pair: str, alert_keys: List[str], timeout: float = 3.0,
+                                         raw_sink: Optional[Dict[str, Optional[str]]] = None) -> Dict[str, bool]:
+        """raw_sink: extra fields of the same hash to return as stored strings ("" = not there).
+        Its values are left untouched (None) when the read did not happen."""
         if not self._redis or self.degraded or not alert_keys:
             return {k: False for k in alert_keys}
-
         try:    
             hash_key = f"{self.state_prefix}{pair}"
             hash_data = getattr(self, "_pair_state_preload", {}).pop(pair, None)
@@ -4523,6 +4525,14 @@ class RedisStateStore:
                     cast("Awaitable[dict[Any, Any]]", _rc(self._redis).hgetall(hash_key)),
                     timeout=timeout,
                 )
+            if raw_sink is not None:
+                for field in list(raw_sink):
+                    try:
+                        stored = hash_data.get(field)
+                        raw_sink[field] = "" if stored is None else str(json_loads(stored).get("state") or "")
+                    except (JSONDecodeError, TypeError, AttributeError):
+                        raw_sink[field] = ""
+
             states: Dict[str, bool] = {}
             for key in alert_keys:
                 val = hash_data.get(key)

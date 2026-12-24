@@ -31,7 +31,7 @@ __all__ = [
     "get_spec", "keys_for", "redis_key_of", "direction_of", "registry_problems",
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
     "HTF_SR_REGISTRY", "is_htf_sr_key", "is_own_book_key",
-    "RETEST_KEYS", "is_stage_research_row",
+    "RETEST_KEYS", "is_stage_research_row", "SR_CHANNEL_KEYS",
 ]
 BUY = "buy"
 SELL = "sell"
@@ -65,6 +65,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("hidden_div_", "Hidden Divergence"),
     ("elliott_", "Elliott Wave"),
     ("htf_sr_", "HTF Support/Resistance"),
+    ("sr_channel_", "SR Channel"),
     ("ema21_retest_", "21 EMA Retest"),
     ("vwap_retest_", "VWAP Retest"),
     ("flow_retest_", "Dynamic Flow Retest"),
@@ -191,6 +192,13 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("hidden_div_buy", BUY, "Hidden Divergence", "ENABLE_HIDDEN_DIV_ALERT"),
     ("hidden_div_sell", SELL, "Hidden Divergence", "ENABLE_HIDDEN_DIV_ALERT"),
 
+    ("sr_channel_bounce_buy", BUY, "SR Channel", "ENABLE_SR_CHANNEL_BOUNCE"),
+    ("sr_channel_bounce_sell", SELL, "SR Channel", "ENABLE_SR_CHANNEL_BOUNCE"),
+    ("sr_channel_retest_buy", BUY, "SR Channel", "ENABLE_SR_CHANNEL_RETEST"),
+    ("sr_channel_retest_sell", SELL, "SR Channel", "ENABLE_SR_CHANNEL_RETEST"),
+    ("sr_channel_crossover_buy", BUY, "SR Channel", "ENABLE_SR_CHANNEL_CROSSOVER"),
+    ("sr_channel_crossunder_sell", SELL, "SR Channel", "ENABLE_SR_CHANNEL_CROSSUNDER"),
+
     ("equilibrium_cross_up", BUY, "Pattern", "ENABLE_EQUILIBRIUM_CROSS"),
     ("equilibrium_cross_down", SELL, "Pattern", "ENABLE_EQUILIBRIUM_CROSS"),
 ]
@@ -253,6 +261,11 @@ HTF_SR_REGISTRY: Dict[str, AlertSpec] = {
 RETEST_KEYS = frozenset({
     "ema21_retest_buy", "ema21_retest_sell", "vwap_retest_buy", "vwap_retest_sell",
     "flow_retest_buy", "flow_retest_sell", "cirrus_retest_buy", "cirrus_retest_sell",
+})
+# Support Resistance Channels alerts (sr_channel.py detects, alerts._eval_alerts evaluates).
+SR_CHANNEL_KEYS = frozenset({
+    "sr_channel_bounce_buy", "sr_channel_bounce_sell", "sr_channel_retest_buy",
+    "sr_channel_retest_sell", "sr_channel_crossover_buy", "sr_channel_crossunder_sell",
 })
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})

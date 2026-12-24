@@ -54,8 +54,9 @@ from alert_registry import (
     resolve_alert_config_path as _registry_resolve_config_path,
     is_elliott_key,
     is_htf_sr_key,
+    SR_CHANNEL_KEYS,
     RETEST_KEYS,
-) 
+)
 from fetcher import (
     PriceData, DataFetcher, SessionManager, compute_backoff, validate_indicator_values,
     CandleSnapshot, cross_check_15m_against_5m,
@@ -68,6 +69,7 @@ from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_line
 from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto
 import threshold_engine as engine
 from ema21_alerts import detect_signals as _detect_line_retests, enabled_lines as _enabled_retest_lines, Ema21Signal
+import sr_channel
 
 from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict,
@@ -402,6 +404,91 @@ def _retest_alert_text(s: "Ema21Signal") -> str:
     return (f"{s.spec.label}: crossover {hm(s.cross_ts)} → retest {hm(s.retest_ts)} "
             f"→ breakout {hm(s.ts)} through {_format_price(s.level)} ({qual})")
 
+# (mode, side) -> alert key
+_SR_KEY_OF: Dict[Tuple[str, str], str] = {
+    (sr_channel.BOUNCE, sr_channel.BUY): "sr_channel_bounce_buy",
+    (sr_channel.BOUNCE, sr_channel.SELL): "sr_channel_bounce_sell",
+    (sr_channel.RETEST, sr_channel.BUY): "sr_channel_retest_buy",
+    (sr_channel.RETEST, sr_channel.SELL): "sr_channel_retest_sell",
+    (sr_channel.CROSS, sr_channel.BUY): "sr_channel_crossover_buy",
+    (sr_channel.CROSS, sr_channel.SELL): "sr_channel_crossunder_sell",
+}
+
+def _sr_params() -> sr_channel.Params:
+    return sr_channel.Params(
+        prd=int(cfg.SR_CHANNEL_PRD_15M), source=str(cfg.SR_CHANNEL_SOURCE),
+        width_pct=float(cfg.SR_CHANNEL_WIDTH_PCT), min_strength=int(cfg.SR_CHANNEL_MIN_STRENGTH),
+        max_levels=int(cfg.SR_CHANNEL_MAX_LEVELS), loopback=int(cfg.SR_CHANNEL_LOOPBACK),
+        rearm_pct=float(cfg.SR_CHANNEL_REARM_PCT), touch_pct=float(cfg.SR_CHANNEL_TOUCH_PCT),
+    )
+
+def _sr_mode_on(hit: sr_channel.Hit) -> bool:
+    if hit.mode == sr_channel.BOUNCE:
+        return bool(cfg.ENABLE_SR_CHANNEL_BOUNCE)
+    if hit.mode == sr_channel.RETEST:
+        return bool(cfg.ENABLE_SR_CHANNEL_RETEST)
+    return bool(cfg.ENABLE_SR_CHANNEL_CROSSOVER if hit.side == sr_channel.BUY
+                else cfg.ENABLE_SR_CHANNEL_CROSSUNDER)
+
+def _sr_describe(hit: sr_channel.Hit) -> str:
+    buy = hit.side == sr_channel.BUY
+    if hit.mode == sr_channel.BOUNCE:
+        what = f"BOUNCE | 15m {'Support' if buy else 'Resistance'}"
+    elif hit.mode == sr_channel.RETEST:
+        what = f"RETEST | 15m {'Resistance→Support' if buy else 'Support→Resistance'}"
+    else:
+        what = f"{'BREAKOUT | 15m Resistance' if buy else 'CROSSUNDER | 15m Support'}"
+    return (f"📐 SRCHANNEL {what} @ {_format_price(hit.lo)} – {_format_price(hit.hi)} "
+            f"(mid {_format_price(hit.mid)}, strength {hit.strength})")
+
+def _sr_apply(context: Dict[str, Any], hits: List[sr_channel.Hit], raw: Dict[str, Optional[str]],
+              data_15m: Any, i15: int) -> None:
+    """Drop channels that already alerted and set the sr_channel_* flags and texts in `context`."""
+    params = _sr_params()
+    marks: Dict[str, sr_channel.Marks] = {}
+    live: List[sr_channel.Hit] = []
+    for side in (sr_channel.BUY, sr_channel.SELL):
+        side_hits = [h for h in hits if h.side == side]
+        if not side_hits:
+            continue
+        stored = raw.get(f"SRC_MARKS_{side.upper()}")
+        if stored is None:
+            # State not readable: a bounce or retest could be a repeat, so only crosses go on.
+            live.extend(h for h in side_hits if h.mode == sr_channel.CROSS)
+            continue
+        marks[side] = sr_channel.parse_marks(stored)
+        live.extend(sr_channel.apply_marks(
+            side_hits, marks[side], data_15m.close, data_15m.ts, i15, params,
+            retest_on=bool(cfg.ENABLE_SR_CHANNEL_RETEST), bounce_on=bool(cfg.ENABLE_SR_CHANNEL_BOUNCE)))
+    live = [h for h in live if _sr_mode_on(h)]
+    texts: Dict[str, List[str]] = {}
+    for h in sorted(live, key=lambda x: -x.strength):
+        texts.setdefault(_SR_KEY_OF[(h.mode, h.side)], []).append(_sr_describe(h))
+    for key in texts:
+        context[key] = True
+    context["sr_channel_text"] = {k: "\n".join(v) for k, v in texts.items()}
+    context["sr_channel_hits"] = live
+    context["sr_channel_marks"] = marks
+
+def _sr_mark_changes(pair: str, context: Dict[str, Any], sent_keys: List[str], ts: int) -> List[StateChange]:
+    """State writes that remember which channels the sent alerts used. Committed with the
+    ACTIVE states, so only after delivery (or parked with the message in the DLQ)."""
+    out: List[StateChange] = []
+    hits: List[sr_channel.Hit] = context.get("sr_channel_hits") or []
+    marks = context.get("sr_channel_marks") or {}
+    for side, old in marks.items():
+        used = [h for h in hits if h.side == side and h.mode != sr_channel.CROSS
+                and _SR_KEY_OF[(h.mode, side)] in sent_keys]
+        if used:
+            new = sr_channel.add_marks(old, used, int(ts), _sr_params())
+            out.append((f"{pair}:SRC_MARKS_{side.upper()}", json_dumps(new), None))
+    return out
+
+def sr_channel_message_line(context: Dict[str, Any], direction: str, keys: List[str]) -> Optional[str]:
+    texts = context.get("sr_channel_text") or {}
+    lines = [texts[k] for k in keys if k in texts and k.endswith(f"_{direction}")]
+    return "\n".join(lines) or None
+
 def _format_price(price: Any) -> str:
     """Format a price with enough precision to be useful for low-priced pairs.
     Rules: >=10 → 2dp, >=1 → 3dp, <1 → 4dp."""
@@ -591,7 +678,7 @@ async def _record_counterfactual_block(sdb: "RedisStateStore", pair_name: str, a
     blocked by a non-win-rate gate (OOD, calibration, confluence, macro,
     cluster, portfolio-heat). The win-rate path already has its own shadow
     mechanism; without this, the brain cannot answer 'if we removed gate X,
-    what would OOS net EV have been?' — the whole point of implement.txt #18."""
+    what would OOS net EV have been?' ��� the whole point of implement.txt #18."""
     if not (getattr(cfg, "ENABLE_BRAIN", False) and getattr(cfg, "BRAIN_SHADOW_MODE", True)):
         return
     if sdb is None or sdb.degraded:
@@ -998,6 +1085,12 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"gaussian_cross_sell","title":"〰️🔴 Gaussian Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price lost Gaussian line'}","requires":["gaussian_cross"]},
     {"key":"pullback_confirm_buy","title":"↩️🟢 Pullback Trigger BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle high broken'}","requires":[]},
     {"key":"pullback_confirm_sell","title":"↩️🔴 Pullback Trigger SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle low broken'}","requires":[]},
+    {"key":"sr_channel_bounce_buy","title":"📐🟢 SR Channel Bounce BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_bounce_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_bounce_buy",""),"requires":[]},
+    {"key":"sr_channel_bounce_sell","title":"📐🔴 SR Channel Bounce SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_bounce_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_bounce_sell",""),"requires":[]},
+    {"key":"sr_channel_retest_buy","title":"📐🟢 SR Channel Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_retest_buy",""),"requires":[]},
+    {"key":"sr_channel_retest_sell","title":"📐🔴 SR Channel Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_retest_sell",""),"requires":[]},
+    {"key":"sr_channel_crossover_buy","title":"📐🟢 SR Channel Breakout BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_crossover_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_crossover_buy",""),"requires":[]},
+    {"key":"sr_channel_crossunder_sell","title":"📐🔴 SR Channel Crossunder SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_crossunder_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_crossunder_sell",""),"requires":[]},
     {"key":"ema21_retest_buy","title":"📈🟢 21 EMA Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_buy",""),"requires":[]},
     {"key":"ema21_retest_sell","title":"📈🔴 21 EMA Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_sell",""),"requires":[]},
     {"key":"vwap_retest_buy","title":"〰️🟢 VWAP Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_buy",""),"requires":[]},
@@ -1171,6 +1264,12 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
     # ── Line retests (21 EMA / VWAP / Dynamic Flow / Cirrus): flag is true on the breakout candle only ──
     for ok_key in sorted(RETEST_KEYS):
         rk = ALERT_KEYS.get(getattr(AlertKey, ok_key.upper()))
+        if rk and conditional_states.get(rk, False) and not context.get(ok_key):
+            resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
+
+    # ── Support Resistance Channels: flag is true on the event candle only ──
+    for ok_key in sorted(SR_CHANNEL_KEYS):
+        rk = ALERT_KEYS.get(ok_key)
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
@@ -4046,6 +4145,19 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             except Exception as _rt_exc:
                 logger_pair.warning(f"[{pair_name}] line retest evaluation failed: {_rt_exc!r}")
 
+        # ── Support Resistance Channels: raw events now, already-alerted channels removed below ──
+        sr_hits: List[sr_channel.Hit] = []
+        if cfg.ENABLE_SR_CHANNEL_ALERTS:
+            _sr_buy = bool(cfg.ENABLE_SR_CHANNEL_BUY and is_green and buy_common_relaxed_wick)
+            _sr_sell = bool(cfg.ENABLE_SR_CHANNEL_SELL and is_red and sell_common_relaxed_wick)
+            if _sr_buy or _sr_sell:
+                try:
+                    sr_hits = await asyncio.to_thread(
+                        sr_channel.scan, data_15m.open, data_15m.high, data_15m.low, data_15m.close,
+                        data_15m.ts, i15, _sr_params(), buy=_sr_buy, sell=_sr_sell)
+                except Exception as _sr_exc:
+                    logger_pair.warning(f"[{pair_name}] SR channel evaluation failed: {_sr_exc!r}")
+
         pullback_confirm_buy, pullback_confirm_sell = False, False
         pullback_confirm_reason = None
         if cfg.ENABLE_PULLBACK_CONFIRM_ALERT:
@@ -4493,9 +4605,13 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             
             if not skip:
                 alert_keys_to_check.append(key)
-
         all_redis_alert_keys = list(ALERT_KEYS.values())
-        previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys)
+        if sr_hits:
+            sr_raw: Dict[str, Optional[str]] = {"SRC_MARKS_BUY": None, "SRC_MARKS_SELL": None}
+            previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys, raw_sink=sr_raw)
+            _sr_apply(context, sr_hits, sr_raw, data_15m, i15)
+        else:
+            previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys)
 
         # disabled_alert_keys is normally pre-loaded once per run by the
         # caller and passed in (identical for every pair, so re-fetching it
@@ -4562,7 +4678,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 choch_exception = (alert_key == "choch_buy" and choch_reversal_bullish)
                 momentum_cross_exception = (alert_key == "momentum_cross_buy" and momentum_cross_buy)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_buy" and gaussian_cross_buy)
-                retest_exception = (alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
+                retest_exception = ((alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
+                                    or bool(alert_key in SR_CHANNEL_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_buy" and pullback_confirm_buy)
                 hidden_div_exception = (alert_key == "hidden_div_buy" and hidden_div_buy)
                 fib_reversal_exception = (alert_key == "fib_reversal_buy" and fib_reversal_buy)
@@ -4581,7 +4698,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 choch_exception = (alert_key == "choch_sell" and choch_reversal_bearish)
                 momentum_cross_exception = (alert_key == "momentum_cross_sell" and momentum_cross_sell)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_sell" and gaussian_cross_sell)
-                retest_exception = (alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
+                retest_exception = ((alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
+                                    or bool(alert_key in SR_CHANNEL_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_sell" and pullback_confirm_sell)
                 hidden_div_exception = (alert_key == "hidden_div_sell" and hidden_div_sell)
                 fib_reversal_exception = (alert_key == "fib_reversal_sell" and fib_reversal_sell)
@@ -4661,7 +4779,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         except Exception as _pbw_err:
                             logger_pair.debug(f"pullback-first wait check failed for {alert_key}: {_pbw_err}")
 
-            if trigger and not previous_states.get(key, False):
+            # SR channel events are de-duplicated by their own marks, and a second channel may
+            # qualify on the very next candle, so the ACTIVE state must not hold them back.
+            if trigger and (alert_key in SR_CHANNEL_KEYS or not previous_states.get(key, False)):
                 extra = ""
                 try:
                     base_extra = def_.extra_fn(context, ppo_ctx, ppo_sig_ctx, rsi_ctx, None) or ""
@@ -5316,7 +5436,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     _confluence_blocked_alerts = list(alerts_to_send)
                     alerts_to_send = []
 
-            # ── Correlation Cluster Penalty ("Beta Trap" filter) — LIVE ────────
+            # ── Correlation Cluster Penalty ("Beta Trap" filter) — LIVE ─���──────
             if (alerts_to_send and getattr(cfg, "ENABLE_CLUSTER_GATE", False)
                     and cluster_context is not None and confluence_score is not None):
                 cluster_pct = cluster_context.buy_pct if is_buy_batch else cluster_context.sell_pct
@@ -6223,13 +6343,16 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 await sdb.release_recent_alert(pair_name, coalesced_dedup_key)
             else:
                 for _, _, alert_key in alerts_to_send:
+
                     await sdb.release_recent_alert(pair_name, alert_key)
 
-        new_alert_activations = []
+        new_alert_activations: List[Tuple[str, str, Optional[int]]] = []
         for _, _, alert_key in alerts_to_send:
             new_alert_activations.append(
                 (f"{pair_name}:{ALERT_KEYS[alert_key]}", "ACTIVE", None)
             )
+        new_alert_activations.extend(
+            _sr_mark_changes(pair_name, context, [k for _, _, k in alerts_to_send], ts_curr))
 
         # One recorded trade per pair at a time. The alert is still sent; it is only
         # labelled and, when a trade is already open, not recorded for the Brain.
@@ -6315,6 +6438,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     pullback_message_line(context, direction, keys),
                     exhaustion_message_line(context, direction, keys),
                     divergence_message_line(context, direction, keys),
+                    sr_channel_message_line(context, direction, keys),
                     setup_message_line(alert_setup_by_key, keys),
                 ),
                 decision_sink=advisor_seen,
@@ -6506,7 +6630,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
 
         # ═══════════════════════════════════════════════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
-        # ═══════════════════════════════════════════════════════════
+        # ═════════════════════════════════════════════════════════���═
         async def _refund_alert_budget(n: int) -> None:
             """Undo the optimistic budget reservation when a send does not go out."""
             if n > 0 and alerts_sent_ref is not None and alerts_sent_lock is not None:
@@ -6577,6 +6701,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     pullback_message_line(context, direction, keys),
                     exhaustion_message_line(context, direction, keys),
                     divergence_message_line(context, direction, keys),
+                    sr_channel_message_line(context, direction, keys),
                     setup_message_line(alert_setup_by_key, keys),
                 ),
                 decision_sink=advisor_seen,
