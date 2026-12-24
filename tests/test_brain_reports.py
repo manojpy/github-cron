@@ -57,7 +57,7 @@ def _rows__brain_report_v2(spec, days=2.5, seed=3, positive=()):
             })
     return [x for x in (_parse_jsonl_row(r) for r in raws) if x]
 
-_SPEC = [("choch_sell", "sell", 40), ("gaussian_cross_buy", "buy", 25),
+_SPEC = [("strong_reversal_sell", "sell", 40), ("gaussian_cross_buy", "buy", 25),
          ("ppo_signal_down", "sell", 16), ("fib_reversal_buy", "buy", 9)]
 _BLOCKED = {"actionable": False, "data_quality": True, "oos_prediction": False,
             "profitability": False, "stability": False, "risk": False, "execution": True}
@@ -185,11 +185,11 @@ def test_scorecard_uses_friendly_names_and_summarises_thin():
     text = _plain(_report(_rows__brain_report_v2(_SPEC)))
     # ALERT SCORECARD is section 07; SESSION ANALYSIS is 08
     score = text.split("07 │")[1].split("08 │")[0]
-    assert "choch_sell" not in score
+    assert "strong_reversal_sell" not in score
     assert "INSUFFICIENT DATA" in score
     assert "see archive report if needed" in score
     # At least one pretty name appears somewhere in the report
-    assert "CHoCH SELL" in text or "Dynamic Flow BUY" in text
+    assert "Strong Reversal SELL" in text or "Dynamic Flow BUY" in text
 
 def test_telegram_markdownv2_is_valid():
     for m in _report(_rows__brain_report_v2(_SPEC)):
@@ -202,7 +202,7 @@ def test_telegram_markdownv2_is_valid():
                     assert i > 0 and prose[i - 1] == "\\", f"unescaped {ch!r} near {prose[max(0, i-20):i+5]!r}"
 
 def test_validated_mode_shows_verdict_and_approved_block():
-    spec = [("ppo_signal_up", "buy", 80), ("ppo_signal_down", "sell", 40), ("choch_sell", "sell", 40)]
+    spec = [("ppo_signal_up", "buy", 80), ("ppo_signal_down", "sell", 40), ("strong_reversal_sell", "sell", 40)]
     rows = _rows__brain_report_v2(spec, days=45, positive=("ppo_signal_up",))
     patch = [{"path": "CONFLUENCE_MIN_ABS_SCORE", "current": 21, "suggested": 22, "reason": "x"}]
     text = _plain(_report(rows, gate=_OPEN, net_ev=0.6, days_override=45, patch=patch))

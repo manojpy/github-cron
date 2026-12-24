@@ -430,10 +430,10 @@ def test_playbook_veto_mixed_keys_on_one_pair(monkeypatch):
     calls = []
     kept = [k for k, pb in (("pivot_up_R1", {"restrict": "AVOID"}),
                             ("ppo_signal_up", None),
-                            ("choch_buy", {"restrict": "AVOID"}))
+                            ("fib_reversal_buy", {"restrict": "AVOID"}))
             if not _veto_call(k, pb, calls)]
     assert kept == ["ppo_signal_up"]
-    assert [c[1] for c in calls] == [["pivot_up_R1"], ["choch_buy"]]
+    assert [c[1] for c in calls] == [["pivot_up_R1"], ["fib_reversal_buy"]]
 
 def test_no_basket_note_below_threshold_or_for_watch():
     two = [_p("AAAUSD", "buy", 26, 27, "TAKE"), _p("BBBUSD", "buy", 25, 27, "TAKE")]
@@ -2258,7 +2258,10 @@ def test_ppo_level_cross_edge_semantics():
     ppo = {"prev": -lvl, "curr": -lvl}
     assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
 
-    
+
+
+
+
 # ── SR Channel (15m) ─────────────────────────────────────────────────────
 
 def _sr_bars(tail):
@@ -2334,6 +2337,15 @@ def test_sr_channel_keys_are_registered_with_definitions():
     assert alert_registry.SR_CHANNEL_KEYS <= defined
 
 
+def test_removed_alert_families_are_gone_and_their_old_rows_stay_out_of_learning():
+    import alert_registry
+    import state
 
-
-
+    removed = ("choch_", "ob_reversal_", "equilibrium_cross_", "htf_sr_")
+    assert not [k for k in alert_registry.REGISTRY if k.startswith(removed)]
+    assert alert_registry.registry_problems() == []
+    for key in ("choch_sell", "ob_reversal_buy", "equilibrium_cross_up", "htf_sr_buy"):
+        assert alert_registry.is_own_book_key(key)
+    assert not alert_registry.is_own_book_key("sr_channel_retest_buy")
+    assert state._totals_bucket("htf_sr_buy", "Recorded") == "Retired"
+    assert state._totals_bucket("sr_channel_retest_buy", "Recorded") == "Recorded"
