@@ -243,6 +243,16 @@ class Engine:
         return zones
 
 
+def _from_outside(c: np.ndarray, i: int, lo: float, hi: float, is_buy: bool) -> bool:
+    """Going back from the candle before `i`, price was still on the correct side of the channel
+    before any closes in the near half of it. A close past the middle makes it False."""
+    mid = (lo + hi) / 2.0
+    j = i - 1
+    while j >= 0 and ((mid <= c[j] <= hi) if is_buy else (lo <= c[j] <= mid)):
+        j -= 1
+    return j >= 0 and bool(c[j] > hi if is_buy else c[j] < lo)
+
+
 def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray, i: int,
          params: Params, *, buy: bool, sell: bool) -> List[Hit]:
     """Every raw event on closed candle `i` for the wanted sides (marks not applied yet).
@@ -250,7 +260,7 @@ def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndar
     eng = Engine(o[:i + 1], h[:i + 1], l[:i + 1], c[:i + 1], ts[:i + 1], params)
     if i <= eng.first_bar:
         return []
-    now, prev = float(c[i]), float(c[i - 1])
+    now = float(c[i])
     high, low, now_ts = float(h[i]), float(l[i]), int(ts[i])
     tol = params.touch_pct / 100.0
     chans = eng.channels_at(i)
@@ -261,24 +271,25 @@ def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndar
         if not want:
             continue
         is_buy = side == BUY
-        crossed = up if is_buy else down
-        for ch in crossed:
+        for ch in (up if is_buy else down):
             out.append(Hit(CROSS, side, ch.lo, ch.hi, now_ts, ch.strength))
         for z in zones:
             if z.support != is_buy:
                 continue
-            if any(_overlap([ch.lo, ch.hi], z.lo, z.hi) for ch in crossed):
-                continue                              # a fresh break on this candle, not a retest
+            mid = (z.lo + z.hi) / 2.0
+            since = c[z.break_bar + 1:i + 1]
+            if np.any(since < mid) if is_buy else np.any(since > mid):
+                continue                              # a close past the middle voids this zone
             touched = (low <= z.hi * (1 + tol) and now > z.hi) if is_buy else \
                       (high >= z.lo * (1 - tol) and now < z.lo)
             if touched:
                 out.append(Hit(RETEST, side, z.lo, z.hi, int(ts[z.break_bar]), z.strength))
         for ch in chans:
             if is_buy:
-                bounced = now > ch.hi and prev > ch.hi and low <= ch.hi * (1 + tol)
+                touched = now > ch.hi and low <= ch.hi * (1 + tol)
             else:
-                bounced = now < ch.lo and prev < ch.lo and high >= ch.lo * (1 - tol)
-            if bounced:
+                touched = now < ch.lo and high >= ch.lo * (1 - tol)
+            if touched and _from_outside(c, i, ch.lo, ch.hi, is_buy):
                 out.append(Hit(BOUNCE, side, ch.lo, ch.hi, now_ts, ch.strength))
     return out
 
@@ -297,24 +308,32 @@ def apply_marks(hits: List[Hit], marks: Marks, close: np.ndarray, ts: np.ndarray
                 params: Params, *, retest_on: bool, bounce_on: bool) -> List[Hit]:
     """Drop what already alerted. `hits` are one side's hits."""
     r = params.rearm_pct / 100.0
-    fresh_retests = [
-        x for x in hits
-        if retest_on and x.mode == RETEST
-        and not any(int(m[2]) == x.mark_ts and _overlap(m, x.lo, x.hi) for m in marks.get("r", []))
-    ]
-
     def rearmed(m: List[float]) -> bool:
         """Since that alert, and before this candle, price closed away from the channel."""
         seg = close[int(np.searchsorted(ts[:i + 1], int(m[2]), side="right")):i]
         return bool(np.any(seg >= m[1] * (1 + r)) or np.any(seg <= m[0] * (1 - r)))
 
-    out = [x for x in hits if x.mode == CROSS] + fresh_retests
-    for x in hits:
-        if not bounce_on or x.mode != BOUNCE:
-            continue
+    def waiting(x: Hit) -> bool:
+        """An overlapping channel alerted and price has not moved away from it since."""
+        return any(_overlap(m, x.lo, x.hi) and not rearmed(m) for m in marks.get("b", []))
+
+    retests = [x for x in hits if retest_on and x.mode == RETEST]
+    bounces = [x for x in hits if bounce_on and x.mode == BOUNCE]
+    fresh_retests = [
+        x for x in retests
+        if not any(int(m[2]) == x.mark_ts and _overlap(m, x.lo, x.hi) for m in marks.get("r", []))
+        and not waiting(x)
+    ]
+
+    # A candle that retests or bounces is not also a breakout of that zone, even while it waits.
+    held = retests + bounces
+    out = [x for x in hits
+           if x.mode == CROSS and not any(_overlap([t.lo, t.hi], x.lo, x.hi) for t in held)]
+    out += fresh_retests
+    for x in bounces:
         if any(_overlap([z.lo, z.hi], x.lo, x.hi) for z in fresh_retests):
             continue                                          # one classification: retest
-        if any(_overlap(m, x.lo, x.hi) and not rearmed(m) for m in marks.get("b", [])):
+        if waiting(x):
             continue
         out.append(x)
     return out
