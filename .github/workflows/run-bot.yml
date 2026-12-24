@@ -543,7 +543,8 @@ jobs:
             ERROR_MSG="Run lock held by another instance - run skipped"
           else
             STATUS="Failed"
-            ERROR_MSG=$(grep -E "FATAL ERROR|Bot run failed|Error|ERROR" "$LOG_FILE" | head -1 | cut -c1-120 || echo "Unknown error")
+            ERROR_MSG=$(grep -E "FATAL ERROR|Bot run failed|Error|ERROR|timed out|exited with code" "$LOG_FILE" | head -1 | cut -c1-120)
+            ERROR_MSG=${ERROR_MSG:-Unknown error}
           fi
 
           echo "status=${STATUS}" >> $GITHUB_OUTPUT
