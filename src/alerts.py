@@ -678,7 +678,7 @@ async def _record_counterfactual_block(sdb: "RedisStateStore", pair_name: str, a
     blocked by a non-win-rate gate (OOD, calibration, confluence, macro,
     cluster, portfolio-heat). The win-rate path already has its own shadow
     mechanism; without this, the brain cannot answer 'if we removed gate X,
-    what would OOS net EV have been?' ��� the whole point of implement.txt #18."""
+    what would OOS net EV have been?' the whole point of implement.txt #18."""
     if not (getattr(cfg, "ENABLE_BRAIN", False) and getattr(cfg, "BRAIN_SHADOW_MODE", True)):
         return
     if sdb is None or sdb.degraded:
@@ -5436,7 +5436,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     _confluence_blocked_alerts = list(alerts_to_send)
                     alerts_to_send = []
 
-            # ── Correlation Cluster Penalty ("Beta Trap" filter) — LIVE ─���──────
+            # ── Correlation Cluster Penalty ("Beta Trap" filter) — LIVE ───────
             if (alerts_to_send and getattr(cfg, "ENABLE_CLUSTER_GATE", False)
                     and cluster_context is not None and confluence_score is not None):
                 cluster_pct = cluster_context.buy_pct if is_buy_batch else cluster_context.sell_pct
@@ -6630,7 +6630,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
 
         # ═══════════════════════════════════════════════════════════
         # IMMEDIATE MODE  →  legacy per-pair Telegram send (unchanged logic)
-        # ═════════════════════════════════════════════════════════���═
+        # ══════════════════════════════════════════════════════════
         async def _refund_alert_budget(n: int) -> None:
             """Undo the optimistic budget reservation when a send does not go out."""
             if n > 0 and alerts_sent_ref is not None and alerts_sent_lock is not None:
