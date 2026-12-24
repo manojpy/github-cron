@@ -201,7 +201,7 @@ Full option list lives in `config_macd.json` and is validated at startup by `bot
 EMA / RMA / SMA, PPO, RSI / Smoothed RSI, VWAP, Kalman & Range filters, MMH, Ichimoku Cloud, ATR/ADX adaptive, volume/RVOL, pivots/CPR, dynamic flow, etc.
 
 **Alert families** (gated by confluence + many quality checks):
-PPO crosses, RSI crosses, VWAP, pivots (P/R1–R3/S1–S3), MMH reversals, cloud/CHOCH/fib/strong-reversal, and more.
+PPO crosses, RSI crosses, VWAP, pivots (P/R1–R3/S1–S3), MMH reversals, cloud/fib/strong-reversal, SR Channel, and more.
 Alerts carry IST timestamp, price, key indicator values, wick quality, and confluence score.
 
 Deduplication uses Redis (short window + optional coalescing). Candle non-repaint confirmation and mark-price agreement checks can release or keep the dedup claim.
