@@ -2250,16 +2250,16 @@ def test_ppo_level_cross_edge_semantics():
     ppo = {"prev": -lvl, "curr": -0.12}
     assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is True
     
-    # 3. curr exactly at -level: does NOT fire (curr < -lvl is False)
+# 3. curr exactly at -level: does NOT fire (curr < -lvl is False)
     ppo = {"prev": -0.10, "curr": -lvl}
     assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
 
-
-
+    # 4. Both exactly at -level: does NOT fire
+    ppo = {"prev": -lvl, "curr": -lvl}
+    assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
 
 
 # ── SR Channel (15m) ─────────────────────────────────────────────────────
-
 def _sr_bars(tail):
     """Range market oscillating 100..110 (builds pivots and channels), then `tail` closes."""
     import numpy as np
@@ -2315,13 +2315,11 @@ def test_sr_channel_marks_block_repeats_until_price_moves_away():
     allowed = sr_channel.apply_marks([hit], marks, away, ts, 2, params, retest_on=True, bounce_on=True)
     assert allowed == [hit]
 
-
 def test_sr_channel_bad_marks_payload_is_ignored():
     import sr_channel
 
     for raw in (None, "", "not json", "[1]", '{"b": 5}'):
         assert sr_channel.parse_marks(raw) == {"b": [], "r": []}
-
 
 def test_sr_channel_keys_are_registered_with_definitions():
     import alert_registry
@@ -2331,10 +2329,3 @@ def test_sr_channel_keys_are_registered_with_definitions():
     assert alert_registry.SR_CHANNEL_KEYS <= set(alerts.ALERT_KEYS)
     defined = {d.key for d in alerts.ALERT_DEFINITIONS}
     assert alert_registry.SR_CHANNEL_KEYS <= defined
-
-    # 4. Both exactly at -level: does NOT fire
-    ppo = {"prev": -lvl, "curr": -lvl}
-    assert ppo_down_def.check_fn(base_ctx, ppo, ppo_sig, rsi) is False
-
-
-
