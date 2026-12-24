@@ -219,6 +219,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     env:
       REGISTRY: ghcr.io
       IMAGE_NAME: ${{ github.repository }}/macd-unified-aot
@@ -227,10 +228,20 @@ jobs:
         env:
           CLEAR_REDIS: ${{ inputs.clear_redis }}
           CONFIRM: ${{ inputs.confirm }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if [ "$CLEAR_REDIS" = "true" ] && [ "$CONFIRM" != "CONFIRM" ]; then
             echo "::error::clear_redis needs the 'confirm' input set to exactly CONFIRM"
             exit 1
+          fi
+          if [ "$CLEAR_REDIS" = "true" ]; then
+            ACTIVE=$(gh run list --workflow run-bot.yml --json status \
+              --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | length')
+            if [ "$ACTIVE" != "0" ]; then
+              echo "::error::${ACTIVE} bot run(s) active or queued. Retry between runs."
+              exit 1
+            fi
           fi
           echo "Guard passed"
 
