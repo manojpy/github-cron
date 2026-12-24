@@ -261,11 +261,14 @@ def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndar
         if not want:
             continue
         is_buy = side == BUY
-        for ch in (up if is_buy else down):
+        crossed = up if is_buy else down
+        for ch in crossed:
             out.append(Hit(CROSS, side, ch.lo, ch.hi, now_ts, ch.strength))
         for z in zones:
             if z.support != is_buy:
                 continue
+            if any(_overlap([ch.lo, ch.hi], z.lo, z.hi) for ch in crossed):
+                continue                              # a fresh break on this candle, not a retest
             touched = (low <= z.hi * (1 + tol) and now > z.hi) if is_buy else \
                       (high >= z.lo * (1 - tol) and now < z.lo)
             if touched:

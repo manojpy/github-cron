@@ -5001,7 +5001,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             _pbw_hits = [t for t in _pbw_hits if not _spiked(t[2])]
             _er_hits = [t for t in _er_hits if not _spiked(t[2])]
             _do_hits = {r: [t for t in lst if not _spiked(t[2])] for r, lst in _do_hits.items()}
-            logger_pair.info(
+            logger_pair.log(
+                logging.INFO if _spike_dropped else logging.DEBUG,
                 f"[{pair_name}] candle-spike guard: 15m move {_spike_pct:+.2f}% "
                 f"(threshold {float(cfg.CANDLE_SPIKE_GUARD_PCT):.2f}%) — "
                 f"{len(_spike_dropped)} signal(s) invalidated, not sent/recorded/shadowed"
@@ -6498,7 +6499,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     extra_context={"advisor_seen": _adv} if _adv else None,
                 )
 
-            # ── Delivery firewall flag (restrict-only; live drops, shadow only logs; fail-open) ──
+            # ── Delivery firewall flag (restrict-only; live drops, shadow only logs; fail-open) ─��
             _fw_drop = False
             _fw_mode = str(getattr(cfg, "ALERT_FIREWALL_MODE", "off"))
             if _fw_mode != "off" and pair_verdict and pair_verdict != "TAKE" and brain_engine is not None:
