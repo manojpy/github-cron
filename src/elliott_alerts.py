@@ -405,7 +405,7 @@ def _outcome_kwargs(pair: str, s: WaveSetup, disposition: str) -> Dict[str, Any]
     }
 
 
-# ── claims ──────────────────────────────────────────────────────────────
+# ── claims ───────────────────────���──────────────────────────────────────
 # A claim's value is this run's token, not "1". Attempt 1 is a plain SET NX EX
 # (one command per name, exactly like claim_notice). Only if that pipeline's
 # reply is lost does attempt 2 run the Lua below, which treats a key already
@@ -531,6 +531,8 @@ async def _claim_pair_slots(sdb: RedisStateStore, pairs: List[str]
                 slots[p] = k
             elif got is False:
                 still.append(p)
+            else:
+                slots[p] = -1             # unknown claim state, not "limit reached"
         pending = still
     return slots
 
@@ -999,6 +1001,11 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
         pair_slots = await _claim_pair_slots(sdb, [p for p, _ in owned])
         for pair, s in owned:
             slot = pair_slots.get(pair)
+            if slot == -1:
+                releases.append(f"ewd:{s.structure_id}")   # nothing sent: let a later run retry
+                why_not[s.event_id] = "claim_error"
+                stats["errors"] += 1
+                continue
             if slot is None:
                 # the structure stays claimed: it is not delivered later, only recorded
                 why_not[s.event_id] = "pair_limit"

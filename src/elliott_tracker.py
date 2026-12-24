@@ -484,12 +484,18 @@ async def update_all(sdb: RedisStateStore, parsed_cache: Dict[str, Tuple[Any, An
                            in zip(del_results, to_count) if removed]
         stats["resolved"] += len(really_resolved)
         if really_resolved:
-            async with client.pipeline(transaction=False) as pipe:
+            try:
+                async with client.pipeline(transaction=True) as pipe:
+                    for rec, prog in really_resolved:
+                        for f in _count_fields(rec, prog):
+                            pipe.hincrby(stats_key, f, 1)
+                    pipe.expire(stats_key, _STATS_TTL_SEC)
+                    await asyncio.wait_for(_execute_pipeline(pipe), timeout=4.0)
+            except Exception as exc:
+                # The records are already deleted, so the HDEL fallback below cannot recount them.
+                log.warning(f"Elliott tracker counter pipeline failed: {exc!r}")
                 for rec, prog in really_resolved:
-                    for f in _count_fields(rec, prog):
-                        pipe.hincrby(stats_key, f, 1)
-                pipe.expire(stats_key, _STATS_TTL_SEC)
-                await asyncio.wait_for(_execute_pipeline(pipe), timeout=4.0)
+                    await _count_sequential(sdb, rec, prog)
     except Exception as exc:
         log.warning(f"Elliott tracker pipeline failed: {exc!r}")
         # Fallback: sequential. HDEL is idempotent, so a partially applied
