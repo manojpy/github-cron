@@ -50,6 +50,11 @@ jobs:
       - name: Install redis client
         run: pip install --quiet "redis==$(grep -oP '^redis\[hiredis\]==\K[\d.]+' requirements.txt)"
 
+      - name: One-off removal of the retired htf_sr key
+        env:
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+        run: python3 -c "import os, redis; print('deleted', redis.Redis.from_url(os.environ['REDIS_URL']).delete('htf_sr:state'))"
+
       - name: Run audit
         env:
           REDIS_URL: ${{ secrets.REDIS_URL }}
