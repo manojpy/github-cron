@@ -53,7 +53,6 @@ _PRICE_LEVEL_CTX = frozenset({
     "close_curr", "close_prev", "vwap_curr", "vwap_prev",
     "rma50_15_val", "rma200_5_val", "rma_cloud_fast_curr", "rma_cloud_slow_curr",
     "tk_conversion_curr", "tk_conversion_prev", "tk_base_curr", "tk_base_prev",
-    "equilibrium_curr", "equilibrium_prev",
     "cloud_upper_curr", "cloud_upper_prev", "cloud_lower_curr", "cloud_lower_prev",
 })
 

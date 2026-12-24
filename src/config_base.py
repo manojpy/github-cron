@@ -97,7 +97,6 @@ CONFLUENCE_WEIGHTS: Dict[str, float] = {
     "rvol": 1.5,
     "cpr": 1.0,
     "oi_funding": 2.0,
-    "order_block": 2.0,
     "adx_strength": 1.0,
     "atr_percentile": 1.5,
     "volume_percentile": 1.0,

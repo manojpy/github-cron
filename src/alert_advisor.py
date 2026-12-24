@@ -51,7 +51,6 @@ VOTE_LABELS = {
     "rvol": "relative volume",
     "cpr": "CPR",
     "oi_funding": "OI/funding",
-    "order_block": "order block",
     "adx_strength": "trend strength",
     "atr_percentile": "volatility",
     "volume_percentile": "volume",

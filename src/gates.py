@@ -17,9 +17,8 @@ from state import RedisStateStore, _blanket_reset_pair
 from indicators import (
     calculate_gate_indicators_numpy, get_atr_percentile, get_adx_percentile,
     get_volume_percentile, get_adaptive_rvol_threshold,
-    _order_block_gate_reason,
     _oi_funding_gate_reason, _get_smoothed_pctl,
-    _choch_gate_reason, _trendline_events, calculate_smc_equilibrium,
+    _trendline_events,
     _pullback_trigger_scan, _reversal_trigger_at,
 )
 
@@ -297,23 +296,6 @@ class GateResult:
     oi_funding_ok_sell: Optional[bool] = None
     oi_funding_reason: Optional[str] = None
 
-    # -- order block / supply-demand (optional confluence vote) --
-    ob_gate_ok_buy: Optional[bool] = None
-    ob_gate_ok_sell: Optional[bool] = None
-    ob_gate_reason: Optional[str] = None
-
-    # -- SMC dealing-range equilibrium (50% of OB_LOOKBACK_CANDLES range), for equilibrium-cross alert --
-    equilibrium_curr: Optional[float] = None
-    equilibrium_prev: Optional[float] = None
-    
-    # -- CHoCH (Smart Money Concepts, LuxAlgo) (optional confluence vote) --
-    choch_gate_ok_buy: Optional[bool] = None
-    choch_gate_ok_sell: Optional[bool] = None
-    choch_reason: Optional[str] = None
-    choch_fvg_buy: bool = False
-    choch_fvg_sell: bool = False
-    choch_poi_tap_buy: bool = False
-    choch_poi_tap_sell: bool = False
     atr_short_arr: Optional[np.ndarray] = None
     # -- EARLY_REVERSAL_MODE: relaxed trend gate was ON within EARLY_REVERSAL_TREND_MEMORY_BARS candles --
     early_trend_buy: bool = False
@@ -503,7 +485,6 @@ def compute_confluence_score(gr: "GateResult", is_buy: bool) -> Tuple[float, flo
     rsi_guard_ok  = gr.rsi_guard_ok_buy if is_buy else gr.rsi_guard_ok_sell
     momentum_osc_ok = gr.momentum_osc_ok_buy if is_buy else gr.momentum_osc_ok_sell
     oi_funding_ok = gr.oi_funding_ok_buy if is_buy else gr.oi_funding_ok_sell
-    ob_gate_ok    = gr.ob_gate_ok_buy if is_buy else gr.ob_gate_ok_sell
 
     w = weights["base_trend"]
     total += w
@@ -625,19 +606,6 @@ def compute_confluence_score(gr: "GateResult", is_buy: bool) -> Tuple[float, flo
         total += w
         votes["oi_funding"] = bool(oi_funding_ok)
         if oi_funding_ok: score += w
-
-    if cfg.ENABLE_OB_GATE and ob_gate_ok is not None:
-        w = weights["order_block"]
-        total += w
-        votes["order_block"] = bool(ob_gate_ok)
-        if ob_gate_ok:
-            score += w
-            base_trend_weight = weights["base_trend"]
-            other_score = score - w - (base_trend_weight if base_trend else 0.0)
-            if other_score < cfg.OB_MIN_OTHER_SCORE:
-                score -= w
-                total -= w  # Guard invalidated the vote — remove from achievable set too
-                votes["order_block"] = False
 
     return score, total, votes
 
@@ -1469,7 +1437,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
                 rev_turn_buy = rev_turn_sell = None
         _rt_any = bool(rev_turn_buy or rev_turn_sell)
         reversal_candidate = _pbt_any or _rt_any or (
-            (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
+            (cfg.ENABLE_STRONG_REVERSAL_ALERT
              or cfg.ENABLE_FIB_REVERSAL_ALERT
              or cfg.ENABLE_MOMENTUM_CROSS_ALERT or cfg.ENABLE_GAUSSIAN_CROSS_ALERT
              or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
@@ -1548,42 +1516,6 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             oi_funding_ok_sell = sell_reason is None
             oi_funding_reason = buy_reason or sell_reason
 
-        ob_gate_ok_buy = ob_gate_ok_sell = None
-        ob_gate_reason = None
-        if cfg.ENABLE_OB_GATE:
-            ob_gate_ok_buy, ob_gate_ok_sell, ob_gate_reason = await asyncio.to_thread(
-                _order_block_gate_reason,
-                data_15m.open, data_15m.high, data_15m.low, data_15m.close,
-                atr_short_arr, i15, cfg,
-            )
-            if ob_gate_reason:
-                logger_pair.debug(f"[{pair_name}] OB gate: {ob_gate_reason}")
-
-        equilibrium_curr = equilibrium_prev = None
-        if cfg.ENABLE_EQUILIBRIUM_CROSS:
-            _smc_eq = calculate_smc_equilibrium(
-                data_15m.high, data_15m.low, cfg.OB_LOOKBACK_CANDLES
-            )
-            equilibrium_curr = float(_smc_eq[i15])
-            equilibrium_prev = float(_smc_eq[i15 - 1])
-        choch_gate_ok_buy = choch_gate_ok_sell = None
-        choch_reason = None
-        choch_fvg_buy = choch_fvg_sell = False
-        choch_poi_tap_buy = choch_poi_tap_sell = False
-        if cfg.ENABLE_CHOCH_ALERT:
-            _choch_rev_fn = (
-                (lambda _k: detect_reversal_candle_pattern_with_context(data_15m, int(_k))[:3])
-                if cfg.CHOCH_FVG_REJECT else None
-            )
-            (choch_gate_ok_buy, choch_gate_ok_sell, choch_reason, choch_fvg_buy, choch_fvg_sell,
-             choch_poi_tap_buy, choch_poi_tap_sell) = await asyncio.to_thread(
-                _choch_gate_reason,
-                data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
-                atr_short_arr, i15, cfg, _choch_rev_fn,
-            )
-            if choch_reason:
-                logger_pair.debug(f"[{pair_name}] CHoCH gate: {choch_reason}")
-
         tl_events: Optional[Dict[str, bool]] = None
         tl_reasons: Optional[Dict[str, str]] = None
         if cfg.ENABLE_TRENDLINE_ALERTS and atr_short_arr is not None:
@@ -1654,13 +1586,6 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             rev_turn_buy=rev_turn_buy, rev_turn_sell=rev_turn_sell,
             oi_funding_ok_buy=oi_funding_ok_buy, oi_funding_ok_sell=oi_funding_ok_sell,
             oi_funding_reason=oi_funding_reason,
-            ob_gate_ok_buy=ob_gate_ok_buy, ob_gate_ok_sell=ob_gate_ok_sell,
-            ob_gate_reason=ob_gate_reason,
-            equilibrium_curr=equilibrium_curr, equilibrium_prev=equilibrium_prev,
-            choch_gate_ok_buy=choch_gate_ok_buy, choch_gate_ok_sell=choch_gate_ok_sell,
-            choch_reason=choch_reason,
-            choch_fvg_buy=choch_fvg_buy, choch_fvg_sell=choch_fvg_sell,
-            choch_poi_tap_buy=choch_poi_tap_buy, choch_poi_tap_sell=choch_poi_tap_sell,
             atr_short_arr=atr_short_arr,
             tl_events=tl_events, tl_reasons=tl_reasons,
             momentum_cross_up=momentum_cross_up, momentum_cross_down=momentum_cross_down,

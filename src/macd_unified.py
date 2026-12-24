@@ -54,7 +54,6 @@ from alerts import (
 )
 from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_own_book_key
 from elliott_alerts import run_elliott_scan
-from htf_sr_alerts import run_htf_sr_scan
 
 _pair_eval_counter = 0
 STALE_NOTICE_COOLDOWN_SEC = 7200   # repeat a stale-candle Telegram notice at most every 2h
@@ -192,7 +191,7 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
         gr = cast(GateResult, gr_result)
 
     reversal_eligible = (
-        (cfg.ENABLE_STRONG_REVERSAL_ALERT or cfg.ENABLE_OB_GATE or cfg.ENABLE_CHOCH_ALERT
+        (cfg.ENABLE_STRONG_REVERSAL_ALERT
          or cfg.ENABLE_FIB_REVERSAL_ALERT
          or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
          or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
@@ -322,23 +321,6 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
                         "suppression": oi_reason
                     }
                 }, None
-
-    if cfg.ENABLE_OB_GATE and not cfg.ENABLE_CONFLUENCE_GATE and gate_passed:
-        ob_ok = gr.ob_gate_ok_buy if buy_side else gr.ob_gate_ok_sell
-        if ob_ok is False:
-            ob_reason = gr.ob_gate_reason or "OB gate: zone touched, no reversal confirmed"
-            logger_pair.info(f"[{pair_name}] {ob_reason}")
-            await _blanket_reset_pair(sdb, pair_name, logger_pair)
-            return pair_name, {
-                "state": "NO_SIGNAL",
-                "ts": int(time.time()),
-                "summary": {
-                    "alerts": 0,
-                    "future_cloud": "green" if gr.cloud_up else "red" if gr.cloud_down else "neutral",
-                    "hist_rma": 0.0,
-                    "suppression": ob_reason
-                }
-            }, None
 
     # _apply_and_dispatch_alerts requires non-Optional refs; bind them here so
     # callers that omit them (or pass None) still get a usable default.
@@ -1443,7 +1425,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             recent = await asyncio.to_thread(
                 load_recent_outcomes, hours=cfg.KILL_SWITCH_LOOKBACK_HOURS
             )
-            # Elliott and HTF S/R run on their own switches and are quarantined from the legacy
+            # Elliott runs on its own switch and is quarantined from the legacy
             # kill switch, so their losses can never pause the MACD alerts.
             recent = [r for r in recent if not is_own_book_key(str(r.get("alert_key") or ""))]
             ks_state = engine.KillSwitch(
@@ -1635,18 +1617,6 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         ELLIOTT_RUN_STATS.clear()
         ELLIOTT_RUN_STATS.update(_ew_stats or {})
 
-    # HTF support / resistance: its own conditions and its own Recorded / Shadowed rows.
-    htf_sr_sent = 0
-    if cfg.ENABLE_HTF_SR_ALERTS:
-        htf_sr_sent = await run_htf_sr_scan(
-            parsed_cache, [t[0] for t in prepared_tasks], reference_time,
-            state_db, telegram_queue, logger_main,
-            suppress_delivery=bool(kill_switch_active_run or kill_switch_tripped_this_run),
-            bias_context=bias_context,
-        )
-        if htf_sr_sent:
-            logger_main.info(f"🧱 HTF S/R: {htf_sr_sent} alert(s) sent")
-
     if cfg.ENABLE_PULLBACK_CONTINUATION or cfg.REVERSAL_TRIGGER_MODE == "live":
         pullback_sent = await flush_pullback_watch(
             state_db, telegram_queue, logger_main,
@@ -1669,7 +1639,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     # the Elliott scan, which is the last thing that can send an alert.
     _ew_delivered = int((_ew_stats or {}).get("delivered", 0)) if cfg.ENABLE_ELLIOTT_WAVE else 0
     any_notification_sent = (
-        (sent > 0) or (pullback_sent > 0) or (trade_close_sent > 0) or (_ew_delivered > 0) or (htf_sr_sent > 0)
+        (sent > 0) or (pullback_sent > 0) or (trade_close_sent > 0) or (_ew_delivered > 0)
     )
     if not any_notification_sent:
         try:
@@ -1703,14 +1673,12 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     # even when no trade resolved this cycle.
     try:
         cum = await state_db.get_cumulative_outcome_stats(reuse_prescan=True)
-        for source, icon in (("Recorded", "📝"), ("Shadowed", "👁"), ("Elliott", "🌊"), ("HTF", "🧱")):
+        for source, icon in (("Recorded", "📝"), ("Shadowed", "👁"), ("Elliott", "🌊")):
             _line = format_outcome_totals(source, cum.get(source), icon)
             if source == "Elliott":
                 # This bucket holds delivered AND shadowed Elliott outcomes; the Brain brief
                 # counts delivered ones only, so say which this is.
                 _line = _line.replace("Elliott -", "Elliott (delivered + shadow) -", 1)
-            elif source == "HTF":
-                _line = _line.replace("HTF -", "HTF S/R (delivered + shadow) -", 1)
             logger_main.info(_line)
     except Exception as exc:
         logger_main.warning(f"Cumulative outcome stats log failed: {exc}")

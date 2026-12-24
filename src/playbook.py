@@ -680,7 +680,7 @@ def format_summary(blob: Mapping[str, Any], changes: Sequence[Mapping[str, Any]]
         body = key[4:] if fam else key
         a, _, d = body.partition("|")
         label, side = name_fn(a), d.upper()
-        # Alert names already end with their side ("CHoCH BUY"); family labels do not.
+        # Alert names already end with their side ("Strong Reversal BUY"); family labels do not.
         tail = "" if label.upper().endswith(side) else f" {side}"
         return f"{'[family] ' if fam else ''}{label}{tail}"
 
