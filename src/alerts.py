@@ -1074,7 +1074,7 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"tl_retest_sell","title":"🔴🔁 Trendline Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_retest_sell') or 'Trendline retest'}","requires":["trendline","tl_retest"]},
     {"key":"momentum_cross_buy","title":"🚀🟢 Momentum Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("momentum_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('momentum_cross_reason') or 'Momentum Oscillator crossed above 0'}","requires":["momentum_cross"]},
     {"key":"momentum_cross_sell","title":"🚀🔴 Momentum Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("momentum_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('momentum_cross_reason') or 'Momentum Oscillator crossed below 0'}","requires":["momentum_cross"]},
-    {"key":"gaussian_cross_buy","title":"�����️🟢 Gaussian Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price reclaimed Gaussian line'}","requires":["gaussian_cross"]},
+    {"key":"gaussian_cross_buy","title":"��️🟢 Gaussian Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price reclaimed Gaussian line'}","requires":["gaussian_cross"]},
     {"key":"gaussian_cross_sell","title":"〰️🔴 Gaussian Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price lost Gaussian line'}","requires":["gaussian_cross"]},
     {"key":"pullback_confirm_buy","title":"↩️🟢 Pullback Trigger BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle high broken'}","requires":[]},
     {"key":"pullback_confirm_sell","title":"↩️🔴 Pullback Trigger SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle low broken'}","requires":[]},
@@ -5315,7 +5315,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             )
         _required_confluence_fn: Optional[Callable[[float], float]] = None   # set below only when the gate runs
 
-        # ── Existing confluence gate, but with macro multiplier ─────���─────��─
+        # ── Existing confluence gate, but with macro multiplier ───────────
         if alerts_to_send and cfg.ENABLE_CONFLUENCE_GATE and confluence_score is not None and confluence_total is not None:
             abs_floor = cfg.CONFLUENCE_MIN_ABS_SCORE
             if alerts_to_send and getattr(cfg, "ENABLE_PAIR_THRESHOLDS", False):
@@ -7028,7 +7028,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             if not oscillator_group_ok_sell:
                 reasons.append(f"Oscillator group sell: need {Constants.OSCILLATOR_GROUP_MIN_VOTES}-of-3 (PPO/RSI/Momentum) — not met")
 
-            logger_pair.debug(f"�� {pair_name} | Suppression: {', '.join(reasons)}") 
+            logger_pair.debug(f"😒 {pair_name} | Suppression: {', '.join(reasons)}") 
 
         return pair_name, {
             "state": "ALERT_SENT" if alerts_to_send else "NO_SIGNAL",

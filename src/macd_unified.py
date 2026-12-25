@@ -1408,7 +1408,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
                 logger_main.warning(f"Macro context ({ref_pair}) eval failed, disabling macro gate this run: {e}")
                 btc_context = None
 
-    # ─�� Pair-Universe Bias Line (cosmetic only — see BiasContext docstring) ──
+    # ─ Pair-Universe Bias Line (cosmetic only — see BiasContext docstring) ──
     bias_context: Optional[BiasContext] = None
     if cfg.ENABLE_BIAS_HEADER:
         try:
