@@ -1,19 +1,25 @@
-"""sr_channel - 1H / 4H Support / Resistance zones, evaluated on closed 15m candles
-(level method of "Auto Multi-Timeframe S/R Zones" by Pineify; events are the bot's own).
+"""sr_channel - Support / Resistance zones of "Auto Multi-Timeframe S/R Zones" (Pineify),
+evaluated on closed 15m candles. The zones follow the script; the events are the bot's own.
 
 Pure computation: no Redis, no Telegram, no files. alerts.py does the wiring and
-macd_unified.py supplies the 4H pivots (H4_PIVOTS).
+macd_unified.py supplies each pair's Base (BASE): the zones after replaying about
+HISTORY_BARS 15m candles up to a 4H boundary. Each run continues from there, so the zones
+have the history of a long chart without fetching it every 15 minutes.
 
-Levels: pivots of CLOSED 1H candles (built from complete hours of the 15m data) and CLOSED 4H
-candles. A pivot is usable only from the close of its last right-hand candle. Zones are built
-4H first, newest pivot first: the first pivot fixes the level, later (older) pivots of the same
-kind within MERGE x ATR only add strength. The level is never averaged, so a shorter history
-can drop an old zone but cannot move one. The only thing that cannot be rebuilt is which zones
-already alerted ("marks"); alerts.py stores those in the pair-state hash.
+Zones, as in the script with "Chart Timeframe Zones" off (1H and 4H sources only): the fetched
+15m candles are replayed in order and each takes the 1H pivots due, then the 4H ones. A pivot joins the first zone (of either
+role) within MERGE x ATR and moves it to the touch-weighted average, otherwise it opens a zone;
+24 zones are kept, the oldest dropped first. A 1H / 4H pivot arrives on the 15m candle closing
+one higher-timeframe candle after its confirmation (the script's [1] with lookahead_off, as the
+chart shows history). Then touches and role flips are tracked. 1H candles are built from the 15m
+data. Only zones the chart would draw at a candle's close (3 nearest per side, spaced by
+1.1 x 15m ATR) can raise an alert. The zones depend on where the replay starts, as on a chart.
+The only thing that cannot be rebuilt is which zones already alerted ("marks"); alerts.py
+stores those in the pair-state hash.
 
-A zone's role is the side of the last 15m close outside it. Events on the last closed candle:
-  cross   close not inside any zone; price came from the other side of this zone, directly or
-          with one close inside it.
+Events on the last closed candle:
+  cross   close not inside a drawn zone; price came from the other side of this zone, directly
+          or with one close inside it.
   retest  an earlier break flipped a zone; this candle dips back to it and closes outside.
   bounce  price approaches an intact zone from outside, touches it and closes outside.
 A close (not a wick) past the middle of a zone switches off that side's retest and bounce on it.
@@ -32,6 +38,7 @@ import numpy as np
 BAR_SEC = 900
 H1_SEC = 3600
 H4_SEC = 14400
+HISTORY_BARS = 5000       # 15m candles behind a Base (about 52 days, a 5,000-bar chart)
 CROSS_MAX_CANDLES = 2     # a Breakout may take one candle, or two with the first closing inside
 
 BOUNCE, RETEST, CROSS = "bounce", "retest", "cross"
@@ -45,7 +52,9 @@ class Params:
     atr_len: int = 14
     width_atr: float = 0.25           # zone half-width, x ATR of the pivot's own timeframe
     merge_atr: float = 1.5            # merge reach, x ATR of the zone's first pivot
-    htf_bars: int = 250               # a pivot older than this many of its own candles is dropped
+    htf_bars: int = 250               # not used (the script has no age limit)
+    max_per_side: int = 3             # zones drawn per side; 8 x this many are kept
+    min_touches: int = 1              # touches a zone needs to be drawn
     loopback: int = 290               # 15m candles: how long a break can be retested / a mark lives
     rearm_pct: float = 0.5
     touch_pct: float = 0.0
@@ -65,27 +74,16 @@ class Pivot:
     atr: float                        # ATR of this timeframe at the confirming candle
 
 
-# 4H pivots per pair for the current run. None / missing = 4H unavailable (1H zones only).
-H4_PIVOTS: Dict[str, Optional[List[Pivot]]] = {}
-
-
 @dataclass(frozen=True)
-class Channel:
-    hi: float
-    lo: float
-    strength: int                     # pivots merged into the zone
-    tfs: str                          # "1H", "4H" or "1H+4H"
+class Base:
+    """Zones at the 4H boundary `anchor` (all candles opening before it replayed)."""
+    anchor: int
+    zones: List[List[Any]]            # top, bot, touches, is_res, flipped, tfs, age, break_ts, break_up
+    pending: List[Pivot]              # 4H pivots confirmed but not yet delivered at `anchor`
 
-    @property
-    def mid(self) -> float:
-        return (self.hi + self.lo) / 2.0
 
-    def relation(self, close: float) -> str:
-        if self.lo > close:
-            return "resistance"
-        if self.hi < close:
-            return "support"
-        return "inside"
+# Per pair for the current run. Missing = history unavailable: no SR alerts for that pair.
+BASE: Dict[str, Base] = {}
 
 
 @dataclass(frozen=True)
@@ -95,22 +93,29 @@ class Hit:
     lo: float
     hi: float
     mark_ts: int                      # bounce/cross: this candle; retest: the breaking candle
-    strength: int
-    tfs: str = ""
+    strength: int                     # touches of the zone
+    tfs: str = ""                     # timeframes that fed the zone, in order of arrival
 
     @property
     def mid(self) -> float:
         return (self.hi + self.lo) / 2.0
 
 
-@dataclass(frozen=True)
-class _Zone:
-    lo: float
-    hi: float
-    break_bar: int
-    support: bool                     # role after the break
-    strength: int
+@dataclass
+class Zone:
+    top: float
+    bot: float
+    touches: int
+    is_res: bool
+    flipped: bool
     tfs: str
+    last_touch: int                   # 15m bar index
+    break_bar: int = -1               # last break through the zone by the bot's rule
+    break_up: bool = False
+
+    @property
+    def mid(self) -> float:
+        return (self.top + self.bot) / 2.0
 
 
 def pivot_flags(values: np.ndarray, left: int, right: int, is_high: bool) -> np.ndarray:
@@ -171,11 +176,18 @@ def contiguous_tail(ts: np.ndarray, tf_sec: int, last_open: int) -> Optional[sli
     return slice(start, end + 1)
 
 
-def h1_from_15m(h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray
-                ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+def h1_from_15m(h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
+                gaps_ok: bool = False) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """(high, low, close, ts) of the closed 1H candles, from closed 15m candles. Only hours with
     all four candles count; a gap ends the usable history. None when the latest closed hour is
-    incomplete."""
+    incomplete. With `gaps_ok`, every closed hour that has any candle counts, as on a chart."""
+    if gaps_ok:
+        closed = int(np.searchsorted(ts, (int(ts[-1]) + BAR_SEC) // H1_SEC * H1_SEC))
+        if closed == 0:
+            return None
+        starts, first = np.unique(ts[:closed] - ts[:closed] % H1_SEC, return_index=True)
+        return (np.maximum.reduceat(h[:closed], first), np.minimum.reduceat(l[:closed], first),
+                c[np.r_[first[1:], closed] - 1], starts)
     hours = ts - ts % H1_SEC
     starts, first, counts = np.unique(hours, return_index=True, return_counts=True)
     full = counts == H1_SEC // BAR_SEC
@@ -189,78 +201,152 @@ def h1_from_15m(h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray
     return h[idx].max(axis=1), l[idx].min(axis=1), c[idx[:, -1]], starts
 
 
-def build_zones(pivots: Sequence[Pivot], params: Params) -> List[Channel]:
-    """4H first, newest first. The first pivot of a zone fixes its level; only pivots of the
-    same kind (high with high, low with low) can join it."""
-    zones: List[Tuple[Pivot, List[int], set]] = []
-    for p in sorted(pivots, key=lambda x: (-x.tf_sec, -x.origin_ts, x.is_high)):
-        for anchor, count, tfs in zones:
-            if anchor.is_high == p.is_high and abs(p.price - anchor.price) <= params.merge_atr * anchor.atr:
-                count[0] += 1
-                tfs.add(p.tf_sec)
+def upsert(zones: List[Zone], level: float, atr: float, is_res: bool, tag: str, bar: int,
+           params: Params) -> None:
+    """The script's f_upsertZone."""
+    if not (np.isfinite(level) and np.isfinite(atr) and atr > 0):
+        return
+    half, reach = atr * params.width_atr, atr * params.merge_atr
+    for z in zones:
+        mid = z.mid
+        if abs(level - mid) <= reach:
+            mid = (mid * z.touches + level) / (z.touches + 1)
+            z.top, z.bot = mid + half, mid - half
+            z.touches += 1
+            z.last_touch = bar
+            if tag not in z.tfs:
+                z.tfs += "+" + tag
+            return
+    zones.append(Zone(level + half, level - half, 1, is_res, False, tag, bar))
+    del zones[:max(len(zones) - params.max_per_side * 8, 0)]
+
+
+def drawn(zones: Sequence[Zone], close: float, atr: float, params: Params) -> List[Zone]:
+    """The script's f_drawSelectedSide for both sides: the zones on the chart at this close."""
+    gap = atr * 1.1 if np.isfinite(atr) and atr > 0 else close * 0.003
+    out: List[Zone] = []
+    for want_res in (True, False):
+        side = [z for z in zones if z.touches >= params.min_touches
+                and (z.is_res and z.top >= close if want_res else not z.is_res and z.bot <= close)]
+        mids: List[float] = []
+        for z in sorted(side, key=lambda x: abs(x.mid - close)):
+            if len(mids) == params.max_per_side:
                 break
-        else:
-            zones.append((p, [1], {p.tf_sec}))
-    return [Channel(a.price + params.width_atr * a.atr, a.price - params.width_atr * a.atr, n[0],
-                    "+".join(f"{t // H1_SEC}H" for t in sorted(tfs)))
-            for a, n, tfs in zones]
+            if any(abs(z.mid - m) < gap for m in mids):
+                continue
+            mids.append(z.mid)
+            out.append(z)
+    return out
+
+
+def came_from(close: np.ndarray, bar: int, lo: float, hi: float) -> Tuple[int, int]:
+    """(side, candles) of the move ending at `bar`: side is -1 if the last close outside the
+    zone before `bar` was below it, +1 if above, 0 if none; candles counts `bar` plus the
+    closes inside the zone in between."""
+    j = bar - 1
+    while j >= 0 and lo <= close[j] <= hi:
+        j -= 1
+    if j < 0:
+        return 0, bar
+    return (-1 if close[j] < lo else 1), bar - j
 
 
 class Engine:
+    """Replays the closed 15m candles through the script. `chart` holds the zones drawn at the
+    close of the last candle, `zones` all zones kept."""
+
     def __init__(self, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
-                 params: Params, pivots: Sequence[Pivot]) -> None:
+                 params: Params, pivots: Sequence[Pivot], base: Optional[Base] = None) -> None:
         self.p = params
-        self.high, self.low, self.close, self.ts = h, l, c, ts
-        self.pivots = list(pivots)
-        self._cache: Dict[Tuple[int, ...], List[Channel]] = {}
+        self.zones: List[Zone] = []
+        self.start = 0
+        if base is not None:
+            # Continue after the base: only candles from `anchor` on are replayed.
+            self.start = int(np.searchsorted(ts, base.anchor))
+            for top, bot, touches, is_res, flipped, tfs, age, break_ts, break_up in base.zones:
+                k = int(np.searchsorted(ts, break_ts))
+                broke = k if break_ts and k < len(ts) and int(ts[k]) == break_ts else -1
+                self.zones.append(Zone(top, bot, touches, is_res, flipped, tfs, self.start - age,
+                                       broke, break_up))
+        self.chart: List[Zone] = []
+        self.crossed: Tuple[List[Zone], List[Zone]] = ([], [])     # (up, down) on the last candle
+        self._run(h, l, c, ts, pivots)
 
-    def channels_at(self, bar: int) -> List[Channel]:
-        """Zones known at the close of 15m candle `bar`."""
-        now = int(self.ts[bar]) + BAR_SEC
-        active = tuple(n for n, p in enumerate(self.pivots)
-                       if p.available_ts <= now and p.origin_ts >= now - self.p.htf_bars * p.tf_sec)
-        cached = self._cache.get(active)
-        if cached is None:
-            cached = self._cache[active] = build_zones([self.pivots[n] for n in active], self.p)
-        return cached
+    def _run(self, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
+             pivots: Sequence[Pivot]) -> None:
+        p = self.p
+        n = len(c)
+        atr = atr_rma(h, l, c, p.atr_len)
 
-    def came_from(self, bar: int, ch: Channel) -> Tuple[int, int]:
-        """(side, candles) of the move ending at `bar`: side is -1 if the last close outside the
-        zone before `bar` was below it, +1 if above, 0 if none; candles counts `bar` plus the
-        closes inside the zone in between."""
-        j = bar - 1
-        while j >= 0 and ch.lo <= self.close[j] <= ch.hi:
-            j -= 1
-        if j < 0:
-            return 0, bar
-        return (-1 if self.close[j] < ch.lo else 1), bar - j
+        # HTF pivots by the 15m candle that delivers them: 1H before 4H, high before low.
+        closes = ts + BAR_SEC
+        due: Dict[int, List[Pivot]] = {}
+        for pv in sorted(pivots, key=lambda x: (x.tf_sec, x.available_ts, not x.is_high)):
+            when = pv.available_ts + pv.tf_sec
+            if when < closes[0]:
+                continue                                          # before the first candle
+            bar = int(np.searchsorted(closes, when))
+            if bar < n:
+                due.setdefault(bar, []).append(pv)
 
-    def crosses(self, bar: int) -> Tuple[List[Channel], List[Channel]]:
-        """(resistance broken, support broken) on `bar`."""
-        if bar < 1:
-            return [], []
-        chans = self.channels_at(bar)
-        now = float(self.close[bar])
-        if any(ch.lo <= now <= ch.hi for ch in chans):        # not_in_a_channel == false
-            return [], []
-        up = [ch for ch in chans if now > ch.hi and self.came_from(bar, ch)[0] < 0]
-        down = [ch for ch in chans if now < ch.lo and self.came_from(bar, ch)[0] > 0]
-        return up, down
+        for k in range(self.start, n):
+            for pv in due.get(k, ()):
+                upsert(self.zones, pv.price, pv.atr, pv.is_high, f"{pv.tf_sec // H1_SEC}H", k, p)
 
-    def flipped_zones(self, bar: int) -> List[_Zone]:
-        """Zones broken before `bar` (within loopback) that have not been closed back through."""
-        zones: List[_Zone] = []
-        for k in range(max(bar - self.p.loopback, 1), bar):
-            now = float(self.close[k])
-            zones = [z for z in zones if not (now < z.lo if z.support else now > z.hi)]
-            up, down = self.crosses(k)
-            for broken, support in ((up, True), (down, False)):
-                for ch in broken:
-                    zones = [z for z in zones
-                             if not (z.support == support and z.break_bar < k
-                                     and z.lo <= ch.hi and z.hi >= ch.lo)]
-                    zones.append(_Zone(ch.lo, ch.hi, k, support, ch.strength, ch.tfs))
-        return zones
+            hi, lo, now = float(h[k]), float(l[k]), float(c[k])
+            prev = float(c[k - 1]) if k else np.nan
+            for z in self.zones:
+                if hi >= z.bot and lo <= z.top and k > z.last_touch + p.right:
+                    z.touches += 1
+                    z.last_touch = k
+                if z.is_res and now > z.top and prev <= z.top:
+                    z.is_res, z.flipped = False, True
+                elif not z.is_res and now < z.bot and prev >= z.bot:
+                    z.is_res, z.flipped = True, True
+                if z.break_bar >= 0 and (now < z.bot if z.break_up else now > z.top):
+                    z.break_bar = -1                              # closed back through
+
+            if k < max(n - 1 - p.loopback, 1):
+                continue
+            self.chart = drawn(self.zones, now, float(atr[k]), p)
+            up: List[Zone] = []
+            down: List[Zone] = []
+            if not any(z.bot <= now <= z.top for z in self.chart):
+                for z in self.chart:
+                    side = came_from(c, k, z.bot, z.top)[0]
+                    if now > z.top and side < 0:
+                        up.append(z)
+                        z.break_bar, z.break_up = k, True
+                    elif now < z.bot and side > 0:
+                        down.append(z)
+                        z.break_bar, z.break_up = k, False
+            self.crossed = (up, down)
+
+
+def build_base(h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray, params: Params,
+               h4: Sequence[Pivot], anchor: int) -> Base:
+    """Replay a long history of CLOSED 15m candles, all opening before `anchor`."""
+    pivots = list(h4)
+    hourly = h1_from_15m(h, l, c, ts, gaps_ok=True)
+    if hourly is not None:
+        pivots += htf_pivots(*hourly, H1_SEC, params)
+    eng = Engine(h, l, c, ts, params, pivots)
+    n = len(ts)
+    rows = [[z.top, z.bot, z.touches, z.is_res, z.flipped, z.tfs, n - z.last_touch,
+             int(ts[z.break_bar]) if z.break_bar >= 0 else 0, z.break_up] for z in eng.zones]
+    return Base(anchor, rows, [p for p in h4 if p.available_ts + p.tf_sec > anchor])
+
+
+def base_to_json(base: Base) -> str:
+    return json.dumps([base.anchor, base.zones,
+                       [[p.tf_sec, p.is_high, p.origin_ts, p.available_ts, p.price, p.atr]
+                        for p in base.pending]])
+
+
+def base_from_json(raw: str) -> Base:
+    anchor, zones, pending = json.loads(raw)
+    return Base(int(anchor), zones, [Pivot(*row) for row in pending])
+
 
 def _from_outside(c: np.ndarray, i: int, lo: float, hi: float, is_buy: bool) -> bool:
     """Going back from the candle before `i`, price was still on the correct side of the channel
@@ -294,57 +380,51 @@ def _half_held(c: np.ndarray, i: int, lo: float, hi: float, is_buy: bool) -> boo
 
 def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray, i: int,
          params: Params, *, buy: bool, sell: bool, h4: Optional[Sequence[Pivot]] = None,
-         notes: Optional[List[str]] = None) -> List[Hit]:
+         base: Optional[Base] = None, notes: Optional[List[str]] = None) -> List[Hit]:
     """Every raw event on closed candle `i` for the wanted sides (marks not applied yet).
     Candle colour, wick and trend conditions are applied by the caller.
-    `h4` are the confirmed 4H pivots; `notes` collects unavailable timeframes."""
+    `base` carries the older zones and pending 4H pivots; `h4` (without a base) are confirmed 4H
+    pivots. `notes` collects unavailable timeframes."""
     if i < 2:
         return []
     h, l, c, ts = h[:i + 1], l[:i + 1], c[:i + 1], ts[:i + 1].astype(np.int64)
-    pivots: List[Pivot] = list(h4 or [])
-    if h4 is None and notes is not None:
+    pivots: List[Pivot] = list(base.pending if base is not None else h4 or [])
+    if base is None and h4 is None and notes is not None:
         notes.append("4H unavailable")
     hourly = h1_from_15m(h, l, c, ts)
     if hourly is not None and hourly[3].size >= params.min_bars:
         pivots += htf_pivots(*hourly, H1_SEC, params)
     elif notes is not None:
         notes.append("1H unavailable")
-    if not pivots:
-        return []
-    eng = Engine(h, l, c, ts, params, pivots)
+    eng = Engine(h, l, c, ts, params, pivots, base)
     now = float(c[i])
     high, low, now_ts = float(h[i]), float(l[i]), int(ts[i])
     tol = params.touch_pct / 100.0
-    chans = eng.channels_at(i)
-    up, down = eng.crosses(i)
-    zones = eng.flipped_zones(i) if (buy or sell) else []
     out: List[Hit] = []
-    for side, want in ((BUY, buy), (SELL, sell)):
+    for side, want, crossed in ((BUY, buy, eng.crossed[0]), (SELL, sell, eng.crossed[1])):
         if not want:
             continue
         is_buy = side == BUY
-        for ch in (up if is_buy else down):
-            if eng.came_from(i, ch)[1] <= CROSS_MAX_CANDLES:
-                out.append(Hit(CROSS, side, ch.lo, ch.hi, now_ts, ch.strength, ch.tfs))
-        for z in zones:
-            if z.support != is_buy:
+        for z in crossed:
+            if came_from(c, i, z.bot, z.top)[1] <= CROSS_MAX_CANDLES:
+                out.append(Hit(CROSS, side, z.bot, z.top, now_ts, z.touches, z.tfs))
+        for z in eng.chart:
+            if z.is_res == is_buy:                    # BUY works on support zones only
                 continue
-            mid = (z.lo + z.hi) / 2.0
-            since = c[z.break_bar + 1:i + 1]
-            if np.any(since < mid) if is_buy else np.any(since > mid):
-                continue                              # a close past the middle voids this zone
-            touched = (low <= z.hi * (1 + tol) and now > z.hi) if is_buy else \
-                      (high >= z.lo * (1 - tol) and now < z.lo)
-            if touched:
-                out.append(Hit(RETEST, side, z.lo, z.hi, int(ts[z.break_bar]), z.strength, z.tfs))
-        for ch in chans:
-            if is_buy:
-                touched = now > ch.hi and low <= ch.hi * (1 + tol)
-            else:
-                touched = now < ch.lo and high >= ch.lo * (1 - tol)
-            if (touched and _from_outside(c, i, ch.lo, ch.hi, is_buy)
-                    and _half_held(c, i, ch.lo, ch.hi, is_buy)):
-                out.append(Hit(BOUNCE, side, ch.lo, ch.hi, now_ts, ch.strength, ch.tfs))
+            lo, hi = z.bot, z.top
+            outside = now > hi if is_buy else now < lo
+            if not outside:
+                continue
+            if z.break_up == is_buy and 0 <= z.break_bar < i and z.break_bar >= i - params.loopback:
+                mid = z.mid
+                since = c[z.break_bar + 1:i + 1]
+                voided = bool(np.any(since < mid) if is_buy else np.any(since > mid))
+                touched = low <= hi * (1 + tol) if is_buy else high >= lo * (1 - tol)
+                if touched and not voided:
+                    out.append(Hit(RETEST, side, lo, hi, int(ts[z.break_bar]), z.touches, z.tfs))
+            touched = low <= hi * (1 + tol) if is_buy else high >= lo * (1 - tol)
+            if touched and _from_outside(c, i, lo, hi, is_buy) and _half_held(c, i, lo, hi, is_buy):
+                out.append(Hit(BOUNCE, side, lo, hi, now_ts, z.touches, z.tfs))
     return out
 
 

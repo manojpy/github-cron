@@ -4098,13 +4098,16 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         if cfg.ENABLE_SR_CHANNEL_ALERTS:
             _sr_buy = bool(cfg.ENABLE_SR_CHANNEL_BUY and is_green and buy_common_relaxed_wick)
             _sr_sell = bool(cfg.ENABLE_SR_CHANNEL_SELL and is_red and sell_common_relaxed_wick)
-            if _sr_buy or _sr_sell:
+            _sr_base = sr_channel.BASE.get(pair_name)
+            if (_sr_buy or _sr_sell) and _sr_base is None:
+                logger_pair.warning(f"[{pair_name}] SR zones unavailable: no history, not evaluated")
+            elif _sr_buy or _sr_sell:
                 try:
                     _sr_notes: List[str] = []
                     sr_hits = await asyncio.to_thread(
                         sr_channel.scan, data_15m.open, data_15m.high, data_15m.low, data_15m.close,
                         data_15m.ts, i15, _sr_params(), buy=_sr_buy, sell=_sr_sell,
-                        h4=sr_channel.H4_PIVOTS.get(pair_name), notes=_sr_notes)
+                        base=_sr_base, notes=_sr_notes)
                     if _sr_notes:
                         logger_pair.warning(f"[{pair_name}] SR zones: {', '.join(_sr_notes)}")
                 except Exception as _sr_exc:
