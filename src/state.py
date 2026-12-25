@@ -4075,7 +4075,7 @@ class RedisStateStore:
 
                                     approximate=True,
                                 )
-                            if conf_pct >= hiconf_pct:
+                            if conf_pct >= hiconf_pct and not is_superseded_row(str(alert_key), entry_ts):
                                 hiconf_key = f"{RedisKeyPrefix.SHADOW_HICONF_STATS}{alert_key}"
                                 write_pipe.hincrby(
                                     hiconf_key,
