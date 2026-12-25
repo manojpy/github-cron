@@ -2262,7 +2262,7 @@ def test_ppo_level_cross_edge_semantics():
 
 
 
-# ── SR Channel (1H/4H zones, 15m entries) ────────────────────────────────
+# ── SR Channel (Pineify 1H/4H zones, 15m entries) ────────────────────────
 
 _SR_T0 = 1_700_006_400          # a 4H boundary
 
@@ -2323,7 +2323,8 @@ def test_sr_channel_bounce_allows_wicks_past_half_but_not_closes():
     assert bounce in _sr_modes(_sr_scan([105.0, 105.0, 102.0], lows={0: 99.2}))
     assert bounce in _sr_modes(_sr_scan([105.0, 100.5, 102.0]))
     assert bounce not in _sr_modes(_sr_scan([105.0, 99.5, 102.0]))
-    assert ("bounce", "sell") in _sr_modes(_sr_scan([95.0, 95.0, 98.0], highs={0: 100.8}))
+    assert ("bounce", "sell") in _sr_modes(_sr_scan([95.0, 95.0, 98.0], highs={0: 100.8},
+                                                  pivots=[_sr_pivot(is_high=True)]))
 
 
 def test_sr_channel_failed_test_stays_off_until_a_new_break():
@@ -2350,19 +2351,48 @@ def test_sr_channel_side_flags_limit_the_scan():
     assert not any(hit.side == "buy" for hit in hits)
 
 
-def test_sr_channel_zones_never_mix_kinds_or_move_the_level():
+def test_sr_channel_merge_is_the_scripts_weighted_average_across_roles():
     import sr_channel
 
     params = sr_channel.Params()
-    old_low = _sr_pivot(102.0, tf=3600, origin=_SR_T0 - 900_000)
-    zones = sr_channel.build_zones([_sr_pivot(100.0), old_low, _sr_pivot(100.5, is_high=True)], params)
-    assert [(z.mid, z.strength, z.tfs) for z in zones] == [(100.0, 2, "1H+4H"), (100.5, 1, "4H")]
+    zones = []
+    sr_channel.upsert(zones, 100.0, 4.0, False, "4H", 0, params)
+    sr_channel.upsert(zones, 104.0, 4.0, True, "1H", 1, params)      # a high within 1.5 x ATR
+    sr_channel.upsert(zones, 120.0, 4.0, True, "1H", 2, params)
+    assert [(z.mid, z.top - z.bot, z.touches, z.is_res, z.tfs) for z in zones] == [
+        (102.0, 2.0, 2, False, "4H+1H"), (120.0, 2.0, 1, True, "1H")]
+    for n in range(40):
+        sr_channel.upsert(zones, 200.0 + 10 * n, 1.0, True, "1H", 3, params)
+    assert len(zones) == 24 and zones[-1].mid == 590.0               # oldest dropped first
 
 
-def test_sr_channel_4h_level_is_unknown_before_its_confirming_candle_closes():
-    late = _sr_pivot(available=_SR_T0 + 80 * 900)           # closes with the last 15m candle
+def test_sr_channel_only_three_spaced_zones_per_side_are_drawn():
+    import sr_channel
+
+    params = sr_channel.Params()
+    zones = []
+    for level in (90.0, 80.0, 70.0, 60.0, 110.0, 110.5):
+        sr_channel.upsert(zones, level, 0.2, level > 100, "1H", 0, params)
+    mids = [z.mid for z in sr_channel.drawn(zones, 100.0, 1.0, params)]
+    assert mids == [110.0, 90.0, 80.0, 70.0]                          # 110.5 too close, 60 is 4th
+
+
+def test_sr_channel_15m_pivots_make_no_zones():
+    import numpy as np
+    import sr_channel
+
+    close = np.array([100.0] * 60)
+    high, low = close + 0.5, close - 0.5
+    high[20], low[30] = 110.0, 90.0
+    ts = (_SR_T0 + np.arange(close.size) * 900).astype(np.int64)
+    eng = sr_channel.Engine(high, low, close, ts, sr_channel.Params(), [])
+    assert eng.zones == [] and eng.chart == []
+
+
+def test_sr_channel_4h_level_arrives_one_4h_candle_after_its_confirmation():
+    late = _sr_pivot(available=_SR_T0 + 80 * 900 - 14400)   # delivered by the last 15m candle
     assert ("cross", "buy") in _sr_modes(_sr_scan([95.0, 95.0, 103.0], pivots=[late]))
-    later = _sr_pivot(available=_SR_T0 + 81 * 900)
+    later = _sr_pivot(available=_SR_T0 + 81 * 900 - 14400)
     assert _sr_scan([95.0, 95.0, 103.0], pivots=[later]) == []
 
 
@@ -2441,3 +2471,42 @@ def test_removed_alert_families_are_gone_and_their_old_rows_stay_out_of_learning
     assert not alert_registry.is_own_book_key("sr_channel_retest_buy")
     assert state._totals_bucket("htf_sr_buy", "Recorded") == "Retired"
     assert state._totals_bucket("sr_channel_retest_buy", "Recorded") == "Recorded"
+
+
+def test_sr_channel_base_plus_live_window_equals_one_long_replay():
+    import numpy as np
+    import sr_channel
+
+    params = sr_channel.Params()
+    n, window = 3000, 1500
+    rng = np.random.default_rng(7)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.004, n)))
+    high, low = close * 1.002, close * 0.998
+    ts = (_SR_T0 + np.arange(n) * 900).astype(np.int64)
+    quad = np.arange(n // 16 * 16).reshape(-1, 16)
+    h4 = sr_channel.htf_pivots(high[quad].max(axis=1), low[quad].min(axis=1), close[quad[:, -1]],
+                               ts[quad[:, 0]], 14400, params)
+
+    anchor = int(ts[2960])                                      # a 4H boundary
+    seen = [p for p in h4 if p.available_ts <= anchor]
+    base = sr_channel.build_base(high[:2960], low[:2960], close[:2960], ts[:2960],
+                                 params, seen, anchor)
+    base = sr_channel.base_from_json(sr_channel.base_to_json(base))
+    part = slice(n - window, n)
+    live = sr_channel.h1_from_15m(high[part], low[part], close[part], ts[part])
+    assert live is not None
+    resumed = sr_channel.Engine(
+        high[part], low[part], close[part], ts[part], params,
+        base.pending + sr_channel.htf_pivots(*live, 3600, params), base)
+
+    whole = sr_channel.h1_from_15m(high, low, close, ts, gaps_ok=True)
+    assert whole is not None
+    full = sr_channel.Engine(high, low, close, ts, params,
+                             [p for p in h4 if p.available_ts <= int(ts[-1]) + 900]
+                             + sr_channel.htf_pivots(*whole, 3600, params))
+
+    def view(zones):
+        return [(round(z.top, 9), round(z.bot, 9), z.touches, z.is_res, z.tfs) for z in zones]
+
+    assert full.chart and view(resumed.zones) == view(full.zones)
+    assert view(resumed.chart) == view(full.chart)
