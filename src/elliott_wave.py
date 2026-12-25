@@ -893,7 +893,10 @@ def _eval_exhaustion(ctx: _Ctx) -> Optional[WaveEvent]:
     p0, p1, p2, p3, p4, p5 = tp[-6:]
     if e != p5.confirm_idx:
         return None
-    if check_impulse_rules([p.price for p in (p0, p1, p2, p3, p4, p5)], True) is not None:
+    # A truncated fifth (P5 <= P3) is a valid exhaustion sign here, so it must not be
+    # rejected by the impulse rules; every other rule violation still disqualifies.
+    _rule = check_impulse_rules([p.price for p in (p0, p1, p2, p3, p4, p5)], True)
+    if _rule is not None and _rule != "wave5_truncated":
         return None
     w1, w3, w5 = p1.price - p0.price, p3.price - p2.price, p5.price - p4.price
     truncated = p5.price <= p3.price

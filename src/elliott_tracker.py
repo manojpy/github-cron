@@ -359,10 +359,11 @@ def _count_fields(rec: Dict[str, Any], prog: Dict[str, Any]) -> List[str]:
         fields.append(f"{base}:{outcome}")
     if prog.get("t1_before_adverse"):
         fields.append(f"{base}:t1_first")
-    if outcome in ("stop", "invalidated"):
+    if outcome in ("stop", "invalidated") and not prog.get("t1_before_adverse"):
+        # a structure that reached its first target and was stopped later already counts
+        # as a success above; counting it as adverse too made it 1 success + 1 failure
         fields.append(f"{base}:adverse")
     return fields
-
 
 async def update_all(sdb: RedisStateStore, parsed_cache: Dict[str, Tuple[Any, Any, Any]],
                      last_idx: Dict[str, int], log: logging.Logger,
