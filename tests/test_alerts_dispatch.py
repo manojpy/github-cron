@@ -2262,44 +2262,136 @@ def test_ppo_level_cross_edge_semantics():
 
 
 
-# ── SR Channel (15m) ─────────────────────────────────────────────────────
+# ── SR Channel (1H/4H zones, 15m entries) ────────────────────────────────
 
-def _sr_bars(tail):
-    """Range market oscillating 100..110 (builds pivots and channels), then `tail` closes."""
+_SR_T0 = 1_700_006_400          # a 4H boundary
+
+
+def _sr_pivot(price=100.0, is_high=False, tf=14400, atr=4.0, available=_SR_T0, origin=None):
+    """With the default ATR the zone is price - 1 .. price + 1."""
+    import sr_channel
+
+    origin = available - 9 * tf if origin is None else origin
+    return sr_channel.Pivot(tf, is_high, origin, available, price, atr)
+
+
+def _sr_scan(closes, lows=None, highs=None, pivots=None, **flags):
+    """Flat 15m history (no 1H pivots of its own) followed by `closes`; zones come from `pivots`."""
     import numpy as np
+    import sr_channel
 
-    wave = [105.0 + 5.0 * np.sin(2 * np.pi * i / 40) for i in range(600)]
-    close = np.array(wave + list(tail))
+    head = [closes[0]] * (80 - len(closes))
+    close = np.array(head + list(closes), dtype=float)
     open_ = np.r_[close[0], close[:-1]]
     high = np.maximum(open_, close) + 0.05
     low = np.minimum(open_, close) - 0.05
-    ts = (np.arange(close.size) * 900 + 1_700_000_100 // 900 * 900).astype(np.int64)
-    return open_, high, low, close, ts
-
-
-def _sr_scan(tail, **flags):
-    import sr_channel
-
-    o, h, low, c, ts = _sr_bars(tail)
-    kwargs = {"buy": True, "sell": True}
+    for series, override in ((low, lows), (high, highs)):
+        for back, value in (override or {}).items():
+            series[close.size - 1 - back] = value
+    ts = (_SR_T0 + np.arange(close.size) * 900).astype(np.int64)
+    kwargs = {"buy": True, "sell": True, "h4": [_sr_pivot()] if pivots is None else pivots}
     kwargs.update(flags)
-    return sr_channel.scan(o, h, low, c, ts, c.size - 1, sr_channel.Params(), **kwargs)
+    return sr_channel.scan(open_, high, low, close, ts, close.size - 1, sr_channel.Params(), **kwargs)
 
 
-def test_sr_channel_breakout_is_detected_on_the_crossing_candle_only():
-    import sr_channel
+def _sr_modes(hits):
+    return sorted((hit.mode, hit.side) for hit in hits)
 
-    first = _sr_scan([105.0, 108.0, 116.0])
-    assert any(hit.mode == sr_channel.CROSS and hit.side == sr_channel.BUY for hit in first)
-    after = _sr_scan([105.0, 108.0, 116.0, 116.5])
-    assert not any(hit.mode == sr_channel.CROSS for hit in after)
+
+def test_sr_channel_breakout_needs_price_from_the_other_side_within_two_candles():
+    buy, sell = ("cross", "buy"), ("cross", "sell")
+    assert buy in _sr_modes(_sr_scan([95.0, 95.0, 103.0]))                      # one candle
+    assert buy in _sr_modes(_sr_scan([95.0, 95.0, 100.5, 103.0]))               # two candles
+    assert buy not in _sr_modes(_sr_scan([95.0, 95.0, 100.5, 100.5, 103.0]))    # three
+    assert buy not in _sr_modes(_sr_scan([95.0, 103.0, 103.5]))                 # already across
+    assert buy not in _sr_modes(_sr_scan([105.0, 105.0, 99.5, 103.0]))          # dipped into support
+    assert sell in _sr_modes(_sr_scan([105.0, 105.0, 97.0]))
+    assert sell not in _sr_modes(_sr_scan([95.0, 95.0, 100.5, 97.0]))
+
+
+def test_sr_channel_retest_allows_wicks_past_half_but_not_closes():
+    retest = ("retest", "buy")
+    # break, then the very next candle dips with a wick below the middle
+    assert retest in _sr_modes(_sr_scan([95.0, 103.0, 102.0], lows={0: 99.2}))
+    assert retest not in _sr_modes(_sr_scan([95.0, 103.0, 99.5, 102.0]))
+    assert retest in _sr_modes(_sr_scan([95.0, 103.0, 100.5, 102.0]))
+    assert ("retest", "sell") in _sr_modes(_sr_scan([105.0, 97.0, 98.0], highs={0: 100.8}))
+
+
+def test_sr_channel_bounce_allows_wicks_past_half_but_not_closes():
+    bounce = ("bounce", "buy")
+    assert bounce in _sr_modes(_sr_scan([105.0, 105.0, 102.0], lows={0: 99.2}))
+    assert bounce in _sr_modes(_sr_scan([105.0, 100.5, 102.0]))
+    assert bounce not in _sr_modes(_sr_scan([105.0, 99.5, 102.0]))
+    assert ("bounce", "sell") in _sr_modes(_sr_scan([95.0, 95.0, 98.0], highs={0: 100.8}))
+
+
+def test_sr_channel_failed_test_stays_off_until_a_new_break():
+    bounce, retest = ("bounce", "buy"), ("retest", "buy")
+    wick = {0: 100.5}
+    # closed below the middle, recovered: neither a bounce nor a retest later
+    assert bounce not in _sr_modes(_sr_scan([105.0, 99.5, 103.0, 102.0], lows=wick))
+    after_break = _sr_modes(_sr_scan([95.0, 103.0, 99.5, 103.0, 102.0], lows=wick))
+    assert bounce not in after_break and retest not in after_break
+    # a close below the zone followed by a close above it starts again
+    again = _sr_modes(_sr_scan([105.0, 98.0, 103.0, 102.0], lows=wick))
+    assert bounce in again and retest in again
+    assert bounce in _sr_modes(_sr_scan([105.0, 98.0, 99.5, 103.0, 102.0], lows=wick))
+    # a close exactly at the middle does not switch it off
+    assert bounce in _sr_modes(_sr_scan([105.0, 100.0, 103.0, 102.0], lows=wick))
+    # SELL mirrored
+    high = {0: 99.5}
+    assert ("bounce", "sell") not in _sr_modes(_sr_scan([95.0, 100.5, 97.0, 98.0], highs=high))
+    assert ("bounce", "sell") in _sr_modes(_sr_scan([95.0, 102.0, 97.0, 98.0], highs=high))
 
 
 def test_sr_channel_side_flags_limit_the_scan():
+    hits = _sr_scan([95.0, 95.0, 103.0], buy=False)
+    assert not any(hit.side == "buy" for hit in hits)
+
+
+def test_sr_channel_zones_never_mix_kinds_or_move_the_level():
     import sr_channel
 
-    hits = _sr_scan([105.0, 108.0, 116.0], buy=False)
-    assert not any(hit.side == sr_channel.BUY for hit in hits)
+    params = sr_channel.Params()
+    old_low = _sr_pivot(102.0, tf=3600, origin=_SR_T0 - 900_000)
+    zones = sr_channel.build_zones([_sr_pivot(100.0), old_low, _sr_pivot(100.5, is_high=True)], params)
+    assert [(z.mid, z.strength, z.tfs) for z in zones] == [(100.0, 2, "1H+4H"), (100.5, 1, "4H")]
+
+
+def test_sr_channel_4h_level_is_unknown_before_its_confirming_candle_closes():
+    late = _sr_pivot(available=_SR_T0 + 80 * 900)           # closes with the last 15m candle
+    assert ("cross", "buy") in _sr_modes(_sr_scan([95.0, 95.0, 103.0], pivots=[late]))
+    later = _sr_pivot(available=_SR_T0 + 81 * 900)
+    assert _sr_scan([95.0, 95.0, 103.0], pivots=[later]) == []
+
+
+def test_sr_channel_pivot_waits_for_its_right_side_and_1h_needs_whole_hours():
+    import numpy as np
+    import sr_channel
+
+    params = sr_channel.Params()
+    high = np.array([10.0] * 20 + [20.0] + [10.0] * 8)
+    low, ts = high - 1.0, (_SR_T0 + np.arange(high.size) * 3600).astype(np.int64)
+    assert sr_channel.htf_pivots(high[:28], low[:28], low[:28], ts[:28], 3600, params) == []
+    (pivot,) = sr_channel.htf_pivots(high, low, low, ts, 3600, params)
+    assert (pivot.origin_ts, pivot.available_ts) == (int(ts[20]), int(ts[28]) + 3600)
+
+    t15 = (_SR_T0 + np.arange(10) * 900).astype(np.int64)
+    flat = np.arange(10, dtype=float)
+    hourly = sr_channel.h1_from_15m(flat, flat, flat, t15)
+    assert hourly is not None and list(hourly[2]) == [3.0, 7.0]     # the forming hour is ignored
+    gap = np.delete(np.arange(10), 5)
+    assert sr_channel.h1_from_15m(flat[gap], flat[gap], flat[gap], t15[gap]) is None
+
+
+def test_sr_channel_old_engine_rows_stay_out_of_learning():
+    import alert_registry
+
+    since = alert_registry.SR_CHANNEL_STATS_SINCE_TS
+    assert alert_registry.is_superseded_row("sr_channel_bounce_buy", since - 1)
+    assert not alert_registry.is_superseded_row("sr_channel_bounce_buy", since)
+    assert not alert_registry.is_superseded_row("fib_reversal_buy", since - 1)
 
 
 def test_sr_channel_marks_block_repeats_until_price_moves_away():
