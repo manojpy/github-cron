@@ -32,6 +32,7 @@ __all__ = [
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
     "is_own_book_key", "is_retired_key", "RETIRED_KEY_PREFIXES",
     "RETEST_KEYS", "is_stage_research_row", "SR_CHANNEL_KEYS",
+    "SR_CHANNEL_STATS_SINCE_TS", "is_superseded_row",
 ]
 BUY = "buy"
 SELL = "sell"
@@ -253,6 +254,9 @@ SR_CHANNEL_KEYS = frozenset({
     "sr_channel_bounce_buy", "sr_channel_bounce_sell", "sr_channel_retest_buy",
     "sr_channel_retest_sell", "sr_channel_crossover_buy", "sr_channel_crossunder_sell",
 })
+# When the 1H/4H zone engine went live (Unix seconds, UTC). SR Channel outcomes that were
+# entered before this are left out of learning. SET THIS to your deploy time: `date +%s`.
+SR_CHANNEL_STATS_SINCE_TS = 1798156800   # 2026-12-25 00:00 UTC
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})
 
@@ -280,6 +284,16 @@ def is_own_book_key(key: str) -> bool:
     """Rows kept out of legacy learning and the legacy shadow slot: Elliott (its score is not a
     confluence score) and rows left behind by removed alerts."""
     return is_elliott_key(key) or is_retired_key(key)
+
+def is_superseded_row(key: str, entry_ts: object) -> bool:
+    """True for an SR Channel outcome produced by the old 15m channel engine. Such rows share
+    the keys of the 1H/4H engine but say nothing about it."""
+    if str(key or "").lower() not in SR_CHANNEL_KEYS:
+        return False
+    try:
+        return float(str(entry_ts)) < SR_CHANNEL_STATS_SINCE_TS
+    except ValueError:
+        return False
 
 def is_stage_research_row(key: str, score: object, total: object) -> bool:
     """True for an outcome row written by the old separate retest stage: a retest key with the

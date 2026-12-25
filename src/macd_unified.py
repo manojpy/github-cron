@@ -37,6 +37,7 @@ from state import (
     RedisKeyPrefix, RedisStateStore, RedisLock, _rc, format_outcome_totals,
 )
 from gates import GateResult, compute_confluence_score, _eval_gate, _resolve_pair_outcomes
+import sr_channel
 import threshold_engine as engine
 from brain_engine import BrainEngine
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, record_kill_switch_shadow
@@ -129,6 +130,58 @@ def get_trigger_timestamp() -> int:
             logger.warning(f"Invalid TRIGGER_TIMESTAMP: {trigger_ts_str}, using current time")
     
     return int(datetime.now(timezone.utc).timestamp())
+
+async def _load_sr_h4(fetcher: DataFetcher, state_db: RedisStateStore, symbols: List[str],
+                      reference_time: int) -> None:
+    """Fill sr_channel.H4_PIVOTS for this run. Only pivots are cached, keyed by the last closed
+    4H candle, so 4H candles are fetched once per 4H close per pair. A pair without a usable 4H
+    series gets no entry (1H zones only). Never raises."""
+    sr_channel.H4_PIVOTS.clear()
+    try:
+        params = sr_channel.Params(
+            left=int(cfg.SR_CHANNEL_PIVOT_LEFT), right=int(cfg.SR_CHANNEL_PIVOT_RIGHT),
+            atr_len=int(cfg.SR_CHANNEL_ATR_LEN))
+        signal_close = reference_time // sr_channel.BAR_SEC * sr_channel.BAR_SEC
+        last_open = signal_close // sr_channel.H4_SEC * sr_channel.H4_SEC - sr_channel.H4_SEC
+        keys = {s: f"sr4h:{params.left}:{params.right}:{params.atr_len}:{s}:{last_open}" for s in symbols}
+        cached = await state_db.batch_get_metadata(list(keys.values()))
+        misses: List[str] = []
+        for symbol, key in keys.items():
+            try:
+                raw = cached.get(key)
+                if not raw:
+                    misses.append(symbol)
+                    continue
+                sr_channel.H4_PIVOTS[symbol] = [sr_channel.Pivot(*row) for row in json_loads(raw)]
+            except Exception:
+                misses.append(symbol)
+
+        responses = await asyncio.gather(
+            *(fetcher.fetch_candles(s, "240", 400, reference_time) for s in misses),
+            return_exceptions=True)
+        fresh: Dict[str, str] = {}
+        for symbol, response in zip(misses, responses):
+            if not isinstance(response, dict):
+                continue
+            data = parse_candles_to_numpy(response, label=f"{symbol} 4h")
+            if data is None:
+                continue
+            run = sr_channel.contiguous_tail(data.ts, sr_channel.H4_SEC, last_open)
+            if run is None or run.stop - run.start < params.min_bars:
+                continue
+            pivots = sr_channel.htf_pivots(
+                data.high[run], data.low[run], data.close[run], data.ts[run], sr_channel.H4_SEC, params)
+            sr_channel.H4_PIVOTS[symbol] = pivots
+            fresh[keys[symbol]] = json_dumps(
+                [[p.tf_sec, p.is_high, p.origin_ts, p.available_ts, p.price, p.atr] for p in pivots])
+        if fresh:
+            await state_db.batch_set_metadata(fresh, ttl=sr_channel.H4_SEC + 3600)
+        missing = [s for s in symbols if s not in sr_channel.H4_PIVOTS]
+        logger_main.info(
+            f"📐 SR 4H: cached={len(symbols) - len(misses)} fetched={len(misses) - len(missing)} "
+            f"unavailable={len(missing)}" + (f" ({', '.join(missing)})" if missing else ""))
+    except Exception as e:
+        logger_main.warning(f"SR 4H load failed, 1H zones only for the rest: {e!r}")
 
 async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: PriceData,
     data_daily: Optional[Dict[str, np.ndarray]], sdb: RedisStateStore, telegram_queue: TelegramQueue, correlation_id: str,
@@ -815,6 +868,12 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     live_task = asyncio.ensure_future(
         fetcher.fetch_all_candles_truly_parallel(pair_requests, reference_time)
     )
+    sr_h4_task = None
+    if cfg.ENABLE_SR_CHANNEL_ALERTS and valid_tasks:
+        sr_h4_task = asyncio.ensure_future(
+            _load_sr_h4(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
+    else:
+        sr_channel.H4_PIVOTS.clear()
 
     if fetch_daily and daily_symbols:
         day_key = get_utc_date_key(reference_time)
@@ -872,6 +931,8 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
                 logger_main.warning(f"Daily fetch failed for {symbol}: {daily_data}")
                 daily_data = None
             all_candles.setdefault(symbol, {})["D"] = daily_data
+    if sr_h4_task is not None:
+        await sr_h4_task
 
     # Expose cache stats for structured run summary
     _daily_cache_stats = {
@@ -1347,7 +1408,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
                 logger_main.warning(f"Macro context ({ref_pair}) eval failed, disabling macro gate this run: {e}")
                 btc_context = None
 
-    # ── Pair-Universe Bias Line (cosmetic only — see BiasContext docstring) ──
+    # ─�� Pair-Universe Bias Line (cosmetic only — see BiasContext docstring) ──
     bias_context: Optional[BiasContext] = None
     if cfg.ENABLE_BIAS_HEADER:
         try:

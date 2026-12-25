@@ -14,7 +14,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from plan_replay import outcome_path_fields, outcome_path_stream_fields
 from bot_config import cfg, logger, json_dumps, json_loads, JSONDecodeError, CONFIG_OVERRIDE_ALLOWED_FIELDS, CONFIG_OVERRIDE_METADATA_KEY, BRAIN_DISABLED_KEYS_METADATA_KEY, PAIR_THRESHOLDS_METADATA_KEY, _get_session_from_ts
 from fetcher import compute_backoff
-from alert_registry import direction_of, is_elliott_key, is_own_book_key, is_retired_key
+from alert_registry import direction_of, is_elliott_key, is_own_book_key, is_retired_key, is_superseded_row
 
 StreamField = Union[bytes, memoryview, str, int, float]
 BRAIN_KEY_HISTORY_METADATA_KEY = "brain_alert_key_history"
@@ -3706,15 +3706,19 @@ class RedisStateStore:
                         fill_price = result.get("fill_price")
                         fees_paid_pct = result.get("fees_paid_pct")
                         stats_key = f"{RedisKeyPrefix.ALERT_STATS}{pair}:{alert_key}"
-                        write_pipe.hincrby(stats_key, "wins" if win else "losses", 1)
-                        if result.get("outcome_class") == "timeout":
-                            write_pipe.hincrby(stats_key, "timeout_wins" if win else "timeouts", 1)
-                        write_pipe.expire(stats_key, stats_ttl)
-                        self._cohort_pool_write(write_pipe, pair, str(alert_key), bool(win), entry_ts)
+                        _old_sr = is_superseded_row(str(alert_key), entry_ts)
+                        if not _old_sr:
+                            write_pipe.hincrby(stats_key, "wins" if win else "losses", 1)
+                            if result.get("outcome_class") == "timeout":
+                                write_pipe.hincrby(stats_key, "timeout_wins" if win else "timeouts", 1)
+                            write_pipe.expire(stats_key, stats_ttl)
+                            self._cohort_pool_write(write_pipe, pair, str(alert_key), bool(win), entry_ts)
                         if getattr(cfg, "ENABLE_COKEY_STATS_CREDIT", False) and not is_elliott_key(str(alert_key)):
                             # Same candle + same direction = same entry, stop and target = same
                             # result. Credited to a separate hash (see RedisKeyPrefix.ALERT_STATS_CO).
                             for _ck in self._cokey_credit_keys(str(alert_key), direction, row_context):
+                                if is_superseded_row(_ck, entry_ts):
+                                    continue
                                 _co_stats = f"{RedisKeyPrefix.ALERT_STATS_CO}{pair}:{_ck}"
                                 write_pipe.hincrby(_co_stats, "wins" if win else "losses", 1)
                                 write_pipe.expire(_co_stats, stats_ttl)
@@ -3727,8 +3731,9 @@ class RedisStateStore:
                         write_pipe.expire(totals_key, stats_ttl)
                         session = _get_session_from_ts(entry_ts) if entry_ts else "dead"
                         session_stats_key = f"{stats_key}:{session}"
-                        write_pipe.hincrby(session_stats_key, "wins" if win else "losses", 1)
-                        write_pipe.expire(session_stats_key, stats_ttl)
+                        if not _old_sr:
+                            write_pipe.hincrby(session_stats_key, "wins" if win else "losses", 1)
+                            write_pipe.expire(session_stats_key, stats_ttl)
                         stream_fields: Optional[Dict[StreamField, StreamField]] = None
                         if conf_score is not None and conf_total is not None:
                             stream_fields = {
@@ -4009,10 +4014,11 @@ class RedisStateStore:
                         shadow_cluster_penalty = row_context.get("cluster_penalty")
 
                         stats_key = f"{RedisKeyPrefix.SHADOW_STATS}{pair}:{alert_key}"
-                        write_pipe.hincrby(stats_key, "wins" if win else "losses", 1)
-                        if result.get("outcome_class") == "timeout":
-                            write_pipe.hincrby(stats_key, "timeout_wins" if win else "timeouts", 1)
-                        write_pipe.expire(stats_key, stats_ttl)
+                        if not is_superseded_row(str(alert_key), entry_ts):
+                            write_pipe.hincrby(stats_key, "wins" if win else "losses", 1)
+                            if result.get("outcome_class") == "timeout":
+                                write_pipe.hincrby(stats_key, "timeout_wins" if win else "timeouts", 1)
+                            write_pipe.expire(stats_key, stats_ttl)
                         totals_key = f"{RedisKeyPrefix.OUTCOME_TOTALS}{_totals_bucket(alert_key, 'Shadowed')}"
                         write_pipe.hincrby(totals_key, "wins" if win else "losses", 1)
                         if result.get("outcome_class") == "timeout":

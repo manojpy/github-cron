@@ -14,7 +14,7 @@ import time
 from collections import defaultdict, Counter
 from typing import Any, Dict, List, Optional, Tuple, Sequence
 from alerts import escape_markdown_v2
-from alert_registry import is_own_book_key, is_stage_research_row
+from alert_registry import is_own_book_key, is_stage_research_row, is_superseded_row
 from bot_config import cfg, json_dumps, json_loads, format_ist_time, CONFLUENCE_WEIGHTS
 from state import RedisKeyPrefix, RedisStateStore, _rc
 from plan_replay import coerce_path_fields, recost_rows
@@ -1543,6 +1543,8 @@ class BrainCore:
                 if total <= 0:
                     continue
                 entry_ts = int(f.get("entry_ts", 0))
+                if is_superseded_row(str(f.get("alert_key") or ""), entry_ts):
+                    continue
                 # FIX #1: entries without timestamps (0) must also be filtered out
                 if cutoff is not None and (not entry_ts or entry_ts < cutoff):
                     continue

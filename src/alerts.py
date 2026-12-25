@@ -42,7 +42,6 @@ from bot_config import (
     shutdown_event, format_ist_time, json_dumps, CONFLUENCE_WEIGHTS, BtcMacroContext,
     ClusterContext, BiasContext, _get_session_from_ts,
 )
-
 from alert_registry import (
     ALERT_KEYS as _REGISTRY_ALERT_KEYS,
     BUY_ALERT_KEYS as _REGISTRY_BUY_ALERT_KEYS,
@@ -414,10 +413,11 @@ _SR_KEY_OF: Dict[Tuple[str, str], str] = {
 
 def _sr_params() -> sr_channel.Params:
     return sr_channel.Params(
-        prd=int(cfg.SR_CHANNEL_PRD_15M), source=str(cfg.SR_CHANNEL_SOURCE),
-        width_pct=float(cfg.SR_CHANNEL_WIDTH_PCT), min_strength=int(cfg.SR_CHANNEL_MIN_STRENGTH),
-        max_levels=int(cfg.SR_CHANNEL_MAX_LEVELS), loopback=int(cfg.SR_CHANNEL_LOOPBACK),
-        rearm_pct=float(cfg.SR_CHANNEL_REARM_PCT), touch_pct=float(cfg.SR_CHANNEL_TOUCH_PCT),
+        left=int(cfg.SR_CHANNEL_PIVOT_LEFT), right=int(cfg.SR_CHANNEL_PIVOT_RIGHT),
+        atr_len=int(cfg.SR_CHANNEL_ATR_LEN), width_atr=float(cfg.SR_CHANNEL_ZONE_WIDTH_ATR),
+        merge_atr=float(cfg.SR_CHANNEL_MERGE_ATR), htf_bars=int(cfg.SR_CHANNEL_HTF_BARS),
+        loopback=int(cfg.SR_CHANNEL_LOOPBACK), rearm_pct=float(cfg.SR_CHANNEL_REARM_PCT),
+        touch_pct=float(cfg.SR_CHANNEL_TOUCH_PCT),
     )
 
 def _sr_mode_on(hit: sr_channel.Hit) -> bool:
@@ -431,13 +431,13 @@ def _sr_mode_on(hit: sr_channel.Hit) -> bool:
 def _sr_describe(hit: sr_channel.Hit) -> str:
     buy = hit.side == sr_channel.BUY
     if hit.mode == sr_channel.BOUNCE:
-        what = f"BOUNCE | 15m {'Support' if buy else 'Resistance'}"
+        what = f"BOUNCE | {hit.tfs} {'Support' if buy else 'Resistance'}"
     elif hit.mode == sr_channel.RETEST:
-        what = f"RETEST | 15m {'Resistance→Support' if buy else 'Support→Resistance'}"
+        what = f"RETEST | {hit.tfs} {'Resistance→Support' if buy else 'Support→Resistance'}"
     else:
-        what = f"{'BREAKOUT | 15m Resistance' if buy else 'CROSSUNDER | 15m Support'}"
+        what = f"BREAKOUT | {hit.tfs} Resistance" if buy else f"CROSSUNDER | {hit.tfs} Support"
     return (f"📐 SRCHANNEL {what} @ {_format_price(hit.lo)} – {_format_price(hit.hi)} "
-            f"(mid {_format_price(hit.mid)}, strength {hit.strength})")
+            f"(mid {_format_price(hit.mid)}, pivots {hit.strength})")
 
 def _sr_apply(context: Dict[str, Any], hits: List[sr_channel.Hit], raw: Dict[str, Optional[str]],
               data_15m: Any, i15: int) -> None:
@@ -1074,7 +1074,7 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"tl_retest_sell","title":"🔴🔁 Trendline Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_retest_sell') or 'Trendline retest'}","requires":["trendline","tl_retest"]},
     {"key":"momentum_cross_buy","title":"🚀🟢 Momentum Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("momentum_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('momentum_cross_reason') or 'Momentum Oscillator crossed above 0'}","requires":["momentum_cross"]},
     {"key":"momentum_cross_sell","title":"🚀🔴 Momentum Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("momentum_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('momentum_cross_reason') or 'Momentum Oscillator crossed below 0'}","requires":["momentum_cross"]},
-    {"key":"gaussian_cross_buy","title":"〰️🟢 Gaussian Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price reclaimed Gaussian line'}","requires":["gaussian_cross"]},
+    {"key":"gaussian_cross_buy","title":"�����️🟢 Gaussian Cross BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price reclaimed Gaussian line'}","requires":["gaussian_cross"]},
     {"key":"gaussian_cross_sell","title":"〰️🔴 Gaussian Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price lost Gaussian line'}","requires":["gaussian_cross"]},
     {"key":"pullback_confirm_buy","title":"↩️🟢 Pullback Trigger BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle high broken'}","requires":[]},
     {"key":"pullback_confirm_sell","title":"↩️🔴 Pullback Trigger SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle low broken'}","requires":[]},
@@ -4100,12 +4100,15 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             _sr_sell = bool(cfg.ENABLE_SR_CHANNEL_SELL and is_red and sell_common_relaxed_wick)
             if _sr_buy or _sr_sell:
                 try:
+                    _sr_notes: List[str] = []
                     sr_hits = await asyncio.to_thread(
                         sr_channel.scan, data_15m.open, data_15m.high, data_15m.low, data_15m.close,
-                        data_15m.ts, i15, _sr_params(), buy=_sr_buy, sell=_sr_sell)
+                        data_15m.ts, i15, _sr_params(), buy=_sr_buy, sell=_sr_sell,
+                        h4=sr_channel.H4_PIVOTS.get(pair_name), notes=_sr_notes)
+                    if _sr_notes:
+                        logger_pair.warning(f"[{pair_name}] SR zones: {', '.join(_sr_notes)}")
                 except Exception as _sr_exc:
                     logger_pair.warning(f"[{pair_name}] SR channel evaluation failed: {_sr_exc!r}")
-
         pullback_confirm_buy, pullback_confirm_sell = False, False
         pullback_confirm_reason = None
         if cfg.ENABLE_PULLBACK_CONFIRM_ALERT:
@@ -5312,7 +5315,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             )
         _required_confluence_fn: Optional[Callable[[float], float]] = None   # set below only when the gate runs
 
-        # ── Existing confluence gate, but with macro multiplier ─────────────
+        # ── Existing confluence gate, but with macro multiplier ─────���─────��─
         if alerts_to_send and cfg.ENABLE_CONFLUENCE_GATE and confluence_score is not None and confluence_total is not None:
             abs_floor = cfg.CONFLUENCE_MIN_ABS_SCORE
             if alerts_to_send and getattr(cfg, "ENABLE_PAIR_THRESHOLDS", False):
@@ -7025,7 +7028,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             if not oscillator_group_ok_sell:
                 reasons.append(f"Oscillator group sell: need {Constants.OSCILLATOR_GROUP_MIN_VOTES}-of-3 (PPO/RSI/Momentum) — not met")
 
-            logger_pair.debug(f"😒 {pair_name} | Suppression: {', '.join(reasons)}") 
+            logger_pair.debug(f"�� {pair_name} | Suppression: {', '.join(reasons)}") 
 
         return pair_name, {
             "state": "ALERT_SENT" if alerts_to_send else "NO_SIGNAL",

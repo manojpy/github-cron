@@ -7,7 +7,7 @@ import logging
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from alert_registry import is_own_book_key, is_stage_research_row
+from alert_registry import is_own_book_key, is_stage_research_row, is_superseded_row
 from bot_config import cfg
 from plan_replay import coerce_path_fields, recost_rows
 from outcome_storage import (
@@ -96,11 +96,11 @@ def _parse_jsonl_row(raw: dict, *, drop_stale_schema: bool = True, include_ellio
                 return None
             # Migratable: proceed with None-fill for missing enrichment fields.
             is_migrated = True
-
         entry_ts = int(raw.get("entry_ts", 0))
         if entry_ts <= 0:
             return None
-
+        if is_superseded_row(str(raw.get("alert_key") or ""), entry_ts):
+            return None
         score = float(raw.get("score", 0))
         total = float(raw.get("total", 0))
         if total <= 0:
@@ -280,6 +280,7 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
         "upgraded_early": 0,
         "dropped_elliott": 0,        # Elliott outcome rows: kept for their own report, not a legacy row
         "dropped_stage_rows": 0,     # placeholder-score rows of the old separate retest stage, never a legacy row
+        "dropped_superseded": 0,     # SR Channel rows of the old 15m engine
         "kept": 0,
     }
     if not root.exists():
@@ -387,6 +388,8 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
                         stats["dropped_elliott"] += 1
                     elif is_stage_research_row(str(raw.get("alert_key") or ""), raw.get("score", 0), raw.get("total", 0)):
                         stats["dropped_stage_rows"] += 1
+                    elif is_superseded_row(str(raw.get("alert_key") or ""), raw.get("entry_ts", 0)):
+                        stats["dropped_superseded"] += 1
                     else:
                         # Passed every filter above but still rejected by the row
                         # parser (bad entry_ts, total<=0, ...). Previously uncounted,
@@ -400,6 +403,7 @@ def load_archived_outcomes(data_dir: str, window_days: int = 30, shadow: bool = 
         + stats["dropped_stale_schema"]
         + stats["dropped_unmigratable"]
         + stats["dropped_unparseable"]
+        + stats["dropped_superseded"]
         + stats["dropped_before_window"]
         + stats["dropped_duplicate_sid"]
         + stats["dropped_elliott"]
