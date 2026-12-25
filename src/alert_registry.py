@@ -256,7 +256,7 @@ SR_CHANNEL_KEYS = frozenset({
 })
 # When the 1H/4H zone engine went live (Unix seconds, UTC). SR Channel outcomes that were
 # entered before this are left out of learning. SET THIS to your deploy time: `date +%s`.
-SR_CHANNEL_STATS_SINCE_TS = 1798156800   # 2026-12-25 00:00 UTC
+SR_CHANNEL_STATS_SINCE_TS = 1798169928   # 2026-12-25 09:08 IST
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})
 
