@@ -4214,6 +4214,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         logger_pair.warning(f"[{pair_name}] SR zones: {', '.join(_sr_notes)}")
                 except Exception as _sr_exc:
                     logger_pair.warning(f"[{pair_name}] SR channel evaluation failed: {_sr_exc!r}")
+
         # ── SR Dynamic (15m lines): raw events; with BUY and SELL both off it only logs levels ──
         srd_hits: List[sr_channel.Hit] = []
         if cfg.ENABLE_SR_DYNAMIC_ALERTS:
@@ -4224,10 +4225,26 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 if _srd_log_only or cfg.DEBUG_MODE:
                     _srd_levels = await asyncio.to_thread(_srd_level_log, data_15m, i15)
                     logger_pair.info(f"[{pair_name}] SR Dynamic levels: {_srd_levels}")
-                if _srd_buy or _srd_sell:
-                    srd_hits = await asyncio.to_thread(
+                if cfg.ENABLE_SR_DYNAMIC_BUY or cfg.ENABLE_SR_DYNAMIC_SELL:
+                    # One scan for both enabled sides; the candle colour and the common trend / wick gate
+                    # then decide which events go on. Events held back here are logged, so a quiet
+                    # SR Dynamic can be told from a blocked one.
+                    _srd_raw = await asyncio.to_thread(
                         sr_dynamic.scan, data_15m.open, data_15m.high, data_15m.low,
-                        data_15m.close, data_15m.ts, i15, _srd_params(), buy=_srd_buy, sell=_srd_sell)
+                        data_15m.close, data_15m.ts, i15, _srd_params(),
+                        buy=bool(cfg.ENABLE_SR_DYNAMIC_BUY), sell=bool(cfg.ENABLE_SR_DYNAMIC_SELL))
+                    _srd_held: List[str] = []
+                    for _h in _srd_raw:
+                        _is_b = _h.side == sr_channel.BUY
+                        if _srd_buy if _is_b else _srd_sell:
+                            srd_hits.append(_h)
+                        else:
+                            _why = ("candle colour" if not (is_green if _is_b else is_red)
+                                    else "trend / wick gate")
+                            _srd_held.append(f"{_h.mode} {_h.side} ({_why})")
+                    if _srd_held:
+                        logger_pair.info(f"[{pair_name}] SR Dynamic: held back before dispatch: "
+                                         f"{', '.join(_srd_held)}")
             except Exception as _srd_exc:
                 logger_pair.warning(f"[{pair_name}] SR Dynamic evaluation failed: {_srd_exc!r}")
         pullback_confirm_buy, pullback_confirm_sell = False, False

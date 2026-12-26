@@ -405,7 +405,7 @@ def _outcome_kwargs(pair: str, s: WaveSetup, disposition: str) -> Dict[str, Any]
     }
 
 
-# ── claims ─────────────────────────────────────────────────────────────
+# ── claims ───────────────────────��─────────────────────────────────────
 # A claim's value is this run's token, not "1". Attempt 1 is a plain SET NX EX
 # (one command per name, exactly like claim_notice). Only if that pipeline's
 # reply is lost does attempt 2 run the Lua below, which treats a key already
@@ -955,6 +955,11 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
             why_not[s.event_id] = "delivery_off"
         else:
             deliverable.append((pair, s))
+        if s.features.get("elliott_pb_first") and int(s.age_bars) == 0 and s.event_id in why_not:
+            # The break candle of a pullback-first heads-up: say why it is not an alert.
+            log.info(f"[{pair}] Elliott pullback-first {s.family} {s.direction.upper()} break on the newest candle "
+                     f"not delivered: {why_not[s.event_id]} (score {float(s.score):.1f}, "
+                     f"entry distance {float(s.entry_distance_atr):.2f} ATR, rr {float(s.rr):.2f})")
 
     if cfg.REVERSAL_TRIGGER_MODE != "off":
         await _reversal_headsups(all_c, parsed_cache, params, sdb, log)
