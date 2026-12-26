@@ -1899,7 +1899,7 @@ class BrainCore:
             for d in drift_alerts
         )
 
-    # ── Recommendations ─────────────────────��─────────────────���─────────────
+    # ── Recommendations ──────────────────────────────────────────────────
     async def generate_recommendations(self) -> Dict[str, Any]:
         """Build the full recommendation set: per-alert verdicts, a confluence
         threshold suggestion, shadow-mode insight, and a machine-readable
