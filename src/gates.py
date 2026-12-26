@@ -1443,7 +1443,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
              or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
              or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
              or cfg.ENABLE_HIDDEN_DIV_ALERT
-             or cfg.ENABLE_SR_CHANNEL_ALERTS
+             or cfg.ENABLE_SR_CHANNEL_ALERTS or cfg.ENABLE_SR_DYNAMIC_ALERTS
              or cfg.ENABLE_TRENDLINE_ALERTS)
             and (buy_trend_common_relaxed or sell_trend_common_relaxed or early_trend_buy or early_trend_sell)
         )

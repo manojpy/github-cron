@@ -48,6 +48,8 @@ LAYER_OF: Dict[str, str] = {
     "elliott_wave": RESEARCH,
     # Support Resistance Channels maths: pure computation on candles
     "sr_channel": RESEARCH,
+    # 15m LonesomeTheBlue Dynamic S/R levels: pure computation on candles
+    "sr_dynamic": RESEARCH,
     # ── validation ──
     "threshold_validation": VALIDATION, "repair_ledger": VALIDATION, "brain_audit": VALIDATION,
 
@@ -72,7 +74,7 @@ PURE = frozenset({
     "feature_store", "hypothesis_gen", "plan_replay", "rulemine", "autopsy", "threshold_stats",
     "threshold_analysis", "threshold_models", "threshold_quality", "threshold_repair",
     "threshold_validation", "intelligence", "autotune", "elliott_wave",
-    "sr_channel",
+    "sr_channel", "sr_dynamic",
 })
 # State-store methods that change what the bot does.
 

@@ -32,7 +32,7 @@ __all__ = [
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
     "is_own_book_key", "is_retired_key", "RETIRED_KEY_PREFIXES",
     "RETEST_KEYS", "is_stage_research_row", "SR_CHANNEL_KEYS",
-    "SR_CHANNEL_STATS_SINCE_TS", "is_superseded_row",
+    "SR_CHANNEL_STATS_SINCE_TS", "is_superseded_row", "SR_DYNAMIC_KEYS",
 ]
 BUY = "buy"
 SELL = "sell"
@@ -63,6 +63,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("hidden_div_", "Hidden Divergence"),
     ("elliott_", "Elliott Wave"),
     ("sr_channel_", "SR Channel"),
+    ("sr_dynamic_", "SR Dynamic"),
     ("ema21_retest_", "21 EMA Retest"),
     ("vwap_retest_", "VWAP Retest"),
     ("flow_retest_", "Dynamic Flow Retest"),
@@ -191,6 +192,12 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("sr_channel_retest_sell", SELL, "SR Channel", "ENABLE_SR_CHANNEL_RETEST"),
     ("sr_channel_crossover_buy", BUY, "SR Channel", "ENABLE_SR_CHANNEL_CROSSOVER"),
     ("sr_channel_crossunder_sell", SELL, "SR Channel", "ENABLE_SR_CHANNEL_CROSSUNDER"),
+    ("sr_dynamic_bounce_buy", BUY, "SR Dynamic", "ENABLE_SR_DYNAMIC_BOUNCE"),
+    ("sr_dynamic_bounce_sell", SELL, "SR Dynamic", "ENABLE_SR_DYNAMIC_BOUNCE"),
+    ("sr_dynamic_retest_buy", BUY, "SR Dynamic", "ENABLE_SR_DYNAMIC_RETEST"),
+    ("sr_dynamic_retest_sell", SELL, "SR Dynamic", "ENABLE_SR_DYNAMIC_RETEST"),
+    ("sr_dynamic_breakout_buy", BUY, "SR Dynamic", "ENABLE_SR_DYNAMIC_BREAKOUT"),
+    ("sr_dynamic_breakdown_sell", SELL, "SR Dynamic", "ENABLE_SR_DYNAMIC_BREAKOUT"),
 
 ]
 
@@ -253,6 +260,11 @@ RETEST_KEYS = frozenset({
 SR_CHANNEL_KEYS = frozenset({
     "sr_channel_bounce_buy", "sr_channel_bounce_sell", "sr_channel_retest_buy",
     "sr_channel_retest_sell", "sr_channel_crossover_buy", "sr_channel_crossunder_sell",
+})
+# 15m SR Dynamic alerts (sr_dynamic.py detects, alerts._eval_alerts evaluates).
+SR_DYNAMIC_KEYS = frozenset({
+    "sr_dynamic_bounce_buy", "sr_dynamic_bounce_sell", "sr_dynamic_retest_buy",
+    "sr_dynamic_retest_sell", "sr_dynamic_breakout_buy", "sr_dynamic_breakdown_sell",
 })
 # When the 1H/4H zone engine went live (Unix seconds, UTC). SR Channel outcomes that were
 # entered before this are left out of learning. SET THIS to your deploy time: `date +%s`.

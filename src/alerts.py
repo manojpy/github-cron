@@ -53,6 +53,7 @@ from alert_registry import (
     resolve_alert_config_path as _registry_resolve_config_path,
     is_elliott_key,
     SR_CHANNEL_KEYS,
+    SR_DYNAMIC_KEYS,
     RETEST_KEYS,
 ) 
 from fetcher import (
@@ -67,6 +68,7 @@ from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_com
 import threshold_engine as engine
 from ema21_alerts import detect_signals as _detect_line_retests, enabled_lines as _enabled_retest_lines, Ema21Signal
 import sr_channel
+import sr_dynamic
 
 from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict,
@@ -486,6 +488,100 @@ def sr_channel_message_line(context: Dict[str, Any], direction: str, keys: List[
     texts = context.get("sr_channel_text") or {}
     lines = [texts[k] for k in keys if k in texts and k.endswith(f"_{direction}")]
     return "\n".join(lines) or None
+
+# ── SR Dynamic: the 15m LonesomeTheBlue lines. Same marks rules as SR Channel, own fields. ──
+_SRD_KEY_OF: Dict[Tuple[str, str], str] = {
+    (sr_channel.BOUNCE, sr_channel.BUY): "sr_dynamic_bounce_buy",
+    (sr_channel.BOUNCE, sr_channel.SELL): "sr_dynamic_bounce_sell",
+    (sr_channel.RETEST, sr_channel.BUY): "sr_dynamic_retest_buy",
+    (sr_channel.RETEST, sr_channel.SELL): "sr_dynamic_retest_sell",
+    (sr_channel.CROSS, sr_channel.BUY): "sr_dynamic_breakout_buy",
+    (sr_channel.CROSS, sr_channel.SELL): "sr_dynamic_breakdown_sell",
+}
+# Both S/R families raise their flag on the event candle only and are de-duplicated by marks.
+_SR_EVENT_KEYS = SR_CHANNEL_KEYS | SR_DYNAMIC_KEYS
+
+def _srd_params() -> sr_dynamic.Params:
+    return sr_dynamic.Params(
+        period=int(cfg.SR_DYNAMIC_PIVOT_PERIOD), source=str(cfg.SR_DYNAMIC_SOURCE),
+        max_pivots=int(cfg.SR_DYNAMIC_MAX_PIVOTS), width_pct=float(cfg.SR_DYNAMIC_CHANNEL_WIDTH_PCT),
+        max_levels=int(cfg.SR_DYNAMIC_MAX_LEVELS), min_strength=int(cfg.SR_DYNAMIC_MIN_STRENGTH),
+        buffer_atr=float(cfg.SR_DYNAMIC_BUFFER_ATR), loopback=int(cfg.SR_DYNAMIC_LOOPBACK),
+        touch_pct=float(cfg.SR_DYNAMIC_TOUCH_PCT),
+    )
+
+def _srd_mark_params() -> sr_channel.Params:
+    return sr_channel.Params(loopback=int(cfg.SR_DYNAMIC_LOOPBACK),
+                             rearm_pct=float(cfg.SR_DYNAMIC_REARM_PCT))
+
+def _srd_mode_on(hit: sr_channel.Hit) -> bool:
+    if hit.mode == sr_channel.BOUNCE:
+        return bool(cfg.ENABLE_SR_DYNAMIC_BOUNCE)
+    if hit.mode == sr_channel.RETEST:
+        return bool(cfg.ENABLE_SR_DYNAMIC_RETEST)
+    return bool(cfg.ENABLE_SR_DYNAMIC_BREAKOUT)
+
+def _srd_describe(hit: sr_channel.Hit) -> str:
+    buy = hit.side == sr_channel.BUY
+    if hit.mode == sr_channel.BOUNCE:
+        what = f"BOUNCE | {hit.tfs} {'Support' if buy else 'Resistance'}"
+    elif hit.mode == sr_channel.RETEST:
+        what = f"RETEST | {hit.tfs} {'Resistance→Support' if buy else 'Support→Resistance'}"
+    else:
+        what = f"BREAKOUT | {hit.tfs} Resistance" if buy else f"BREAKDOWN | {hit.tfs} Support"
+    return (f"📏 SRDYNAMIC {what} @ {_format_price(hit.mid)} "
+            f"(band {_format_price(hit.lo)} – {_format_price(hit.hi)}, pivots {hit.strength})")
+
+def _srd_apply(context: Dict[str, Any], hits: List[sr_channel.Hit], raw: Dict[str, Optional[str]],
+               data_15m: Any, i15: int) -> None:
+    """Drop levels that already alerted and set the sr_dynamic_* flags and texts in `context`."""
+    params = _srd_mark_params()
+    marks: Dict[str, sr_channel.Marks] = {}
+    live: List[sr_channel.Hit] = []
+    for side in (sr_channel.BUY, sr_channel.SELL):
+        side_hits = [h for h in hits if h.side == side]
+        if not side_hits:
+            continue
+        stored = raw.get(f"SRD_MARKS_{side.upper()}")
+        if stored is None:
+            # State not readable: a bounce or retest could be a repeat, so only breakouts go on.
+            live.extend(h for h in side_hits if h.mode == sr_channel.CROSS)
+            continue
+        marks[side] = sr_channel.parse_marks(stored)
+        live.extend(sr_channel.apply_marks(
+            side_hits, marks[side], data_15m.close, data_15m.ts, i15, params,
+            retest_on=bool(cfg.ENABLE_SR_DYNAMIC_RETEST), bounce_on=bool(cfg.ENABLE_SR_DYNAMIC_BOUNCE)))
+    live = [h for h in live if _srd_mode_on(h)]
+    texts: Dict[str, List[str]] = {}
+    for h in sorted(live, key=lambda x: -x.strength):
+        texts.setdefault(_SRD_KEY_OF[(h.mode, h.side)], []).append(_srd_describe(h))
+    for key in texts:
+        context[key] = True
+    # One text map for both families, so sr_channel_message_line() carries these lines too.
+    context["sr_channel_text"] = {**(context.get("sr_channel_text") or {}),
+                                  **{k: "\n".join(v) for k, v in texts.items()}}
+    context["sr_dynamic_hits"] = live
+    context["sr_dynamic_marks"] = marks
+
+def _srd_mark_changes(pair: str, context: Dict[str, Any], sent_keys: List[str], ts: int) -> List[StateChange]:
+    """Like _sr_mark_changes(), for the SR Dynamic marks."""
+    out: List[StateChange] = []
+    hits: List[sr_channel.Hit] = context.get("sr_dynamic_hits") or []
+    for side, old in (context.get("sr_dynamic_marks") or {}).items():
+        used = [h for h in hits if h.side == side and h.mode != sr_channel.CROSS
+                and _SRD_KEY_OF[(h.mode, side)] in sent_keys]
+        if used:
+            new = sr_channel.add_marks(old, used, int(ts), _srd_mark_params())
+            out.append((f"{pair}:SRD_MARKS_{side.upper()}", json_dumps(new), None))
+    return out
+
+def _srd_level_log(data_15m: Any, i15: int) -> str:
+    """The levels on the last closed candle, for comparing with a chart."""
+    n = i15 + 1
+    snaps = sr_dynamic.replay(data_15m.open[:n], data_15m.high[:n], data_15m.low[:n],
+                              data_15m.close[:n], data_15m.ts[:n], _srd_params())
+    levels = sorted(sr_dynamic.levels_at(snaps, i15), key=lambda x: -x.mid)
+    return ", ".join(f"{x.mid:.10g} x{x.strength}" for x in levels) or "none"
 
 def _format_price(price: Any) -> str:
     """Format a price with enough precision to be useful for low-priced pairs.
@@ -1084,6 +1180,12 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"sr_channel_retest_sell","title":"📐🔴 SR Channel Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_retest_sell",""),"requires":[]},
     {"key":"sr_channel_crossover_buy","title":"📐🟢 SR Channel Breakout BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_crossover_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_crossover_buy",""),"requires":[]},
     {"key":"sr_channel_crossunder_sell","title":"📐🔴 SR Channel Crossunder SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_channel_crossunder_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_channel_crossunder_sell",""),"requires":[]},
+    {"key":"sr_dynamic_bounce_buy","title":"📏🟢 SR Dynamic Bounce BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_dynamic_bounce_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_dynamic_bounce_buy",""),"requires":[]},
+    {"key":"sr_dynamic_bounce_sell","title":"📏🔴 SR Dynamic Bounce SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_dynamic_bounce_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_dynamic_bounce_sell",""),"requires":[]},
+    {"key":"sr_dynamic_retest_buy","title":"📏🟢 SR Dynamic Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_dynamic_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_dynamic_retest_buy",""),"requires":[]},
+    {"key":"sr_dynamic_retest_sell","title":"📏🔴 SR Dynamic Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_dynamic_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_dynamic_retest_sell",""),"requires":[]},
+    {"key":"sr_dynamic_breakout_buy","title":"📏🟢 SR Dynamic Breakout BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_dynamic_breakout_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_dynamic_breakout_buy",""),"requires":[]},
+    {"key":"sr_dynamic_breakdown_sell","title":"📏🔴 SR Dynamic Breakdown SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_dynamic_breakdown_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_dynamic_breakdown_sell",""),"requires":[]},
     {"key":"ema21_retest_buy","title":"📈🟢 21 EMA Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_buy",""),"requires":[]},
     {"key":"ema21_retest_sell","title":"📈🔴 21 EMA Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_sell",""),"requires":[]},
     {"key":"vwap_retest_buy","title":"〰️🟢 VWAP Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_buy",""),"requires":[]},
@@ -1246,7 +1348,7 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
     # ── Support Resistance Channels: flag is true on the event candle only ──
-    for ok_key in sorted(SR_CHANNEL_KEYS):
+    for ok_key in sorted(_SR_EVENT_KEYS):
         rk = ALERT_KEYS.get(ok_key)
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
@@ -4112,6 +4214,22 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         logger_pair.warning(f"[{pair_name}] SR zones: {', '.join(_sr_notes)}")
                 except Exception as _sr_exc:
                     logger_pair.warning(f"[{pair_name}] SR channel evaluation failed: {_sr_exc!r}")
+        # ── SR Dynamic (15m lines): raw events; with BUY and SELL both off it only logs levels ──
+        srd_hits: List[sr_channel.Hit] = []
+        if cfg.ENABLE_SR_DYNAMIC_ALERTS:
+            try:
+                _srd_buy = bool(cfg.ENABLE_SR_DYNAMIC_BUY and is_green and buy_common_relaxed_wick)
+                _srd_sell = bool(cfg.ENABLE_SR_DYNAMIC_SELL and is_red and sell_common_relaxed_wick)
+                _srd_log_only = not (cfg.ENABLE_SR_DYNAMIC_BUY or cfg.ENABLE_SR_DYNAMIC_SELL)
+                if _srd_log_only or cfg.DEBUG_MODE:
+                    _srd_levels = await asyncio.to_thread(_srd_level_log, data_15m, i15)
+                    logger_pair.info(f"[{pair_name}] SR Dynamic levels: {_srd_levels}")
+                if _srd_buy or _srd_sell:
+                    srd_hits = await asyncio.to_thread(
+                        sr_dynamic.scan, data_15m.open, data_15m.high, data_15m.low,
+                        data_15m.close, data_15m.ts, i15, _srd_params(), buy=_srd_buy, sell=_srd_sell)
+            except Exception as _srd_exc:
+                logger_pair.warning(f"[{pair_name}] SR Dynamic evaluation failed: {_srd_exc!r}")
         pullback_confirm_buy, pullback_confirm_sell = False, False
         pullback_confirm_reason = None
         if cfg.ENABLE_PULLBACK_CONFIRM_ALERT:
@@ -4539,10 +4657,18 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 alert_keys_to_check.append(key)
 
         all_redis_alert_keys = list(ALERT_KEYS.values())
-        if sr_hits:
-            sr_raw: Dict[str, Optional[str]] = {"SRC_MARKS_BUY": None, "SRC_MARKS_SELL": None}
+        if sr_hits or srd_hits:
+            sr_raw: Dict[str, Optional[str]] = {
+                "SRC_MARKS_BUY": None, "SRC_MARKS_SELL": None,
+                "SRD_MARKS_BUY": None, "SRD_MARKS_SELL": None}
             previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys, raw_sink=sr_raw)
-            _sr_apply(context, sr_hits, sr_raw, data_15m, i15)
+            if sr_hits:
+                _sr_apply(context, sr_hits, sr_raw, data_15m, i15)
+            if srd_hits:
+                _srd_apply(context, srd_hits, sr_raw, data_15m, i15)
+                logger_pair.info(
+                    f"[{pair_name}] SR Dynamic: {len(srd_hits)} raw, "
+                    f"{len(context['sr_dynamic_hits'])} after repeat control")
         else:
             previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys)
 
@@ -4605,7 +4731,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 momentum_cross_exception = (alert_key == "momentum_cross_buy" and momentum_cross_buy)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_buy" and gaussian_cross_buy)
                 retest_exception = ((alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
-                                    or bool(alert_key in SR_CHANNEL_KEYS and context.get(alert_key)))
+                                    or bool(alert_key in _SR_EVENT_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_buy" and pullback_confirm_buy)
                 hidden_div_exception = (alert_key == "hidden_div_buy" and hidden_div_buy)
                 fib_reversal_exception = (alert_key == "fib_reversal_buy" and fib_reversal_buy)
@@ -4624,7 +4750,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 momentum_cross_exception = (alert_key == "momentum_cross_sell" and momentum_cross_sell)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_sell" and gaussian_cross_sell)
                 retest_exception = ((alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
-                                    or bool(alert_key in SR_CHANNEL_KEYS and context.get(alert_key)))
+                                    or bool(alert_key in _SR_EVENT_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_sell" and pullback_confirm_sell)
                 hidden_div_exception = (alert_key == "hidden_div_sell" and hidden_div_sell)
                 fib_reversal_exception = (alert_key == "fib_reversal_sell" and fib_reversal_sell)
@@ -4706,7 +4832,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
 
             # SR channel events are de-duplicated by their own marks, and a second channel may
             # qualify on the very next candle, so the ACTIVE state must not hold them back.
-            if trigger and (alert_key in SR_CHANNEL_KEYS or not previous_states.get(key, False)):
+            if trigger and (alert_key in _SR_EVENT_KEYS or not previous_states.get(key, False)):
                 extra = ""
                 try:
                     base_extra = def_.extra_fn(context, ppo_ctx, ppo_sig_ctx, rsi_ctx, None) or ""
@@ -6274,6 +6400,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             )
         new_alert_activations.extend(
             _sr_mark_changes(pair_name, context, [k for _, _, k in alerts_to_send], ts_curr))
+        new_alert_activations.extend(
+            _srd_mark_changes(pair_name, context, [k for _, _, k in alerts_to_send], ts_curr))
 
         # One recorded trade per pair at a time. The alert is still sent; it is only
         # labelled and, when a trade is already open, not recorded for the Brain.
