@@ -302,12 +302,27 @@ class BrainCore:
         instead: the fold re-reads the retained entries and the event-key dedupe
         skips those already in the build, so no row is missed and none counts twice.
         """
-        window = int(getattr(cfg, "CALIBRATION_FOLD_KEY_WINDOW", 2000))
+        window = max(int(getattr(cfg, "CALIBRATION_FOLD_KEY_WINDOW", 2000)),
+                     2 * int(getattr(cfg, "OUTCOME_STREAM_MAXLEN", 1000)))
         ledger = self._ledger_available()
         calib["fold_keys"] = {
             "real": engine.seed_fold_keys(real_rows, "real", window),
             "shadow": engine.seed_fold_keys(shadow_rows, "shadow", window),
         }
+        # The seed above keeps the newest rows by ENTRY time, but a stream is read in
+        # RESOLVE order: a trade that resolved late has an old entry time, so its key can
+        # fall outside the seed and the fold would count it a second time. Also remember
+        # the keys of every row the streams still retain.
+        for _kind, _skey in (("real", RedisKeyPrefix.OUTCOME_LOG_STREAM),
+                             ("shadow", RedisKeyPrefix.SHADOW_LOG_STREAM)):
+            try:
+                _kept = self._parse_rows(await self._read_stream(_skey, window))
+            except Exception as _e:
+                logging.getLogger("macd_bot").warning(f"fold-key seed from {_kind} stream failed: {_e}")
+                _kept = []
+            _extra = [k for k in (engine.calibration_event_key(r, _kind) for r in _kept) if k]
+            calib["fold_keys"][_kind] = list(dict.fromkeys(calib["fold_keys"][_kind] + _extra))[-window:]
+
         healths = await asyncio.gather(
             self._stream_health("real", RedisKeyPrefix.OUTCOME_LOG_STREAM),
             self._stream_health("shadow", RedisKeyPrefix.SHADOW_LOG_STREAM),
@@ -531,7 +546,8 @@ class BrainCore:
         _read_results = await asyncio.gather(*(_read_stream(k, key) for k, key in _streams))
         _parsed: Dict[str, List[Dict[str, Any]]] = {"real": [], "shadow": []}
         _backlog: List[str] = []
-        key_window = int(getattr(cfg, "CALIBRATION_FOLD_KEY_WINDOW", 2000))
+        key_window = max(int(getattr(cfg, "CALIBRATION_FOLD_KEY_WINDOW", 2000)),
+                         2 * int(getattr(cfg, "OUTCOME_STREAM_MAXLEN", 1000)))
         fold_keys = dict(calib.get("fold_keys") or {})
         skipped_dups = 0
         for (kind, key), entries in zip(_streams, _read_results):
@@ -1790,6 +1806,7 @@ class BrainCore:
 
             last_consumed = watermark
             consumed: List[str] = []
+            _alarmed = False
             for r in rows_sorted:
                 last_consumed = max(last_consumed, r.get("entry_ts", 0))
                 consumed.append(_rid(r))
@@ -1797,7 +1814,8 @@ class BrainCore:
                 # accumulates on losses (x < mu), so bonus-weighting wins
                 # cannot change decay detection — keep raw win/loss here.
                 drifted = det.update(r["win"])
-                if drifted:
+                if drifted and not _alarmed:
+                    _alarmed = True
                     drift_alerts.append({
                         "type": "cusum_drift",
                         "severity": "high",
@@ -1813,7 +1831,6 @@ class BrainCore:
                             "Manual review required."
                         ),
                     })
-                    break
             _st = det.to_dict()
             # Keep only ids still inside the analysis window, plus what was
             # consumed just now, so the list stays bounded.
@@ -1882,7 +1899,7 @@ class BrainCore:
             for d in drift_alerts
         )
 
-    # ── Recommendations ─────────────────────────────────────────────────────
+    # ── Recommendations ─────────────────────��─────────────────���─────────────
     async def generate_recommendations(self) -> Dict[str, Any]:
         """Build the full recommendation set: per-alert verdicts, a confluence
         threshold suggestion, shadow-mode insight, and a machine-readable

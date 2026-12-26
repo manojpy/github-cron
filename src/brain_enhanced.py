@@ -730,7 +730,14 @@ class BrainEngineV2(BrainCore):
                         sampled = rng.betavariate(a, b)
                         scored.append((sampled, kind, item))
                     scored.sort(key=lambda t: -t[0])
+                    # Disables are the protective, risk-reducing action: they are kept first,
+                    # the random (Thompson) order only ranks everything else.
+                    scored = ([x for x in scored if x[1] == "disable"]
+                              + [x for x in scored if x[1] != "disable"])
                     keep = scored[:budget]
+                    if len(scored) > budget:
+                        logging.getLogger("macd_bot").info(
+                            f"plan cap ({budget}) dropped {[(k, str(i)[:60]) for _, k, i in scored[budget:]]}")
                     config_patches = [item for _, k, item in keep if k == "config"]
                     weight_adjustments = [item for _, k, item in keep if k == "weight"]
                     disable_alerts = [item for _, k, item in keep if k == "disable"]
