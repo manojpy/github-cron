@@ -2510,3 +2510,208 @@ def test_sr_channel_base_plus_live_window_equals_one_long_replay():
 
     assert full.chart and view(resumed.zones) == view(full.zones)
     assert view(resumed.chart) == view(full.chart)
+
+
+# ── SR Dynamic (LonesomeTheBlue 15m levels) ──────────────────────────────
+
+def _srd_series(spikes, n=420):
+    """Flat 15m candles 99..101 (open = close = 100) with single-candle wicks: {bar: price}."""
+    import numpy as np
+
+    o, c = np.full(n, 100.0), np.full(n, 100.0)
+    h, l = np.full(n, 101.0), np.full(n, 99.0)
+    for bar, price in spikes.items():
+        (h if price > 100 else l)[bar] = price
+    return o, h, l, c, (_SR_T0 + np.arange(n) * 900).astype(np.int64)
+
+
+def test_sr_dynamic_pivot_needs_ten_closed_candles_and_is_stored_once():
+    import sr_dynamic
+
+    params = sr_dynamic.Params()
+    candles = _srd_series({320: 110.0, 350: 90.0})
+    early = [a[:330] for a in candles]                        # 9 candles after bar 320
+    assert sr_dynamic.confirmed_pivots(*early, params) == []
+    pivots = sr_dynamic.confirmed_pivots(*candles, params)
+    assert [(p.value, p.is_high, p.bar) for p in pivots] == [(110.0, True, 330), (90.0, False, 360)]
+    assert pivots[0].confirmed_ts - pivots[0].origin_ts == 10 * 900
+    assert sr_dynamic.confirmed_pivots(*candles, params) == pivots
+
+
+def test_sr_dynamic_close_open_source_ignores_wicks():
+    import sr_dynamic
+
+    o, h, l, c, ts = _srd_series({320: 110.0})
+    c[360] = 104.0
+    params = sr_dynamic.Params(source=sr_dynamic.CLOSE_OPEN)
+    assert [p.value for p in sr_dynamic.confirmed_pivots(o, h, l, c, ts, params)] == [104.0]
+
+
+def test_sr_dynamic_one_value_per_candle_and_the_high_wins():
+    import sr_dynamic
+
+    o, h, l, c, ts = _srd_series({320: 110.0})
+    l[320] = 90.0
+    pivots = sr_dynamic.confirmed_pivots(o, h, l, c, ts, sr_dynamic.Params())
+    assert [(p.value, p.is_high) for p in pivots] == [(110.0, True)]
+
+
+def test_sr_dynamic_width_strength_rank_and_count():
+    import sr_dynamic
+
+    values = [110.0, 100.0, 90.0, 110.5, 100.4, 100.2, 80.0]          # newest first
+    got = sr_dynamic.select(values, 1.0, 5, 2)
+    assert [(c.hi, c.lo, c.strength) for c in got] == [(100.4, 100.0, 3), (110.5, 110.0, 2)]
+    assert got[0].members == (1, 4, 5)
+    assert [c.strength for c in sr_dynamic.select(values, 1.0, 1, 2)] == [3]
+    assert sr_dynamic.select(values, 1.0, 5, 4) == []
+    assert sr_dynamic.select([110.0, 90.0], 1.0, 5, 2) == []
+
+
+def test_sr_dynamic_selection_keeps_the_scripts_first_overlap_rule():
+    import sr_dynamic
+
+    # Seeds in order give 102-104, 100-102, 102-104: each tie replaces the level it overlaps.
+    got = sr_dynamic.select([104.0, 100.0, 102.0], 2.0, 5, 2)
+    assert [(c.hi, c.lo) for c in got] == [(104.0, 102.0)]
+
+
+def test_sr_dynamic_levels_appear_on_confirmation_and_keep_their_birth():
+    import sr_dynamic
+
+    params = sr_dynamic.Params()
+    candles = _srd_series({320: 110.0, 350: 110.5, 380: 90.0, 400: 110.2})
+    snaps = sr_dynamic.replay(*candles, params)
+    assert sr_dynamic.levels_at(snaps, 359) == ()
+    first = sr_dynamic.levels_at(snaps, 360)
+    assert [(x.hi, x.lo, x.mid, x.strength) for x in first] == [(110.5, 110.0, 110.3, 2)]
+    last = sr_dynamic.levels_at(snaps, 419)
+    assert [(x.strength, len(x.pivot_ts)) for x in last] == [(3, 3)]
+    assert last[0].born_ts == first[0].born_ts < last[0].updated_ts
+    # A later candle never rewrites what earlier candles produced.
+    assert sr_dynamic.replay(*[a[:400] for a in candles], params) == [s for s in snaps if s.bar < 400]
+
+
+def test_sr_dynamic_only_the_newest_pivots_are_kept():
+    import sr_dynamic
+
+    candles = _srd_series({320: 110.0, 350: 110.5, 380: 90.0, 400: 110.2})
+    snaps = sr_dynamic.replay(*candles, sr_dynamic.Params(max_pivots=2))
+    assert sr_dynamic.levels_at(snaps, 419) == ()              # only 110.2 and 90 remain
+
+
+def test_sr_dynamic_bad_or_short_history_gives_no_levels():
+    import numpy as np
+    import sr_dynamic
+
+    params = sr_dynamic.Params()
+    short = _srd_series({100: 110.0, 130: 110.5}, n=200)       # under 300 candles
+    assert all(s.levels == () for s in sr_dynamic.replay(*short, params))
+    o, h, l, c, ts = _srd_series({320: 110.0})
+    h[5] = np.nan
+    assert sr_dynamic.replay(o, h, l, c, ts, params) == []
+    assert sr_dynamic.replay(*_srd_series({}), params) == []
+
+
+def test_sr_dynamic_midpoint_rounds_to_the_inferred_tick():
+    import numpy as np
+    import sr_dynamic
+
+    assert sr_dynamic.infer_tick(np.array([0.0634, 0.063, 0.07])) == 0.0001
+    assert sr_dynamic.round_to_tick(0.06345, 0.0001) == 0.0635
+    assert sr_dynamic.round_to_tick(110.25, 0.1) == 110.3
+
+
+def _srd_events(tail, lows=None, highs=None, buy=True, sell=True, **params):
+    """One level (line 110.3, born on candle 360), then the closes in `tail` from candle 362.
+    `lows` / `highs` override a wick by its position in `tail`."""
+    import sr_dynamic
+
+    o, h, l, c, ts = _srd_series({320: 110.0, 350: 110.5}, n=362 + len(tail))
+    for k, close in enumerate(tail):
+        bar = 362 + k
+        o[bar] = c[bar] = close
+        h[bar] = (highs or {}).get(k, close + 1.0)
+        l[bar] = (lows or {}).get(k, close - 1.0)
+    hits = sr_dynamic.scan(o, h, l, c, ts, len(c) - 1, sr_dynamic.Params(**params),
+                           buy=buy, sell=sell)
+    return [(x.mode, x.side) for x in hits]
+
+
+def test_sr_dynamic_breakout_needs_one_candle_through_the_band():
+    assert _srd_events([100.0, 112.0]) == [("cross", "buy")]
+    assert _srd_events([112.0, 100.0]) == [("cross", "sell")]
+    assert _srd_events([100.0, 110.3, 112.0]) == []            # closed inside the band first
+    assert _srd_events([100.0, 112.0], buy=False) == []
+
+
+def test_sr_dynamic_zero_buffer_is_the_bare_line():
+    assert _srd_events([110.2, 110.4], buffer_atr=0.0) == [("cross", "buy")]
+    assert _srd_events([110.2, 110.4]) == []
+
+
+def test_sr_dynamic_retest_after_a_breakout():
+    assert ("retest", "buy") in _srd_events([100.0, 112.0, 112.0], lows={2: 110.5})
+    assert ("retest", "buy") in _srd_events([100.0, 112.0, 112.0], lows={2: 109.0})   # wick past line
+    assert _srd_events([100.0, 112.0, 113.0], lows={2: 111.5}) == []                  # no touch
+    assert ("retest", "sell") in _srd_events([112.0, 100.0, 100.0], highs={2: 110.0})
+
+
+def test_sr_dynamic_close_past_the_line_voids_until_a_new_break():
+    assert _srd_events([100.0, 112.0, 110.0, 112.0], lows={3: 110.5}) == []
+    renewed = _srd_events([100.0, 112.0, 100.0, 112.0, 112.0], lows={4: 110.5})
+    assert ("retest", "buy") in renewed
+
+
+def test_sr_dynamic_retest_expires_after_the_loopback():
+    tail = [100.0, 112.0, 112.0, 112.0, 112.0]
+    assert ("retest", "buy") in _srd_events(tail, lows={4: 110.5})
+    assert ("retest", "buy") not in _srd_events(tail, lows={4: 110.5}, loopback=2)
+
+
+def test_sr_dynamic_bounce_off_an_intact_level():
+    assert ("bounce", "sell") in _srd_events([100.0, 100.0], highs={1: 110.0})
+    assert ("retest", "sell") not in _srd_events([100.0, 100.0], highs={1: 110.0})
+    assert _srd_events([100.0, 110.6, 100.0], highs={2: 110.0}) == []   # closed past the line
+
+
+def test_sr_dynamic_keys_are_registered_and_defined():
+    import alert_registry
+    import alerts
+
+    keys = alert_registry.SR_DYNAMIC_KEYS
+    assert len(keys) == 6 and keys <= set(alerts.ALERT_KEYS) and keys == set(alerts._SRD_KEY_OF.values())
+    assert keys <= {d["key"] if isinstance(d, dict) else d.key for d in alerts.ALERT_DEFINITIONS}
+    assert not keys & alert_registry.SR_CHANNEL_KEYS
+    assert {alert_registry.alert_family_of(k) for k in keys} == {"SR Dynamic"}
+    assert alert_registry.registry_problems() == []
+
+
+def test_sr_dynamic_marks_stop_repeats_and_share_the_message_line():
+    from types import SimpleNamespace
+
+    import numpy as np
+    import alerts
+    import sr_channel
+
+    close = np.array([112.0, 112.0, 112.0])
+    data = SimpleNamespace(close=close, ts=(_SR_T0 + np.arange(3) * 900).astype(np.int64))
+    hit = sr_channel.Hit(sr_channel.RETEST, sr_channel.BUY, 109.7, 110.9, int(data.ts[0]), 2, "15m")
+    empty = {"SRD_MARKS_BUY": "", "SRD_MARKS_SELL": ""}
+
+    context = {"sr_channel_text": {"sr_channel_bounce_buy": "zone"}}
+    alerts._srd_apply(context, [hit], empty, data, 2)
+    assert context["sr_dynamic_retest_buy"] is True
+    line = alerts.sr_channel_message_line(context, "buy", ["sr_channel_bounce_buy", "sr_dynamic_retest_buy"])
+    assert line.startswith("zone\n") and "SRDYNAMIC RETEST" in line
+
+    changes = alerts._srd_mark_changes("BTCUSD", context, ["sr_dynamic_retest_buy"], int(data.ts[2]))
+    assert [c[0] for c in changes] == ["BTCUSD:SRD_MARKS_BUY"]
+    again = {}
+    alerts._srd_apply(again, [hit], {**empty, "SRD_MARKS_BUY": changes[0][1]}, data, 2)
+    assert "sr_dynamic_retest_buy" not in again
+
+    unread = {}
+    cross = sr_channel.Hit(sr_channel.CROSS, sr_channel.BUY, 109.7, 110.9, int(data.ts[2]), 2, "15m")
+    alerts._srd_apply(unread, [hit, cross], {"SRD_MARKS_BUY": None}, data, 2)
+    assert unread.get("sr_dynamic_breakout_buy") and "sr_dynamic_retest_buy" not in unread
