@@ -1806,7 +1806,6 @@ class BrainCore:
 
             last_consumed = watermark
             consumed: List[str] = []
-            _alarmed = False
             for r in rows_sorted:
                 last_consumed = max(last_consumed, r.get("entry_ts", 0))
                 consumed.append(_rid(r))
@@ -1814,8 +1813,7 @@ class BrainCore:
                 # accumulates on losses (x < mu), so bonus-weighting wins
                 # cannot change decay detection — keep raw win/loss here.
                 drifted = det.update(r["win"])
-                if drifted and not _alarmed:
-                    _alarmed = True
+                if drifted:
                     drift_alerts.append({
                         "type": "cusum_drift",
                         "severity": "high",
@@ -1831,6 +1829,7 @@ class BrainCore:
                             "Manual review required."
                         ),
                     })
+                    break
             _st = det.to_dict()
             # Keep only ids still inside the analysis window, plus what was
             # consumed just now, so the list stays bounded.
@@ -1899,7 +1898,7 @@ class BrainCore:
             for d in drift_alerts
         )
 
-    # ── Recommendations ──────────────────────────────────────────────────
+    # ── Recommendations ─────────────────────────────────────────────────────
     async def generate_recommendations(self) -> Dict[str, Any]:
         """Build the full recommendation set: per-alert verdicts, a confluence
         threshold suggestion, shadow-mode insight, and a machine-readable
