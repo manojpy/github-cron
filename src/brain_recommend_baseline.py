@@ -941,11 +941,13 @@ async def build_baseline_recommendations(self) -> Dict[str, Any]:
                 )
                 continue
 
-            if pair_wf.get("passed") is False:
+            if pair_wf.get("passed") is not True:
+                _ho = (f"{pair_wf['holdout_wr']:.0%} holdout WR on n={len(pair_rows)}"
+                       if pair_wf.get("holdout_wr") is not None
+                       else f"holdout too thin: {pair_wf.get('holdout_n_at_threshold', 0)} trades at the threshold")
                 pair_threshold_lines.append(
                     f"  • {pair}: suggested {suggested:.1f} (was {current:.1f}) — "
-                    f"NOT applied, failed walk-forward "
-                    f"({pair_wf['holdout_wr']:.0%} holdout WR on n={len(pair_rows)})"
+                    f"NOT applied, walk-forward not confirmed ({_ho})"
                 )
                 continue
             _hist_ok, history = await self.sdb.load_threshold_history_checked(key_suffix=pair)

@@ -991,6 +991,8 @@ def _confidence_breakdown(F: Dict[str, Any], cfg) -> List[Tuple[str, str, str]]:
         data_tier = "🔴 NOT READY"
     elif rank == 1:
         data_tier = "🟡 MEDIUM"
+    elif rank == 2:
+        data_tier = "🟡 MEDIUM"      # 30-59 trades is not HIGH (the audit label calls it LOW)
     else:
         data_tier = "🟢 HIGH"
     rows.append(("DATA", data_tier, f"{F['n']} trades, {_fmt_days(F['days'])}"))
@@ -2223,7 +2225,9 @@ def _brief_pieces(F: Dict[str, Any], cfg, stamp: str, elliott_rows: Optional[Seq
     tp_share = (cnt.get("target", 0) / known) if known else None
     be_now = _breakeven_hit_rate(stop_pct, tgt_pct, cost)
     if tp_share is not None:
-        rows.append((f"Reached +{tgt_pct:g}%", f"{tp_share:.0%}  (need {be_now:.0%})"))
+        _dec = cnt.get("target", 0) + cnt.get("stop", 0)
+        _of_dec = f"{cnt.get('target', 0) / _dec:.0%} of decided, " if _dec else ""
+        rows.append((f"Reached +{tgt_pct:g}%", f"{tp_share:.0%}  ({_of_dec}need {be_now:.0%})"))
         rows.append((f"Stopped at -{stop_pct:g}%", f"{cnt.get('stop', 0) / known:.0%}"))
         rows.append((f"Neither in {hours:g}h", f"{cnt.get('neither', 0) / known:.0%}"))
     if F.get("dd") is not None:
