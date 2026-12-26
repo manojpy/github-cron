@@ -1,7 +1,7 @@
 """sr_dynamic - 15m Support / Resistance levels of "Support Resistance - Dynamic v2"
 (LonesomeTheBlue, Pine v5), independent of the 1H/4H zones in sr_channel.py.
 
-Pure computation: no Redis, no Telegram, no files. Nothing calls scan() from the bot yet.
+Pure computation: no Redis, no Telegram, no files. alerts.py does the wiring.
 
 As in the script: when a pivot high or low is confirmed (`period` candles after it), its value
 joins the newest `max_pivots` (only the high when both confirm on one candle) and the levels are
