@@ -206,6 +206,7 @@ jobs:
                 "/app/src/elliott_tracker.py"
                 "/app/src/ema21_alerts.py"
                 "/app/src/sr_channel.py"
+                "/app/src/sr_dynamic.py"
                 "/app/src/plan_replay.py"
                 "/app/src/redis_audit.py"              
                 "/app/src/cleanup_outcomes.py"
