@@ -2621,10 +2621,13 @@ def test_sr_dynamic_midpoint_rounds_to_the_inferred_tick():
     assert sr_dynamic.round_to_tick(0.06345, 0.0001) == 0.0635
     assert sr_dynamic.round_to_tick(110.25, 0.1) == 110.3
 
-
 def _srd_events(tail, lows=None, highs=None, buy=True, sell=True, **params):
     """One level (line 110.3, born on candle 360), then the closes in `tail` from candle 362.
-    `lows` / `highs` override a wick by its position in `tail`."""
+    `lows` / `highs` override a wick by its position in `tail`.
+
+    Proximity filters default off here so event tests stay independent of ATR scale.
+    Pass max_event_atr / max_per_side explicitly when testing those filters.
+    """
     import sr_dynamic
 
     o, h, l, c, ts = _srd_series({320: 110.0, 350: 110.5}, n=362 + len(tail))
@@ -2633,10 +2636,12 @@ def _srd_events(tail, lows=None, highs=None, buy=True, sell=True, **params):
         o[bar] = c[bar] = close
         h[bar] = (highs or {}).get(k, close + 1.0)
         l[bar] = (lows or {}).get(k, close - 1.0)
+    # Event-logic tests: do not drop the only level for being "far" on a synthetic ATR.
+    params.setdefault("max_event_atr", 0.0)
+    params.setdefault("max_per_side", 0)
     hits = sr_dynamic.scan(o, h, l, c, ts, len(c) - 1, sr_dynamic.Params(**params),
                            buy=buy, sell=sell)
     return [(x.mode, x.side) for x in hits]
-
 
 def test_sr_dynamic_breakout_needs_one_candle_through_the_band():
     assert _srd_events([100.0, 112.0]) == [("cross", "buy")]
@@ -2674,6 +2679,32 @@ def test_sr_dynamic_bounce_off_an_intact_level():
     assert ("retest", "sell") not in _srd_events([100.0, 100.0], highs={1: 110.0})
     assert _srd_events([100.0, 110.6, 100.0], highs={2: 110.0}) == []   # closed past the line
 
+def test_sr_dynamic_proximity_filter_drops_far_levels():
+    # Same setup as the bounce test: close at 100, level mid ~110.3.
+    # With a tight ATR budget the level is "far" and must not alert.
+    assert _srd_events([100.0, 100.0], highs={1: 110.0},
+                       max_event_atr=0.5, max_per_side=2) == []
+    # Filter off → bounce still works (helper defaults, or explicit).
+    assert ("bounce", "sell") in _srd_events(
+        [100.0, 100.0], highs={1: 110.0}, max_event_atr=0.0, max_per_side=0)
+
+
+def test_sr_dynamic_max_per_side_keeps_nearest_only():
+    import numpy as np
+    import sr_dynamic
+
+    # Two resistance mids above close; only the nearer one may alert when max_per_side=1.
+    levels = (
+        sr_dynamic.Level(111.0, 109.0, 110.0, 3, (), 0, 0, 110.5, 109.5),
+        sr_dynamic.Level(121.0, 119.0, 120.0, 2, (), 0, 0, 120.5, 119.5),
+    )
+    near = sr_dynamic._near_levels(levels, close=100.0, atr=5.0,
+                                   params=sr_dynamic.Params(max_event_atr=0.0, max_per_side=1))
+    assert [x.mid for x in near] == [110.0]
+    both = sr_dynamic._near_levels(levels, close=100.0, atr=5.0,
+                                   params=sr_dynamic.Params(max_event_atr=0.0, max_per_side=0))
+    assert sorted(x.mid for x in both) == [110.0, 120.0]
+
 
 def test_sr_dynamic_keys_are_registered_and_defined():
     import alert_registry
@@ -2685,7 +2716,6 @@ def test_sr_dynamic_keys_are_registered_and_defined():
     assert not keys & alert_registry.SR_CHANNEL_KEYS
     assert {alert_registry.alert_family_of(k) for k in keys} == {"SR Dynamic"}
     assert alert_registry.registry_problems() == []
-
 
 def test_sr_dynamic_marks_stop_repeats_and_share_the_message_line():
     from types import SimpleNamespace
