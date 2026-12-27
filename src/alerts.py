@@ -516,6 +516,8 @@ def _srd_params() -> sr_dynamic.Params:
         max_levels=int(cfg.SR_DYNAMIC_MAX_LEVELS), min_strength=int(cfg.SR_DYNAMIC_MIN_STRENGTH),
         buffer_atr=float(cfg.SR_DYNAMIC_BUFFER_ATR), loopback=int(cfg.SR_DYNAMIC_LOOPBACK),
         touch_pct=float(cfg.SR_DYNAMIC_TOUCH_PCT),
+        max_event_atr=float(cfg.SR_DYNAMIC_MAX_EVENT_ATR),
+        max_per_side=int(cfg.SR_DYNAMIC_MAX_PER_SIDE),
     )
 
 def _srd_mark_params() -> sr_channel.Params:

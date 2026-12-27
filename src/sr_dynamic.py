@@ -55,7 +55,9 @@ class Params:
     atr_len: int = 14
     loopback: int = 290               # how long after a breakout it can still be retested
     touch_pct: float = 0.0            # how far (%) short of the band a wick still counts
-
+    # Event filters (bot-only; Pine alerts on every selected midline)
+    max_event_atr: float = 3.0        # ignore a level whose mid is farther than this x 15m ATR from close; 0 = off
+    max_per_side: int = 2             # at most this many nearest levels per side may alert; 0 = all
 
 @dataclass(frozen=True)
 class Pivot:
@@ -280,14 +282,42 @@ def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndar
         out += _events(levels, tfs, h, l, c, ts, i, params, buy, sell)
     return out
 
+def _near_levels(levels: Sequence[Level], close: float, atr: float,
+                 params: Params) -> List[Level]:
+    """Levels allowed to raise events: within max_event_atr of close, then nearest max_per_side
+    above and below. Empty atr / zero limits keep every level (Pine behaviour)."""
+    if not levels:
+        return []
+    scored = sorted(levels, key=lambda x: abs(x.mid - close))
+    if params.max_event_atr > 0 and np.isfinite(atr) and atr > 0:
+        reach = atr * params.max_event_atr
+        scored = [x for x in scored if abs(x.mid - close) <= reach]
+    if params.max_per_side <= 0:
+        return scored
+    above: List[Level] = []
+    below: List[Level] = []
+    for x in scored:
+        if x.mid >= close:
+            if len(above) < params.max_per_side:
+                above.append(x)
+        else:
+            if len(below) < params.max_per_side:
+                below.append(x)
+        if len(above) >= params.max_per_side and len(below) >= params.max_per_side:
+            break
+    return above + below
+
 
 def _events(levels: Sequence[Level], tfs: str, h: np.ndarray, l: np.ndarray, c: np.ndarray,
             ts: np.ndarray, i: int, params: Params, buy: bool, sell: bool) -> List[Hit]:
     """The events of closed candle `i` against one set of levels (15m closes, whatever the
-    timeframe the levels come from)."""
+    timeframe the levels come from). Far levels are dropped before event checks so alerts
+    stay near price (unlike the Pine script, which watches every selected midline)."""
     now, now_ts = float(c[i]), int(ts[i])
     high, low = float(h[i]), float(l[i])
     tol = params.touch_pct / 100.0
+    atr = float(atr_rma(h, l, c, params.atr_len)[i])
+    levels = _near_levels(levels, now, atr, params)
     out: List[Hit] = []
     for side, want in ((BUY, buy), (SELL, sell)):
         if not want:
