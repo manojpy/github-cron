@@ -54,9 +54,10 @@ from indicators import (
     calculate_cirrus_cloud_numpy, calculate_dynamic_flow_ribbon_numpy,
     calculate_vwap_numpy, ema_loop_pine,
 )
-
-__all__ = ["Setup", "Ema21Signal", "LineSpec", "LINES", "evaluate_side", "detect_signals", "enabled_lines", "KEYS"]
-
+__all__ = [
+    "Setup", "Ema21Signal", "LineSpec", "LINES",
+    "evaluate_side", "evaluate_cross", "detect_signals", "enabled_lines", "KEYS",
+]
 INTERVAL_MIN = 15
 INTERVAL_SEC = INTERVAL_MIN * 60
 
@@ -76,19 +77,19 @@ def contiguous_start(ts: np.ndarray, end: int, max_bars: int,
 # (qualification, reversal-pattern name, wick ratio) of a breakout candle; None = does not qualify
 QualFn = Callable[[int], Optional[Tuple[str, str, float]]]
 
-
 @dataclass(frozen=True)
 class LineSpec:
     name: str                    # internal name
     label: str                   # words used in the alert text
     keys: Dict[str, str]         # side -> alert key (registered in alert_registry)
+    mode: str = "retest"         # "retest" (crossover -> retest -> breakout) | "cross" (crossover/crossunder only)
 
 
 LINES: Dict[str, LineSpec] = {
-    "ema21": LineSpec("ema21", "21 EMA", {"buy": "ema21_retest_buy", "sell": "ema21_retest_sell"}),
-    "vwap": LineSpec("vwap", "VWAP", {"buy": "vwap_retest_buy", "sell": "vwap_retest_sell"}),
-    "flow": LineSpec("flow", "Dynamic Flow", {"buy": "flow_retest_buy", "sell": "flow_retest_sell"}),
-    "cirrus": LineSpec("cirrus", "Cirrus", {"buy": "cirrus_retest_buy", "sell": "cirrus_retest_sell"}),
+    "ema21": LineSpec("ema21", "21 EMA", {"buy": "ema21_retest_buy", "sell": "ema21_retest_sell"}, mode="retest"),
+    "vwap": LineSpec("vwap", "VWAP", {"buy": "vwap_retest_buy", "sell": "vwap_retest_sell"}, mode="cross"),
+    "flow": LineSpec("flow", "Dynamic Flow", {"buy": "flow_retest_buy", "sell": "flow_retest_sell"}, mode="cross"),
+    "cirrus": LineSpec("cirrus", "Cirrus", {"buy": "cirrus_retest_buy", "sell": "cirrus_retest_sell"}, mode="cross"),
 }
 KEYS = LINES["ema21"].keys
 
@@ -203,6 +204,32 @@ def evaluate_side(side: str, o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.
     if cur is not None:
         out.append(cur)
     return out
+
+
+def evaluate_cross(side: str, o: np.ndarray, c: np.ndarray, line: np.ndarray,
+                   idx: int, cross_ok: Optional[np.ndarray] = None) -> Optional[Setup]:
+    """Pure crossover / crossunder check on a single closed candle `idx` (requires idx >= 1).
+
+    Fires ONLY when candle `idx` itself crosses the line in the required candle colour
+    (and optional indicator colour `cross_ok`):
+      * BUY  (crossover):  c[idx] > o[idx] (green) and c[idx] > line[idx] and c[idx - 1] <= line[idx - 1]
+      * SELL (crossunder): c[idx] < o[idx] (red)   and c[idx] < line[idx] and c[idx - 1] >= line[idx - 1]
+    No retest or breakout follow-up candles are evaluated."""
+    if idx < 1 or idx >= len(c):
+        return None
+    if not (bool(np.isfinite(line[idx])) and bool(np.isfinite(line[idx - 1]))):
+        return None
+    if side == "buy":
+        crossed = bool(c[idx] > line[idx] and c[idx - 1] <= line[idx - 1])
+        colour_ok = bool(c[idx] > o[idx])
+    else:
+        crossed = bool(c[idx] < line[idx] and c[idx - 1] >= line[idx - 1])
+        colour_ok = bool(c[idx] < o[idx])
+    if not (crossed and colour_ok):
+        return None
+    if cross_ok is not None and not bool(cross_ok[idx]):
+        return None
+    return Setup(side=side, cross=idx, outcome="breakout", end=idx, break_by="close")
 
 
 @dataclass
@@ -370,6 +397,29 @@ def detect_signals(pair: str, pd_15m: Any, pd_5m: Any, i: int,
             buy = side == "buy"
             line_arr = buy_line if buy else sell_line
             cross_ok = ok_buy if buy else ok_sell
+
+            if spec.mode == "cross":
+                s = evaluate_cross(side, o, c, line_arr, last, cross_ok)
+                if s is None:
+                    continue
+                ok_g, _why, gate_detail = passes_legacy_common_wick(pair, side, pd_15m, i)
+                if not ok_g:
+                    continue
+                ratio = wick_ratio(float(o[last]), float(h[last]), float(l[last]), float(c[last]), side)
+                line_val = float(line_arr[last])
+                out.append(Ema21Signal(
+                    pair=pair, side=side, key=spec.keys[side], ts=int(ts[last]), price=float(c[last]),
+                    cross_ts=int(ts[last]), retest_ts=0, level=line_val,
+                    break_by=s.break_by, qual="", pattern="",
+                    wick_ratio=float(ratio) if ratio is not None else float("nan"),
+                    candles_cross_to_retest=0, candles_retest_to_break=0,
+                    ema_cross=line_val, ema_retest=float("nan"),
+                    ema_break=line_val,
+                    cross_close=float(c[last]), retest_close=float("nan"),
+                    retest_extreme=float("nan"),
+                    break_extreme=float(h[last] if buy else l[last]),
+                    line=name, gate=gate_detail))
+                continue
 
             def break_fn(k: int, _buy: bool = buy, _side: str = side) -> Optional[Tuple[str, str, float]]:
                 ratio = wick_ratio(float(o[k]), float(h[k]), float(l[k]), float(c[k]), _side)

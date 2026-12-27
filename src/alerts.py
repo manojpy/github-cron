@@ -390,9 +390,14 @@ def _setup_line_from_names(names: List[str]) -> str:
     return f"{names[0]}, {names[1]}(+{len(names) - 2})"
 
 def _retest_alert_text(s: "Ema21Signal") -> str:
-    """The one detail line of a line-retest alert: crossover -> retest -> breakout."""
+    """The one detail line of a line alert: crossover/crossunder or crossover → retest → breakout."""
     def hm(ts: int) -> str:
         return format_ist_time(int(ts), "%H:%M IST")
+    if s.spec.mode == "cross":
+        move = "crossover" if s.side == "buy" else "crossunder"
+        direction = "above" if s.side == "buy" else "below"
+        return (f"{s.spec.label}: {move} {hm(s.cross_ts)} "
+                f"({direction} {_format_price(s.ema_cross)}, close {_format_price(s.cross_close)})")
     wick = "n/a" if not np.isfinite(s.wick_ratio) else f"{s.wick_ratio * 100:.0f}%"
     which = "upper wick" if s.side == "buy" else "lower wick"
     if s.qual == "both":
@@ -1222,12 +1227,12 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"sr_dynamic_breakdown_sell","title":"📏🔴 SR Dynamic Breakdown SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_dynamic_breakdown_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_channel_text") or {}).get("sr_dynamic_breakdown_sell",""),"requires":[]},
     {"key":"ema21_retest_buy","title":"📈🟢 21 EMA Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_buy",""),"requires":[]},
     {"key":"ema21_retest_sell","title":"📈🔴 21 EMA Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_sell",""),"requires":[]},
-    {"key":"vwap_retest_buy","title":"〰️🟢 VWAP Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_buy",""),"requires":[]},
-    {"key":"vwap_retest_sell","title":"〰️🔴 VWAP Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_sell",""),"requires":[]},
-    {"key":"flow_retest_buy","title":"🌊🟢 Dynamic Flow Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("flow_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("flow_retest_buy",""),"requires":[]},
-    {"key":"flow_retest_sell","title":"🌊🔴 Dynamic Flow Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("flow_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("flow_retest_sell",""),"requires":[]},
-    {"key":"cirrus_retest_buy","title":"☁️🟢 Cirrus Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("cirrus_retest_buy",""),"requires":[]},
-    {"key":"cirrus_retest_sell","title":"☁️🔴 Cirrus Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("cirrus_retest_sell",""),"requires":[]},
+    {"key":"vwap_retest_buy","title":"〰️🟢 VWAP Crossover BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_buy",""),"requires":[]},
+    {"key":"vwap_retest_sell","title":"〰️🔴 VWAP Crossunder SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_sell",""),"requires":[]},
+    {"key":"flow_retest_buy","title":"🌊🟢 Dynamic Flow Crossover BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("flow_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("flow_retest_buy",""),"requires":[]},
+    {"key":"flow_retest_sell","title":"🌊🔴 Dynamic Flow Crossunder SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("flow_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("flow_retest_sell",""),"requires":[]},
+    {"key":"cirrus_retest_buy","title":"☁️🟢 Cirrus Crossover BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("cirrus_retest_buy",""),"requires":[]},
+    {"key":"cirrus_retest_sell","title":"☁️🔴 Cirrus Crossunder SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("cirrus_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("cirrus_retest_sell",""),"requires":[]},
     {"key":"hidden_div_buy","title":"🔥🟢 Hidden Divergence BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("hidden_div_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('hidden_div_reason') or 'Hidden divergence: trigger candle high broken'}","requires":[]},
     {"key":"hidden_div_sell","title":"🔥🔴 Hidden Divergence SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("hidden_div_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('hidden_div_reason') or 'Hidden divergence: trigger candle low broken'}","requires":[]},
 ]
