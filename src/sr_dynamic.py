@@ -162,8 +162,7 @@ def select(values: Sequence[float], width: float, max_levels: int,
     for seed in range(len(values)):
         new = _cluster(values, seed, width)
         keep = True
-        for i in range(len(out) - 1, -1, -1):                   # check_sr(): weakest first, first overlap only
-            old = out[i]
+        for i, old in enumerate(out):                           # check_sr(): first overlap only
             if new.lo <= old.hi <= new.hi or new.lo <= old.lo <= new.hi:
                 if new.strength >= old.strength:
                     del out[i]
