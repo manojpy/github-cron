@@ -23,6 +23,7 @@ from threshold_stats import (
     _flatten_row_features,
     _prob_edge_broken,
     _prob_ev_negative,
+    bootstrap_ev_ci,
     _sigmoid,
     brier_score_and_calibration,
     ev_and_kelly_for,
@@ -118,6 +119,7 @@ def _admits_shadow(r: Row, policy: Dict[str, Any], current: Dict[str, Any]) -> b
     if _rctx.get("cooldown_active") or _rctx.get("recorded_active"):
         return False
     relax = set(policy.get("relax_gates") or [])
+    whole_gate = "confluence_gate" in relax
     for field in ("min_conf_pct", "min_abs_score"):
         new, cur = policy.get(field), current.get(field)
         if new is not None and cur is not None and float(new) < float(cur):
@@ -127,6 +129,13 @@ def _admits_shadow(r: Row, policy: Dict[str, Any], current: Dict[str, Any]) -> b
     only = policy.get("relax_alert_keys")
     if only and r.get("alert_key") not in only:
         return False
+    if _row_reason(r) == "confluence_gate" and not whole_gate:
+        # Only some confluence floors were lowered. A row the confluence gate
+        # blocked must still clear the floors that were NOT lowered.
+        policy = dict(policy)
+        for field in ("min_conf_pct", "min_abs_score"):
+            if policy.get(field) is None and current.get(field) is not None:
+                policy[field] = current[field]
     return _passes_policy(r, policy, current, False)
 
 def _path_stats(pnls: List[float]) -> Dict[str, Any]:
@@ -263,18 +272,24 @@ def replay_plan_actions(real_rows: List[Row], shadow_rows: List[Row], plan_data:
         out[f"{kind}:{target}"] = res
     return out
 
+def _regime_value(r: Row, field: str) -> Any:
+    """The row's regime value: from `context` when it is there, else the
+    top-level field (stored shadow rows often have no context)."""
+    v = (r.get("context") or {}).get(field)
+    return v if v is not None else r.get(field)
+
 def regime_profile_optimizer(rows: List[Row], regime_field: str = "adx_val", n_regimes: int = 3, min_sample: int = 25, target_winrate: float = 0.55) -> Dict[str, Any]:
-    valid = [r for r in rows if r.get("context") and r["context"].get(regime_field) is not None]
+    valid = [r for r in rows if _regime_value(r, regime_field) is not None]
     if len(valid) < min_sample * n_regimes:
         return {"valid": False, "error": "insufficient_data"}
 
-    values = sorted(r["context"][regime_field] for r in valid)
+    values = sorted(_regime_value(r, regime_field) for r in valid)
     cuts = [values[int(len(values) * i / n_regimes)] for i in range(1, n_regimes)]
 
     regimes: List[Dict[str, Any]] = []
     prev = float("-inf")
     for i, cut in enumerate(cuts + [float("inf")]):
-        chunk = [r for r in valid if prev <= r["context"][regime_field] < cut]
+        chunk = [r for r in valid if prev <= _regime_value(r, regime_field) < cut]
         prev = cut
         if len(chunk) < min_sample:
             continue
@@ -283,8 +298,8 @@ def regime_profile_optimizer(rows: List[Row], regime_field: str = "adx_val", n_r
             regimes.append({
                 "regime_id": i,
                 "range": (
-                    round(min(r["context"][regime_field] for r in chunk), 2),
-                    round(max(r["context"][regime_field] for r in chunk), 2),
+                    round(min(_regime_value(r, regime_field) for r in chunk), 2),
+                    round(max(_regime_value(r, regime_field) for r in chunk), 2),
                 ),
                 "n": len(chunk),
                 "recommended_threshold": rec["recommended"],
@@ -823,17 +838,18 @@ def repair_shop_diagnosis(rows: List[Row], drift_alerts: List[Dict[str, Any]], c
     # ── 6. EV / Kelly check ──
     net_ev, half_kelly, _ = ev_and_kelly_for(rows)
     p_ev_negative = _prob_ev_negative(rows)
-    # The bootstrap behind _prob_ev_negative needs n>=60; below that it always
-    # returns 0.5 (neutral) and this check would never fire. Fall back to the
-    # point estimate for that window so an early bad EV isn't silently missed.
-    bootstrap_ready = n >= 60
+    # The bootstrap behind _prob_ev_negative needs n>=60 rows AND at least 5
+    # separate time blocks; otherwise it always returns 0.5 (neutral) and this
+    # check would never fire. Fall back to the point estimate in that case so
+    # an early bad EV isn't silently missed.
+    bootstrap_ready = bool(bootstrap_ev_ci(rows, n_sims=20).get("valid"))
     ev_triggered = (p_ev_negative > 0.80) if bootstrap_ready else (net_ev <= 0)
     if ev_triggered:
         severity = "critical" if (bootstrap_ready and p_ev_negative > 0.95) else "high"
         diag_stat = (
             f"posterior P(true EV <= 0) = {p_ev_negative:.1%}."
             if bootstrap_ready else
-            "(n<60 — point estimate; too small for the posterior test)."
+            "(too few rows or time blocks for the posterior test — point estimate)."
         )
         repairs.append({
             "severity": severity,
@@ -849,7 +865,7 @@ def repair_shop_diagnosis(rows: List[Row], drift_alerts: List[Dict[str, Any]], c
                 "3) Consider widening OUTCOME_FAVORABLE_MOVE_PCT if TP is too tight."
             ),
             "expected_impact": "Positive EV is the minimum requirement for a viable strategy.",
-            "posterior": round(p_ev_negative, 4),
+            "posterior": round(p_ev_negative, 4) if bootstrap_ready else None,
             "scope": {"kind": "global"},
         })
 

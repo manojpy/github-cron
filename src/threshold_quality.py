@@ -457,7 +457,7 @@ def fill_reconciliation(rows: List[Row], assumed_fee_pct: float = 0.0006, assume
                 "assumed_slippage_per_side": assumed_slippage_pct,
                 "gap_bps": round((mean_slip - assumed_slippage_pct) * 10000, 2),
                 # two sides per round trip
-                "ev_overstated_pct_per_trade": round(2 * max(0.0, mean_slip - assumed_slippage_pct), 6),
+                "ev_overstated_pct_per_trade": round(200.0 * max(0.0, mean_slip - assumed_slippage_pct), 6),
                 "per_pair": pair_rows,
             }
             if fees:
@@ -499,7 +499,7 @@ def fill_reconciliation(rows: List[Row], assumed_fee_pct: float = 0.0006, assume
         "realized_slippage_per_side": round(implied_frac, 6),
         "assumed_slippage_per_side": assumed_slippage_pct,
         "gap_bps": round((implied_frac - assumed_slippage_pct) * 10000, 2),
-        "ev_overstated_pct_per_trade": round(2 * max(0.0, implied_frac - assumed_slippage_pct), 6),
+        "ev_overstated_pct_per_trade": round(200.0 * max(0.0, implied_frac - assumed_slippage_pct), 6),
         "per_pair": pair_rows_est,
         "note": "estimated from win-move shortfall; wire fill prices into the "
                 "outcome writer for the measured tier",
@@ -824,7 +824,7 @@ def future_edge_track_record(rows: List[Row], min_n: int = 20, z: float = 1.645)
                 "status": "predictive" if lo > 0 else "not_predictive"})
     return out
 
-_PREDICTION_FIELDS = ("ensemble_p", "market_state_p_win", "p_ev_positive")
+_PREDICTION_FIELDS = ("ensemble_p", "market_state_p_win")
 
 def prediction_track_record(rows: List[Row], min_n: int = 30, n_bins: int = 5, min_skill: float = 0.02, max_ece: float = 0.10) -> Dict[str, Any]:
     """Did the probabilities the Brain stated AT ALERT TIME match what happened?
@@ -1028,12 +1028,14 @@ def trade_quality_score(
 
     # ── Layer 3: Calibration ──
     cal_wr = None
+    cal_reason = None
     if calibration_curve:
         conf_pct = row.get("conf_pct", 50.0)
         ok, cal_wr, reason = calibration_gate_decision(
             calibration_curve, conf_pct,
             target_wr=target_wr, min_sample=calibration_min_sample, slack=calibration_slack,
         )
+        cal_reason = reason
 
         result["calibration"] = {
             "pass": ok, "calibrated_wr": cal_wr, "reason": reason,
@@ -1068,7 +1070,7 @@ def trade_quality_score(
         + 0.25 * max(0.0, min(1.0, (net_ev + 0.5) / 1.5))
         + 0.15 * evidence_factor
         + 0.10 * (0.5 if regime_ok else 0.0)
-        + 0.10 * (cal_wr if cal_wr is not None else 0.5)
+        + 0.10 * (cal_wr if (cal_wr is not None and cal_reason == "ok") else 0.5)
     )
 
     # ─Verdict ──
@@ -1145,9 +1147,6 @@ def trade_quality_score(
         if ens.get("valid"):
             result["ensemble_p"] = ens["ensemble_p"]
             result["ensemble_components"] = ens.get("components")
-
-            if ens["ensemble_p"] is not None:
-                result["p_ev_positive_ensemble"] = ens["ensemble_p"]
         apply_ensemble_gate(
             result,
             str(getattr(cfg, "ENSEMBLE_GATE_MODE", "shadow")),

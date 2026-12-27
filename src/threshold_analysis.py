@@ -157,12 +157,7 @@ def alert_family_analysis(rows: List[Row], min_sample: int = 20, shrinkage_k: fl
         wins = sum(1 for r in fam_rows if r.get("win"))
         wr = wins / n
         lo, hi, _ = wilson_ci(wins, n)
-        net_evs = [
-            float(r["net_pnl_pct"]) for r in fam_rows
-            if r.get("net_pnl_pct") is not None
-        ]
-        net_ev = (sum(net_evs) / len(net_evs)) if net_evs else 0.0
-
+        net_ev = ev_and_kelly_for(fam_rows)[0]
         by_pair: DefaultDict[str, List[Row]] = defaultdict(list)
         for r in fam_rows:
             by_pair[str(r.get("pair") or "unknown")].append(r)

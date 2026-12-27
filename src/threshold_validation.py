@@ -451,7 +451,7 @@ def _best_split(flags: List[int], min_side: int) -> Optional[Dict[str, Any]]:
     for i, f in enumerate(flags):
         pref[i + 1] = pref[i] + f
     best: Optional[Dict[str, Any]] = None
-    for i in range(min_side, n - min_side):
+    for i in range(min_side, n - min_side + 1):
         wl = pref[i]
         wr_ = pref[n] - pref[i]
         p = two_proportion_p_value(wl, i, wr_, n - i)

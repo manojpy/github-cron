@@ -375,6 +375,8 @@ def relabel_rows_by_net_pnl(rows: List[Row], total_cost_pct: float) -> int:
             r["win"] = new_win
             if not new_win:
                 r["win_weight"] = 0.0
+            else:
+                r["win_weight"] = 1.0
             changed += 1
     return changed
 
