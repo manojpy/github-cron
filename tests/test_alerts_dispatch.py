@@ -2703,8 +2703,7 @@ def test_sr_dynamic_marks_stop_repeats_and_share_the_message_line():
     alerts._srd_apply(context, [hit], empty, data, 2)
     assert context["sr_dynamic_retest_buy"] is True
     line = alerts.sr_channel_message_line(context, "buy", ["sr_channel_bounce_buy", "sr_dynamic_retest_buy"])
-    assert line.startswith("zone\n") and "SRDYNAMIC RETEST" in line
-
+    assert line.startswith("zone\n") and "📏 DYNAMIC RETEST" in line
     changes = alerts._srd_mark_changes("BTCUSD", context, ["sr_dynamic_retest_buy"], int(data.ts[2]))
     assert [c[0] for c in changes] == ["BTCUSD:SRD_MARKS_BUY"]
     again = {}
