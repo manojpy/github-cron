@@ -499,6 +499,8 @@ _SRD_KEY_OF: Dict[Tuple[str, str], str] = {
     (sr_channel.CROSS, sr_channel.BUY): "sr_dynamic_breakout_buy",
     (sr_channel.CROSS, sr_channel.SELL): "sr_dynamic_breakdown_sell",
 }
+# Order in which the timeframes of one SR Dynamic event are listed ("15m/1H").
+_SRD_TF_RANK: Dict[str, int] = {"15m": 0, "1H": 1, "4H": 2}
 # Both S/R families raise their flag on the event candle only and are de-duplicated by marks.
 _SR_EVENT_KEYS = SR_CHANNEL_KEYS | SR_DYNAMIC_KEYS
 
@@ -522,15 +524,18 @@ def _srd_mode_on(hit: sr_channel.Hit) -> bool:
         return bool(cfg.ENABLE_SR_DYNAMIC_RETEST)
     return bool(cfg.ENABLE_SR_DYNAMIC_BREAKOUT)
 
-def _srd_describe(hit: sr_channel.Hit) -> str:
+def _srd_describe(hit: sr_channel.Hit, tfs: Optional[str] = None) -> str:
+    """The alert line of one SR Dynamic event. `tfs` replaces the hit's own timeframe label
+    when one line stands for the same event on several timeframes ("15m/1H")."""
     buy = hit.side == sr_channel.BUY
+    tfs = tfs or hit.tfs
     if hit.mode == sr_channel.BOUNCE:
-        what = f"BOUNCE | {hit.tfs} {'Support' if buy else 'Resistance'}"
+        what = f"BOUNCE | {tfs} {'Support' if buy else 'Resistance'}"
     elif hit.mode == sr_channel.RETEST:
-        what = f"RETEST | {hit.tfs} {'Resistance→Support' if buy else 'Support→Resistance'}"
+        what = f"RETEST | {tfs} {'Resistance→Support' if buy else 'Support→Resistance'}"
     else:
-        what = f"BREAKOUT | {hit.tfs} Resistance" if buy else f"BREAKDOWN | {hit.tfs} Support"
-    return (f"📏 SRDYNAMIC {what} @ {_format_level_price(hit.mid)} "
+        what = f"BREAKOUT | {tfs} Resistance" if buy else f"BREAKDOWN | {tfs} Support"
+    return (f"📏 DYNAMIC {what} @ {_format_level_price(hit.mid)} "
             f"(band {_format_level_price(hit.lo)} – {_format_level_price(hit.hi)}, pivots {hit.strength})")
 
 def _srd_apply(context: Dict[str, Any], hits: List[sr_channel.Hit], raw: Dict[str, Optional[str]],
@@ -553,14 +558,18 @@ def _srd_apply(context: Dict[str, Any], hits: List[sr_channel.Hit], raw: Dict[st
             side_hits, marks[side], data_15m.close, data_15m.ts, i15, params,
             retest_on=bool(cfg.ENABLE_SR_DYNAMIC_RETEST), bounce_on=bool(cfg.ENABLE_SR_DYNAMIC_BOUNCE)))
     live = [h for h in live if _srd_mode_on(h)]
-    texts: Dict[str, List[str]] = {}
-    for h in sorted(live, key=lambda x: -x.strength):
-        texts.setdefault(_SRD_KEY_OF[(h.mode, h.side)], []).append(_srd_describe(h))
-    for key in texts:
+    # One line per alert key. The same event on several timeframes shares it: the level shown is
+    # the shortest timeframe's (then the strongest), the label lists every timeframe ("15m/1H").
+    by_key: Dict[str, List[sr_channel.Hit]] = {}
+    for h in live:
+        by_key.setdefault(_SRD_KEY_OF[(h.mode, h.side)], []).append(h)
+    texts: Dict[str, str] = {}
+    for key, group in by_key.items():
+        group.sort(key=lambda x: (_SRD_TF_RANK.get(x.tfs, len(_SRD_TF_RANK)), -x.strength))
+        texts[key] = _srd_describe(group[0], "/".join(dict.fromkeys(x.tfs for x in group)))
         context[key] = True
     # One text map for both families, so sr_channel_message_line() carries these lines too.
-    context["sr_channel_text"] = {**(context.get("sr_channel_text") or {}),
-                                  **{k: "\n".join(v) for k, v in texts.items()}}
+    context["sr_channel_text"] = {**(context.get("sr_channel_text") or {}), **texts}
     context["sr_dynamic_hits"] = live
     context["sr_dynamic_marks"] = marks
 
@@ -885,14 +894,15 @@ async def _record_counterfactual_block(sdb: "RedisStateStore", pair_name: str, a
 def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], setup_line: str, advice: PairAdvice, primary_emoji: Optional[str] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, short: bool = False, evidence_lines: Optional[List[str]] = None, cloud_line: Optional[str] = None) -> str:
     """Structured Telegram body (MarkdownV2-escaped) WITHOUT bias/datetime footer.
     short=True (alert ignored because a trade is already open) keeps only the header,
-    the setup line, the S/R level lines and the status line."""
+    the setup line, the S/R level lines and the status line.
+    An empty setup_line is left out."""
     side_word = "BUY" if direction.lower() == "buy" else "SELL"
     header_emoji = (primary_emoji or "").strip() or ("🟢" if side_word == "BUY" else "🔴")
     conv = f"{advice.conviction}%" if advice.conviction is not None else "n/a"
     if short:
         short_lines = [
             f"{header_emoji} {pair} — {side_word} | {_format_price(price)}{_fmt_score(score, total)}",
-            setup_line,
+            *([setup_line] if setup_line else []),
             # The level lines of the S/R engines stay: they say which level the alert is about.
             *[x for x in (pullback_line or "").split("\n") if x.startswith(("📏", "📐"))],
         ]
@@ -906,7 +916,7 @@ def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score
         *_warn,
         f"{header_emoji} {pair} — {side_word} | {_format_price(price)}{_fmt_score(score, total)}",
         f"🎯 Conviction {conv} | {advice.label}",
-        setup_line,
+        *([setup_line] if setup_line else []),
         *_extra,
         *([record_line, ""] if record_line else []),
         advice.brain_line,
@@ -1049,10 +1059,13 @@ def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int
                     (evidence_by_key or {}).get(s_keys[0]), s_keys[0], direction)
             except Exception as e:
                 logger_pair.debug(f"[{pair}] evidence block skipped: {e}")
+        # The S/R families are named by their own level line, so the header and the setup line
+        # leave them out; an alert made only of S/R events has no setup line.
+        non_sr = [it for it, k in zip(s_items, s_keys) if k not in _SR_EVENT_KEYS]
         body = build_rich_pair_msg(
             pair=pair, direction=direction, price=price, ts=ts, score=score, total=total,
-            setup_line=_combined_setup_line(s_items), advice=advice,
-            primary_emoji=_leading_emoji(s_items[0][0]),
+            setup_line=_combined_setup_line(non_sr) if non_sr else "", advice=advice,
+            primary_emoji=_leading_emoji(non_sr[0][0]) if non_sr else "",
             record_line=record_line,
             pullback_line=pullback_line,
             short=short,
