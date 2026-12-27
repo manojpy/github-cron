@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 import time
 import re
 import json
@@ -8,7 +9,7 @@ import logging
 import aiohttp
 from enum import StrEnum
 from dataclasses import dataclass, field
-from typing import Dict, Any, Optional, Tuple, List, Set, Callable, Union, Awaitable, cast
+from typing import Dict, Any, Mapping, Optional, Sequence, Tuple, List, Set, Callable, Union, Awaitable, cast
 import numpy as np
 
 StateChange = Tuple[str, str, Optional[int]]
@@ -529,8 +530,8 @@ def _srd_describe(hit: sr_channel.Hit) -> str:
         what = f"RETEST | {hit.tfs} {'Resistance→Support' if buy else 'Support→Resistance'}"
     else:
         what = f"BREAKOUT | {hit.tfs} Resistance" if buy else f"BREAKDOWN | {hit.tfs} Support"
-    return (f"📏 SRDYNAMIC {what} @ {_format_price(hit.mid)} "
-            f"(band {_format_price(hit.lo)} – {_format_price(hit.hi)}, pivots {hit.strength})")
+    return (f"📏 SRDYNAMIC {what} @ {_format_level_price(hit.mid)} "
+            f"(band {_format_level_price(hit.lo)} – {_format_level_price(hit.hi)}, pivots {hit.strength})")
 
 def _srd_apply(context: Dict[str, Any], hits: List[sr_channel.Hit], raw: Dict[str, Optional[str]],
                data_15m: Any, i15: int) -> None:
@@ -575,13 +576,21 @@ def _srd_mark_changes(pair: str, context: Dict[str, Any], sent_keys: List[str], 
             out.append((f"{pair}:SRD_MARKS_{side.upper()}", json_dumps(new), None))
     return out
 
-def _srd_level_log(data_15m: Any, i15: int) -> str:
+def _srd_htf_levels(pair: str) -> Dict[str, Sequence[sr_dynamic.Level]]:
+    """The 1H / 4H level sets of this run for `pair` that are switched on and available."""
+    have = sr_dynamic.HTF.get(pair) or {}
+    return {tf: have[tf] for tf, on in (("1H", cfg.ENABLE_SR_DYNAMIC_1H), ("4H", cfg.ENABLE_SR_DYNAMIC_4H))
+            if on and tf in have}
+
+def _srd_level_log(data_15m: Any, i15: int, htf: Optional[Mapping[str, Sequence[sr_dynamic.Level]]] = None) -> str:
     """The levels on the last closed candle, for comparing with a chart."""
     n = i15 + 1
     snaps = sr_dynamic.replay(data_15m.open[:n], data_15m.high[:n], data_15m.low[:n],
                               data_15m.close[:n], data_15m.ts[:n], _srd_params())
-    levels = sorted(sr_dynamic.levels_at(snaps, i15), key=lambda x: -x.mid)
-    return ", ".join(f"{x.mid:.10g} x{x.strength}" for x in levels) or "none"
+    sets = [("15m", sr_dynamic.levels_at(snaps, i15))] + list((htf or {}).items())
+    return " | ".join(
+        f"{tf}: " + (", ".join(f"{x.mid:.10g} x{x.strength}" for x in sorted(lv, key=lambda x: -x.mid)) or "none")
+        for tf, lv in sets)
 
 def _format_price(price: Any) -> str:
     """Format a price with enough precision to be useful for low-priced pairs.
@@ -593,6 +602,16 @@ def _format_price(price: Any) -> str:
     if price >= 1:
         return f"${price:,.3f}"
     return f"${price:,.4f}"
+
+def _format_level_price(price: Any) -> str:
+    """A support / resistance level with the digits a chart shows. Like _format_price from 1 up,
+    but below 1 four significant digits (0.04373, not 0.0437), because a level band of a
+    low-priced pair is only a few ticks wide."""
+    if not isinstance(price, (int, float)) or price <= 0:
+        return _format_price(price)
+    if price >= 1:
+        return _format_price(price)
+    return f"${price:.{3 - math.floor(math.log10(price))}f}"
 
 def _fmt_num(n: float) -> str:
     """Format a number with no trailing '.0' when it's a whole number."""
@@ -866,7 +885,7 @@ async def _record_counterfactual_block(sdb: "RedisStateStore", pair_name: str, a
 def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score: Optional[float], total: Optional[float], setup_line: str, advice: PairAdvice, primary_emoji: Optional[str] = None, record_line: Optional[str] = None, pullback_line: Optional[str] = None, short: bool = False, evidence_lines: Optional[List[str]] = None, cloud_line: Optional[str] = None) -> str:
     """Structured Telegram body (MarkdownV2-escaped) WITHOUT bias/datetime footer.
     short=True (alert ignored because a trade is already open) keeps only the header,
-    the setup line and the status line."""
+    the setup line, the S/R level lines and the status line."""
     side_word = "BUY" if direction.lower() == "buy" else "SELL"
     header_emoji = (primary_emoji or "").strip() or ("🟢" if side_word == "BUY" else "🔴")
     conv = f"{advice.conviction}%" if advice.conviction is not None else "n/a"
@@ -874,6 +893,8 @@ def build_rich_pair_msg(*, pair: str, direction: str, price: Any, ts: int, score
         short_lines = [
             f"{header_emoji} {pair} — {side_word} | {_format_price(price)}{_fmt_score(score, total)}",
             setup_line,
+            # The level lines of the S/R engines stay: they say which level the alert is about.
+            *[x for x in (pullback_line or "").split("\n") if x.startswith(("📏", "📐"))],
         ]
         if record_line:
             short_lines.append(record_line)
@@ -4215,33 +4236,43 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 except Exception as _sr_exc:
                     logger_pair.warning(f"[{pair_name}] SR channel evaluation failed: {_sr_exc!r}")
 
-        # ── SR Dynamic (15m lines): raw events; with BUY and SELL both off it only logs levels ──
+        # ── SR Dynamic (15m, 1H and 4H lines): raw events; with BUY and SELL both off it only logs levels ──
         srd_hits: List[sr_channel.Hit] = []
         if cfg.ENABLE_SR_DYNAMIC_ALERTS:
             try:
                 _srd_buy = bool(cfg.ENABLE_SR_DYNAMIC_BUY and is_green and buy_common_relaxed_wick)
                 _srd_sell = bool(cfg.ENABLE_SR_DYNAMIC_SELL and is_red and sell_common_relaxed_wick)
                 _srd_log_only = not (cfg.ENABLE_SR_DYNAMIC_BUY or cfg.ENABLE_SR_DYNAMIC_SELL)
+                _srd_htf = _srd_htf_levels(pair_name)
                 if _srd_log_only or cfg.DEBUG_MODE:
-                    _srd_levels = await asyncio.to_thread(_srd_level_log, data_15m, i15)
+                    _srd_levels = await asyncio.to_thread(_srd_level_log, data_15m, i15, _srd_htf)
                     logger_pair.info(f"[{pair_name}] SR Dynamic levels: {_srd_levels}")
                 if cfg.ENABLE_SR_DYNAMIC_BUY or cfg.ENABLE_SR_DYNAMIC_SELL:
+                    _srd_off = [tf for tf, on in (("1H", cfg.ENABLE_SR_DYNAMIC_1H), ("4H", cfg.ENABLE_SR_DYNAMIC_4H))
+                                if on and tf not in _srd_htf]
+                    if _srd_off:
+                        logger_pair.warning(f"[{pair_name}] SR Dynamic: {', '.join(_srd_off)} levels unavailable, "
+                                            f"not evaluated on {'that timeframe' if len(_srd_off) == 1 else 'those timeframes'}")
                     # One scan for both enabled sides; the candle colour and the common trend / wick gate
                     # then decide which events go on. Events held back here are logged, so a quiet
                     # SR Dynamic can be told from a blocked one.
                     _srd_raw = await asyncio.to_thread(
                         sr_dynamic.scan, data_15m.open, data_15m.high, data_15m.low,
                         data_15m.close, data_15m.ts, i15, _srd_params(),
-                        buy=bool(cfg.ENABLE_SR_DYNAMIC_BUY), sell=bool(cfg.ENABLE_SR_DYNAMIC_SELL))
+                        buy=bool(cfg.ENABLE_SR_DYNAMIC_BUY), sell=bool(cfg.ENABLE_SR_DYNAMIC_SELL),
+                        htf=_srd_htf)
                     _srd_held: List[str] = []
                     for _h in _srd_raw:
+                        logger_pair.info(
+                            f"[{pair_name}] SR Dynamic event: {_srd_describe(_h)} | "
+                            f"close {float(data_15m.close[i15 - 1]):.10g} -> {float(data_15m.close[i15]):.10g}")
                         _is_b = _h.side == sr_channel.BUY
                         if _srd_buy if _is_b else _srd_sell:
                             srd_hits.append(_h)
                         else:
                             _why = ("candle colour" if not (is_green if _is_b else is_red)
                                     else "trend / wick gate")
-                            _srd_held.append(f"{_h.mode} {_h.side} ({_why})")
+                            _srd_held.append(f"{_h.mode} {_h.side} {_h.tfs} ({_why})")
                     if _srd_held:
                         logger_pair.info(f"[{pair_name}] SR Dynamic: held back before dispatch: "
                                          f"{', '.join(_srd_held)}")

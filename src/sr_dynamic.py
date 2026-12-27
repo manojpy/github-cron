@@ -1,5 +1,7 @@
-"""sr_dynamic - 15m Support / Resistance levels of "Support Resistance - Dynamic v2"
-(LonesomeTheBlue, Pine v5), independent of the 1H/4H zones in sr_channel.py.
+"""sr_dynamic - Support / Resistance levels of "Support Resistance - Dynamic v2"
+(LonesomeTheBlue, Pine v5), independent of the 1H/4H zones in sr_channel.py. The levels are built
+on the 15m chart and, as the script does on a 1H or 4H chart, on 1H and 4H candles; the events are
+always judged on the last closed 15m candle.
 
 Pure computation: no Redis, no Telegram, no files. alerts.py does the wiring.
 
@@ -24,21 +26,22 @@ break through the band. Closes from before a level existed are ignored for this.
 """
 from __future__ import annotations
 
+import json
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from sr_channel import (
     BOUNCE, BUY, CROSS, RETEST, SELL, Hit, _from_outside, _half_held, atr_rma, pivot_flags,
 )
-
 RANGE_BARS = 300                  # ta.highest(300) / ta.lowest(300)
+H1_SEC = 3600
+H4_SEC = 14400
 HIGH_LOW = "high_low"
 CLOSE_OPEN = "close_open"
 MAX_DECIMALS = 10
-
 
 @dataclass(frozen=True)
 class Params:
@@ -225,6 +228,32 @@ def levels_at(snapshots: Sequence[Snapshot], bar: int) -> Tuple[Level, ...]:
     i = bisect_right([s.bar for s in snapshots], bar)
     return snapshots[i - 1].levels if i else ()
 
+# Per pair for the current run: {"1H": levels, "4H": levels}, filled by macd_unified before the
+# pairs are evaluated. A pair or timeframe that is missing has no SR Dynamic events on it.
+HTF: Dict[str, Dict[str, Tuple[Level, ...]]] = {}
+
+
+def htf_levels(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
+               last_open: int, params: Params) -> Optional[Tuple[Level, ...]]:
+    """The levels a chart of this series shows at the close of its candle that opened at
+    `last_open`; candles after it (the forming one) are left out. None when that candle is
+    missing; () when the history gives no levels. Gaps in the series are kept, as on a chart."""
+    ts = np.asarray(ts, dtype=np.int64)
+    end = int(np.searchsorted(ts, last_open, side="right"))
+    if end == 0 or int(ts[end - 1]) != last_open:
+        return None
+    cut = slice(0, end)
+    return levels_at(replay(o[cut], h[cut], l[cut], c[cut], ts[cut], params), end - 1)
+
+
+def levels_to_json(levels: Sequence[Level]) -> str:
+    return json.dumps([[x.hi, x.lo, x.mid, x.strength, list(x.pivot_ts), x.born_ts, x.updated_ts,
+                        x.top, x.bot] for x in levels])
+
+
+def levels_from_json(raw: str) -> Tuple[Level, ...]:
+    return tuple(Level(float(r[0]), float(r[1]), float(r[2]), int(r[3]), tuple(int(t) for t in r[4]),
+                       int(r[5]), int(r[6]), float(r[7]), float(r[8])) for r in json.loads(raw))
 
 def _last_break(c: np.ndarray, first: int, last: int, lo: float, hi: float, is_buy: bool) -> int:
     """The newest candle in [first, last] that broke through the band by itself; -1 if none."""
@@ -236,15 +265,26 @@ def _last_break(c: np.ndarray, first: int, last: int, lo: float, hi: float, is_b
     found = np.flatnonzero(broke)
     return first + int(found[-1]) if found.size else -1
 
-
 def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray, i: int,
-         params: Params, *, buy: bool, sell: bool) -> List[Hit]:
+         params: Params, *, buy: bool, sell: bool,
+         htf: Optional[Mapping[str, Sequence[Level]]] = None) -> List[Hit]:
     """Every raw event on closed candle `i` for the wanted sides (marks not applied yet).
-    Candle colour, wick and trend conditions are applied by the caller."""
+    Candle colour, wick and trend conditions are applied by the caller.
+    `htf` maps a timeframe name ("1H", "4H") to that timeframe's levels; they are judged on the
+    same 15m candle as the 15m levels."""
     if i < 1:
         return []
     o, h, l, c, ts = o[:i + 1], h[:i + 1], l[:i + 1], c[:i + 1], ts[:i + 1].astype(np.int64)
-    levels = levels_at(replay(o, h, l, c, ts, params), i)
+    out = _events(levels_at(replay(o, h, l, c, ts, params), i), "15m", h, l, c, ts, i, params, buy, sell)
+    for tfs, levels in (htf or {}).items():
+        out += _events(levels, tfs, h, l, c, ts, i, params, buy, sell)
+    return out
+
+
+def _events(levels: Sequence[Level], tfs: str, h: np.ndarray, l: np.ndarray, c: np.ndarray,
+            ts: np.ndarray, i: int, params: Params, buy: bool, sell: bool) -> List[Hit]:
+    """The events of closed candle `i` against one set of levels (15m closes, whatever the
+    timeframe the levels come from)."""
     now, now_ts = float(c[i]), int(ts[i])
     high, low = float(h[i]), float(l[i])
     tol = params.touch_pct / 100.0
@@ -259,7 +299,7 @@ def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndar
                 continue
             if _last_break(c, i, i, lo, hi, is_buy) == i:
                 # The breakout candle is never also a retest or bounce of this level.
-                out.append(Hit(CROSS, side, lo, hi, now_ts, level.strength, "15m"))
+                out.append(Hit(CROSS, side, lo, hi, now_ts, level.strength, tfs))
                 continue
             if not (low <= hi * (1 + tol) if is_buy else high >= lo * (1 - tol)):
                 continue
@@ -268,7 +308,7 @@ def scan(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndar
             if k >= 0:
                 since = c[k + 1:i + 1]
                 if not np.any(since < mid if is_buy else since > mid):
-                    out.append(Hit(RETEST, side, lo, hi, int(ts[k]), level.strength, "15m"))
+                    out.append(Hit(RETEST, side, lo, hi, int(ts[k]), level.strength, tfs))
             if _from_outside(c, i, lo, hi, is_buy) and _half_held(c[born:], i - born, lo, hi, is_buy):
-                out.append(Hit(BOUNCE, side, lo, hi, now_ts, level.strength, "15m"))
+                out.append(Hit(BOUNCE, side, lo, hi, now_ts, level.strength, tfs))
     return out
