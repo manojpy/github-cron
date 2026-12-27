@@ -2759,8 +2759,11 @@ def test_line_cross_only_fires_on_crossover_or_crossunder_candle():
 
 def test_sr_dynamic_overlap_resolves_against_the_weakest_level_first():
     import sr_dynamic
-    # New cluster (str 3) overlaps a strong (str 5) and a weak (str 2) level.
-    # Pine removes the weak one and keeps the strong; forward scan drops the new one.
-    vals = [100.0, 100.5, 101.0, 104.0, 104.5, 101.5, 90.0, 90.2]
-    got = sr_dynamic.select(vals, 2.5, 5, 2)
-    assert (101.5, 100.0, 3) in [(c.hi, c.lo, c.strength) for c in got]
+    # Strong level 100.5-101.5 (4 pivots) and weak level 104-105 (2 pivots) are selected first.
+    # The last seed (104.0) forms cluster 101.5-104.0 (2 pivots) that touches BOTH.
+    # Pine's check_sr scans from the weakest end: the tie replaces the weak 104-105 level,
+    # so the chart line moves to (104+101.5)/2 = 102.75. A strongest-first scan compares
+    # against the 4-pivot level instead and drops the new cluster, leaving the line at 104.5.
+    vals = [101.5, 100.5, 105.0, 100.5, 100.5, 104.0]   # newest first
+    got = [(c.hi, c.lo, c.strength) for c in sr_dynamic.select(vals, 3.0, 5, 2)]
+    assert got == [(101.5, 100.5, 4), (104.0, 101.5, 2)]
