@@ -2714,3 +2714,53 @@ def test_sr_dynamic_marks_stop_repeats_and_share_the_message_line():
     cross = sr_channel.Hit(sr_channel.CROSS, sr_channel.BUY, 109.7, 110.9, int(data.ts[2]), 2, "15m")
     alerts._srd_apply(unread, [hit, cross], {"SRD_MARKS_BUY": None}, data, 2)
     assert unread.get("sr_dynamic_breakout_buy") and "sr_dynamic_retest_buy" not in unread
+
+
+# ── VWAP / Dynamic Flow / Cirrus crossover/crossunder-only alerts ────────
+
+def test_line_cross_only_fires_on_crossover_or_crossunder_candle():
+    import ema21_alerts
+
+    assert ema21_alerts.LINES["ema21"].mode == "retest"
+    assert ema21_alerts.LINES["vwap"].mode == "cross"
+    assert ema21_alerts.LINES["flow"].mode == "cross"
+    assert ema21_alerts.LINES["cirrus"].mode == "cross"
+
+    # BUY crossover: bar 2 crosses above 100.0 with a green candle
+    o = np.array([99.0, 99.0, 99.5, 102.0])
+    c = np.array([99.2, 99.5, 101.0, 103.0])
+    line = np.array([100.0, 100.0, 100.0, 100.0])
+    ok_true = np.array([True, True, True, True])
+    ok_false = np.array([True, True, False, True])
+
+    # Fires ONLY on bar 2 (the crossover candle), not bar 3 (continuation)
+    s2 = ema21_alerts.evaluate_cross("buy", o, c, line, 2)
+    assert s2 is not None and s2.cross == 2 and s2.end == 2 and s2.outcome == "breakout"
+    assert ema21_alerts.evaluate_cross("buy", o, c, line, 3) is None
+
+    # Extra indicator colour mask (Dynamic Flow / Cirrus) blocks when False
+    assert ema21_alerts.evaluate_cross("buy", o, c, line, 2, ok_true) is not None
+    assert ema21_alerts.evaluate_cross("buy", o, c, line, 2, ok_false) is None
+
+    # Wrong candle colour (red candle closing above line) does not fire
+    o_red = np.array([99.0, 99.0, 102.0, 102.0])
+    assert ema21_alerts.evaluate_cross("buy", o_red, c, line, 2) is None
+
+    # SELL crossunder: bar 2 crosses below 100.0 with a red candle
+    o_s = np.array([101.0, 101.0, 100.5, 98.0])
+    c_s = np.array([100.8, 100.5, 99.0, 97.0])
+    s2_sell = ema21_alerts.evaluate_cross("sell", o_s, c_s, line, 2)
+    assert s2_sell is not None and s2_sell.cross == 2 and s2_sell.end == 2
+    assert ema21_alerts.evaluate_cross("sell", o_s, c_s, line, 3) is None
+
+    # Non-finite line value fails closed
+    line_nan = np.array([100.0, np.nan, 100.0, 100.0])
+    assert ema21_alerts.evaluate_cross("buy", o, c, line_nan, 2) is None
+
+def test_sr_dynamic_overlap_resolves_against_the_weakest_level_first():
+    import sr_dynamic
+    # New cluster (str 3) overlaps a strong (str 5) and a weak (str 2) level.
+    # Pine removes the weak one and keeps the strong; forward scan drops the new one.
+    vals = [100.0, 100.5, 101.0, 104.0, 104.5, 101.5, 90.0, 90.2]
+    got = sr_dynamic.select(vals, 2.5, 5, 2)
+    assert (101.5, 100.0, 3) in [(c.hi, c.lo, c.strength) for c in got]
