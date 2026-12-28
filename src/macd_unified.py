@@ -36,7 +36,6 @@ from state import (
     _blanket_reset_pair, _clear_all_redis_states, _redis_key_inventory, build_products_map_from_cfg,
     RedisKeyPrefix, RedisStateStore, RedisLock, _rc, format_outcome_totals,
 )
-)
 from gates import GateResult, compute_confluence_score, osc_free_open, _eval_gate, _resolve_pair_outcomes
 import sr_channel
 import threshold_engine as engine
