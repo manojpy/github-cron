@@ -120,7 +120,7 @@ class BotConfig(BaseModel):
     ENABLE_SR_DYNAMIC_SELL: bool = Field(default=True, description="SR Dynamic: allow SELL alerts")
     ENABLE_SR_DYNAMIC_BREAKOUT: bool = Field(default=True, description="SR Dynamic: the script's Resistance Broken / Support Broken alerts (sr_dynamic_breakout_buy, sr_dynamic_breakdown_sell)")
     ENABLE_SR_DYNAMIC_RETEST: bool = Field(default=True, description="SR Dynamic: retest after a breakout (sr_dynamic_retest_*)")
-   ENABLE_SR_DYNAMIC_BOUNCE: bool = Field(default=True, description="SR Dynamic: bounce off an intact level (sr_dynamic_bounce_*)")
+    ENABLE_SR_DYNAMIC_BOUNCE: bool = Field(default=True, description="SR Dynamic: bounce off an intact level (sr_dynamic_bounce_*)")
     SR_DYNAMIC_PIVOT_PERIOD: int = Field(default=10, ge=4, le=30, description="SR Dynamic: candles on each side of a pivot, 15m")
     SR_DYNAMIC_SOURCE: Literal['high_low', 'close_open'] = Field(default='high_low', description="SR Dynamic: what pivots are taken from")
     SR_DYNAMIC_MAX_PIVOTS: int = Field(default=20, ge=5, le=100, description="SR Dynamic: newest pivots the levels are built from")
