@@ -45,10 +45,21 @@ def _first_gate_failure(snap: Dict[str, Any], side: str) -> str:
         return "gaussian45"
     return "relaxed_common"
 
+def osc_free_open(buy_no_osc: bool, sell_no_osc: bool) -> Tuple[bool, bool]:
+    """(buy, sell): is the relaxed gate WITHOUT the oscillator group open for a family that is
+    both enabled and configured not to require that group? Keeps such a pair in evaluation."""
+    any_free = bool(
+        (cfg.ENABLE_SR_CHANNEL_ALERTS and not cfg.SR_CHANNEL_REQUIRE_OSC_GROUP)
+        or (cfg.ENABLE_SR_DYNAMIC_ALERTS and not cfg.SR_DYNAMIC_REQUIRE_OSC_GROUP)
+        or (cfg.ENABLE_FIB_REVERSAL_ALERT and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP)
+    )
+    return bool(any_free and buy_no_osc), bool(any_free and sell_no_osc)
+
 def legacy_common_wick_check(
     pair: str, pd_15m: Any, i: int,
     reversal: Optional[Tuple[bool, bool]] = None,
     allow_early: bool = False,
+    osc_group: bool = True,
 ) -> Dict[str, Tuple[bool, str, Dict[str, Any]]]:
     """The ONE definition of "passes the legacy common conditions" for every module that sits
     outside the main alert checks (Elliott, and the EMA21 / line-retest detector).
@@ -66,7 +77,8 @@ def legacy_common_wick_check(
 
     Fails closed: a missing snapshot, or one written for another candle, vetoes both sides with
     reason "gate_unavailable". `reversal` = (bullish, bearish) when the caller already ran the
-    detector for candle i; None = detected here. Returns {side: (ok, reason, detail)}; reason is
+    detector for candle i; None = detected here. osc_group=False leaves the oscillator group out
+    of the relaxed gate (every other condition unchanged). Returns {side: (ok, reason, detail)}; reason is
     "" when ok, else the first failing component."""
     snap = LEGACY_COMMON_SNAPSHOT.get(pair)
     if not snap or snap.get("i15") != int(i) or snap.get("ts") != int(pd_15m.ts[i]):
@@ -78,7 +90,8 @@ def legacy_common_wick_check(
     out: Dict[str, Tuple[bool, str, Dict[str, Any]]] = {}
     for side, rev in (("buy", bool(reversal[0])), ("sell", bool(reversal[1]))):
         ratio = float(snap[f"{side}_wick_ratio"])
-        relaxed = bool(snap[f"{side}_relaxed"])
+        relaxed = bool(snap[f"{side}_relaxed" if osc_group else f"{side}_relaxed_no_osc"])
+        trend_gate = bool(snap[f"trend_gate_ok_{side}" if osc_group else f"cloud_ok_{side}"])
         g45 = bool(snap.get(f"gaussian45_ok_{side}", True))
         wick_ok = bool(ratio <= Constants.MIN_WICK_RATIO or rev)
         via, reason = "relaxed", ""
@@ -92,14 +105,14 @@ def legacy_common_wick_check(
             elif not wick_ok:
                 reason = "wick"
         else:
-            reason = _first_gate_failure(snap, side)
+            reason = _first_gate_failure({**snap, f"trend_gate_ok_{side}": trend_gate}, side)
         out[side] = (reason == "", reason, {
             "state": "pass" if reason == "" else "veto",
             "via": via,
             "common_relaxed": relaxed,
             "ichimoku": bool(snap[f"ichimoku_ok_{side}"]),
             "trend": bool(snap[f"base_{side}_trend"]),
-            "trend_gate": bool(snap[f"trend_gate_ok_{side}"]),
+            "trend_gate": trend_gate,
             "cpr": bool(snap["cpr_ok"]),
             "gaussian45": g45,
             "wick_ratio": round(ratio, 4),
@@ -286,6 +299,8 @@ class GateResult:
     sell_trend_common: bool
     buy_trend_common_relaxed: bool
     sell_trend_common_relaxed: bool
+    buy_relaxed_no_osc: bool          # buy_trend_common_relaxed without the oscillator group
+    sell_relaxed_no_osc: bool
 
     # -- misc data passed through --
     data_15m: PriceData
@@ -1350,10 +1365,21 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             and bool(ichimoku_filter_ok_sell)
             and bool(gaussian45_filter_ok_sell)
         )
+        # The same relaxed gate with the oscillator group left out (cloud group only).
+        buy_relaxed_no_osc = bool(
+            base_buy_trend and effective_cpr_ok and cloud_group_ok_buy
+            and ichimoku_filter_ok_buy and gaussian45_filter_ok_buy
+        )
+        sell_relaxed_no_osc = bool(
+            base_sell_trend and effective_cpr_ok and cloud_group_ok_sell
+            and ichimoku_filter_ok_sell and gaussian45_filter_ok_sell
+        )
         LEGACY_COMMON_SNAPSHOT[pair_name] = {
             "i15": int(i15), "ts": int(ts_curr),
             "buy_relaxed": bool(buy_trend_common_relaxed),
             "sell_relaxed": bool(sell_trend_common_relaxed),
+            "buy_relaxed_no_osc": buy_relaxed_no_osc, "sell_relaxed_no_osc": sell_relaxed_no_osc,
+            "cloud_ok_buy": bool(cloud_group_ok_buy), "cloud_ok_sell": bool(cloud_group_ok_sell),
             "buy_wick_ratio": float(buy_wick_ratio), "sell_wick_ratio": float(sell_wick_ratio),
             "base_buy_trend": bool(base_buy_trend), "base_sell_trend": bool(base_sell_trend),
             "trend_gate_ok_buy": bool(trend_gate_ok_buy), "trend_gate_ok_sell": bool(trend_gate_ok_sell),
@@ -1447,7 +1473,8 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
              or cfg.ENABLE_TRENDLINE_ALERTS)
             and (buy_trend_common_relaxed or sell_trend_common_relaxed or early_trend_buy or early_trend_sell)
         )
-        if not buy_common and not sell_common and not reversal_candidate:
+        if (not buy_common and not sell_common and not reversal_candidate
+                and not any(osc_free_open(buy_relaxed_no_osc, sell_relaxed_no_osc))):
             await _blanket_reset_pair(sdb, pair_name, logger_pair)
             reasons = []
             if not base_buy_trend and not base_sell_trend:
@@ -1579,6 +1606,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             buy_common=buy_common, sell_common=sell_common,
             buy_trend_common=buy_trend_common, sell_trend_common=sell_trend_common,
             buy_trend_common_relaxed=buy_trend_common_relaxed, sell_trend_common_relaxed=sell_trend_common_relaxed,
+            buy_relaxed_no_osc=buy_relaxed_no_osc, sell_relaxed_no_osc=sell_relaxed_no_osc,
             data_15m=data_15m, close_prev_invalid=close_prev_invalid,
             early_trend_buy=early_trend_buy, early_trend_sell=early_trend_sell,
             pbt_trigger_buy=pbt_trigger_buy, pbt_trigger_sell=pbt_trigger_sell,

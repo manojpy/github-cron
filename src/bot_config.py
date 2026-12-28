@@ -114,6 +114,12 @@ class BotConfig(BaseModel):
     SR_CHANNEL_LOOPBACK: int = Field(default=290, ge=100, le=400, description="SR Channel: Pine Loopback Period. Also how long a broken channel can still be retested")
     SR_CHANNEL_REARM_PCT: float = Field(default=0.5, ge=0.0, le=10.0, description="SR Channel: after a bounce or retest alert, price must close this % away from the channel before it can alert a bounce again")
     SR_CHANNEL_TOUCH_PCT: float = Field(default=0.0, ge=0.0, le=1.0, description="SR Channel: how far (%) short of the channel edge a wick may stop and still count as a touch. 0 = the wick must reach the channel")
+    # Oscillator group (PPO gate / RSI guard / Momentum, any 1 of 3) as a condition of these families.
+    # False = the family fires without it; every other common condition still applies.
+    SR_CHANNEL_REQUIRE_OSC_GROUP: bool = Field(default=False, description="SR Channel: also require the oscillator group")
+    SR_DYNAMIC_REQUIRE_OSC_GROUP: bool = Field(default=False, description="SR Dynamic: also require the oscillator group")
+    FIB_REVERSAL_REQUIRE_OSC_GROUP: bool = Field(default=False, description="Fib Pivot Reversal (alerts and heads-ups): also require the oscillator group")
+    ELLIOTT_REQUIRE_OSC_GROUP: bool = Field(default=False, description="All Elliott Wave alerts and heads-ups: also require the oscillator group")
     # SR Dynamic (sr_dynamic.py): LonesomeTheBlue 15m support / resistance lines
     ENABLE_SR_DYNAMIC_ALERTS: bool = Field(default=False, description="Master switch for the 15m SR Dynamic engine. Off until its levels have been checked against TradingView")
     ENABLE_SR_DYNAMIC_BUY: bool = Field(default=True, description="SR Dynamic: allow BUY alerts")

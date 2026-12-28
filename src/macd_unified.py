@@ -36,7 +36,8 @@ from state import (
     _blanket_reset_pair, _clear_all_redis_states, _redis_key_inventory, build_products_map_from_cfg,
     RedisKeyPrefix, RedisStateStore, RedisLock, _rc, format_outcome_totals,
 )
-from gates import GateResult, compute_confluence_score, _eval_gate, _resolve_pair_outcomes
+)
+from gates import GateResult, compute_confluence_score, osc_free_open, _eval_gate, _resolve_pair_outcomes
 import sr_channel
 import threshold_engine as engine
 from brain_engine import BrainEngine
@@ -296,8 +297,10 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
         (gr.pbt_confirm_buy and gr.buy_trend_common_relaxed)
         or (gr.pbt_confirm_sell and gr.sell_trend_common_relaxed)
     )
-    gate_passed = gr.buy_common or gr.sell_common or reversal_eligible
-    buy_side = gr.buy_common or gr.buy_trend_common or gr.buy_trend_common_relaxed
+    # Families configured without the oscillator group keep the pair in evaluation on their own.
+    osc_free_buy, osc_free_sell = osc_free_open(gr.buy_relaxed_no_osc, gr.sell_relaxed_no_osc)
+    gate_passed = gr.buy_common or gr.sell_common or reversal_eligible or osc_free_buy or osc_free_sell
+    buy_side = gr.buy_common or gr.buy_trend_common or gr.buy_trend_common_relaxed or osc_free_buy
     # EARLY_REVERSAL_MODE: pair is only here because of the early path (no normal gate is open).
     # Both early sides true is ambiguous (cannot happen for a green/red candle): no early handling then.
     _early_pair_only = bool(

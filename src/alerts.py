@@ -3620,6 +3620,13 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
         if not await _headsup_ichi_allows(sdb, gr.pair_name, side, int(gr.ts_curr), _ichi_ok, _extra, logger_pair):
             continue
         _q_ok, _q_why = _headsup_quality_from_context(context, gr, side)
+        if not _q_ok and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP and context.get(f"{side}_no_osc_wick"):
+            # Only the Fib family is free of the oscillator group: it goes on alone.
+            _fib_only = [f for f in info["families"] if f["family"] == "fib_reversal"]
+            if _fib_only:
+                info = {**info, "families": _fib_only}
+                _extra["families"] = ["fib_reversal"]
+                _q_ok, _q_why = True, ""
         if not await _headsup_quality_allows(
                 sdb, gr.pair_name, side, int(gr.ts_curr), _q_ok, _q_why, _extra, logger_pair,
                 kind="reversal_trigger", label="reversal"):
@@ -4124,6 +4131,12 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                             sell_early_ok = True
             except Exception as _er_err:
                 logger_pair.warning(f"[{pair_name}] early-reversal state failed: {_er_err}", exc_info=cfg.DEBUG_MODE)
+        # The relaxed + wick verdict without the oscillator group, for the families configured so.
+        buy_no_osc_wick = bool(gr.buy_relaxed_no_osc and wick_or_pattern_buy)
+        sell_no_osc_wick = bool(gr.sell_relaxed_no_osc and wick_or_pattern_sell)
+        fib_osc = bool(cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP)
+        fib_gate_buy = buy_common_relaxed_wick if fib_osc else buy_no_osc_wick
+        fib_gate_sell = sell_common_relaxed_wick if fib_osc else sell_no_osc_wick
         buy_early_wick = bool(buy_early_ok and wick_or_pattern_buy)
         sell_early_wick = bool(sell_early_ok and wick_or_pattern_sell)
         # Publish the early-reversal verdict for the modules that read the legacy snapshot
@@ -4223,8 +4236,10 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         # ── Support Resistance Channels: raw events now, already-alerted channels removed below ──
         sr_hits: List[sr_channel.Hit] = []
         if cfg.ENABLE_SR_CHANNEL_ALERTS:
-            _sr_buy = bool(cfg.ENABLE_SR_CHANNEL_BUY and is_green and buy_common_relaxed_wick)
-            _sr_sell = bool(cfg.ENABLE_SR_CHANNEL_SELL and is_red and sell_common_relaxed_wick)
+            _sr_buy = bool(cfg.ENABLE_SR_CHANNEL_BUY and is_green and (
+                buy_common_relaxed_wick if cfg.SR_CHANNEL_REQUIRE_OSC_GROUP else buy_no_osc_wick))
+            _sr_sell = bool(cfg.ENABLE_SR_CHANNEL_SELL and is_red and (
+                sell_common_relaxed_wick if cfg.SR_CHANNEL_REQUIRE_OSC_GROUP else sell_no_osc_wick))
             _sr_base = sr_channel.BASE.get(pair_name)
             if (_sr_buy or _sr_sell) and _sr_base is None:
                 logger_pair.warning(f"[{pair_name}] SR zones unavailable: no history, not evaluated")
@@ -4243,8 +4258,10 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         srd_hits: List[sr_channel.Hit] = []
         if cfg.ENABLE_SR_DYNAMIC_ALERTS:
             try:
-                _srd_buy = bool(cfg.ENABLE_SR_DYNAMIC_BUY and is_green and buy_common_relaxed_wick)
-                _srd_sell = bool(cfg.ENABLE_SR_DYNAMIC_SELL and is_red and sell_common_relaxed_wick)
+                _srd_buy = bool(cfg.ENABLE_SR_DYNAMIC_BUY and is_green and (
+                    buy_common_relaxed_wick if cfg.SR_DYNAMIC_REQUIRE_OSC_GROUP else buy_no_osc_wick))
+                _srd_sell = bool(cfg.ENABLE_SR_DYNAMIC_SELL and is_red and (
+                    sell_common_relaxed_wick if cfg.SR_DYNAMIC_REQUIRE_OSC_GROUP else sell_no_osc_wick))
                 _srd_log_only = not (cfg.ENABLE_SR_DYNAMIC_BUY or cfg.ENABLE_SR_DYNAMIC_SELL)
                 if _srd_log_only or cfg.DEBUG_MODE:
                     _srd_levels = await asyncio.to_thread(_srd_level_log, data_15m, i15)
@@ -4364,7 +4381,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         fib_reversal_votes_buy = fib_reversal_votes_sell = None
 
         if cfg.ENABLE_FIB_REVERSAL_ALERT:
-            if buy_common_relaxed_wick or buy_early_wick:
+            if fib_gate_buy or buy_early_wick:
                 vote_ok_buy, passed_buy, fib_reversal_votes_buy = _fib_reversal_confluence_vote(
                     data_15m.high, data_15m.low, data_15m.close, data_15m.volume, indicators.volume_ema,
                     smooth_rsi, ppo, i15, True, cfg, wick_or_pattern_buy,
@@ -4374,7 +4391,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     passed_names = ", ".join(k for k, v in fib_reversal_votes_buy.items() if v)
                     fib_reversal_reason = f"Fib pivot reversal | {passed_buy}/4 confluence ({passed_names})"
 
-            if sell_common_relaxed_wick or sell_early_wick:
+            if fib_gate_sell or sell_early_wick:
                 vote_ok_sell, passed_sell, fib_reversal_votes_sell = _fib_reversal_confluence_vote(
                     data_15m.high, data_15m.low, data_15m.close, data_15m.volume, indicators.volume_ema,
                     smooth_rsi, ppo, i15, False, cfg, wick_or_pattern_sell,
@@ -4446,6 +4463,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             "wick_or_pattern_buy": wick_or_pattern_buy, "wick_or_pattern_sell": wick_or_pattern_sell,
             "buy_common_wick": buy_common_wick, "sell_common_wick": sell_common_wick,
             "buy_common_relaxed_wick": buy_common_relaxed_wick, "sell_common_relaxed_wick": sell_common_relaxed_wick,
+            "buy_no_osc_wick": buy_no_osc_wick, "sell_no_osc_wick": sell_no_osc_wick,
             "vwap_available": vwap_available,
             "vwap_enabled": cfg.ENABLE_VWAP and vwap_available,
             "ppohist_curr": ppohist_curr, "ppohist_m1": ppohist_m1,
@@ -4595,9 +4613,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
 
                 for _side, _is_buy, _turn_now, _gate_strong, _gate_fib in (
                     ("buy", True, gr.rev_turn_buy, bool(buy_trend_common_relaxed or buy_early_ok),
-                     bool(buy_common_relaxed_wick or buy_early_wick)),
+                     bool(fib_gate_buy or buy_early_wick)),
                     ("sell", False, gr.rev_turn_sell, bool(sell_trend_common_relaxed or sell_early_ok),
-                     bool(sell_common_relaxed_wick or sell_early_wick)),
+                     bool(fib_gate_sell or sell_early_wick)),
                 ):
                     _raw: Dict[str, Callable[[int], Optional[str]]] = {}
                     if cfg.ENABLE_STRONG_REVERSAL_ALERT:
@@ -4916,6 +4934,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 if alert_key in _EARLY_REVERSAL_KEYS:
                     _er_s = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
                     _er_open = context.get("buy_trend_common_relaxed" if _er_s == "buy" else "sell_trend_common_relaxed")
+                    if alert_key.startswith("fib_reversal") and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP:
+                        _er_open = gr.buy_relaxed_no_osc if _er_s == "buy" else gr.sell_relaxed_no_osc
                     if context.get(f"{_er_s}_early_ok") and not _er_open and cfg.EARLY_REVERSAL_MODE == "shadow":
                         # Fired only because of the early path and the mode is shadow: never sent,
                         # shadow-tracked at dispatch as "early_reversal" so its outcomes can be measured.
@@ -6638,7 +6658,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                         },
                     }, None
 
-                # ── Reached only when reconfirm is True AND mark_agrees is True ──
+                # ��─ Reached only when reconfirm is True AND mark_agrees is True ──
                 # 1. Hand outcome recording + ACTIVE activations to the dispatcher;
                 #    it runs them only after the Telegram send succeeds.
                 if cfg.ENABLE_WIN_RATE_FILTER:

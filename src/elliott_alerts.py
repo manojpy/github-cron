@@ -149,7 +149,7 @@ def legacy_gate(pair: str, pd_15m: Any, i: int
                bullish reversal candle)          -- i.e. buy_common_relaxed_wick
     (sell mirrored). The 45m Gaussian filter is part of buy/sell_trend_common_relaxed and is
     named as the reason ("gaussian45") when it is the first failing component."""
-    res = legacy_common_wick_check(pair, pd_15m, int(i))
+    res = legacy_common_wick_check(pair, pd_15m, int(i), osc_group=bool(cfg.ELLIOTT_REQUIRE_OSC_GROUP))
     veto: Dict[str, Optional[str]] = {side: (None if ok else why) for side, (ok, why, _d) in res.items()}
     detail: Dict[str, Dict[str, Any]] = {side: det for side, (_ok, _why, det) in res.items()}
     return veto, detail
@@ -405,7 +405,7 @@ def _outcome_kwargs(pair: str, s: WaveSetup, disposition: str) -> Dict[str, Any]
     }
 
 
-# ── claims ────────────────────────────────────────────────────────────
+# ── claims ───────────────────────���────────────────────────────────────
 # A claim's value is this run's token, not "1". Attempt 1 is a plain SET NX EX
 # (one command per name, exactly like claim_notice). Only if that pipeline's
 # reply is lost does attempt 2 run the Lua below, which treats a key already
@@ -796,7 +796,8 @@ async def _pbf_headsups(scanned, params, parsed_cache, sdb, log) -> None:
                          if pd_15m is not None else None)
                 _q: Optional[Tuple[bool, str]] = None
                 if pd_15m is not None and str(cfg.HEADSUP_QUALITY_GATE_MODE) != "off":
-                    _q_ok, _q_why, _ = legacy_common_wick_check(pair, pd_15m, _ix)[str(n["direction"])]
+                    _q_ok, _q_why, _ = legacy_common_wick_check(
+                        pair, pd_15m, _ix, osc_group=bool(cfg.ELLIOTT_REQUIRE_OSC_GROUP))[str(n["direction"])]
                     _q = (bool(_q_ok), str(_q_why))
                 await queue_stage_reversal_trigger(
                     sdb, pair, str(n["direction"]), int(n["ts"]), float(n["level"]), float(n["stop_level"]), price,
@@ -836,7 +837,8 @@ async def _reversal_headsups(all_c, parsed_cache, params, sdb, log) -> None:
             _ichi = headsup_ichimoku_from_series(pd_15m.high, pd_15m.low, pd_15m.close, idx, buy)
             _q: Optional[Tuple[bool, str]] = None
             if str(cfg.HEADSUP_QUALITY_GATE_MODE) != "off":
-                _q_ok, _q_why, _ = legacy_common_wick_check(pair, pd_15m, idx)[s.direction]
+                _q_ok, _q_why, _ = legacy_common_wick_check(
+                    pair, pd_15m, idx, osc_group=bool(cfg.ELLIOTT_REQUIRE_OSC_GROUP))[s.direction]
                 _q = (bool(_q_ok), str(_q_why))
             await queue_stage_reversal_trigger(
                 sdb, pair, s.direction, int(s.signal_ts), hi if buy else lo, lo if buy else hi, float(pd_15m.close[idx]),
