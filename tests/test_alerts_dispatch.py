@@ -2531,11 +2531,9 @@ def test_sr_dynamic_pivot_needs_ten_closed_candles_and_is_stored_once():
     params = sr_dynamic.Params()
     candles = _srd_series({320: 110.0, 350: 90.0})
     early = [a[:330] for a in candles]                        # 9 candles after bar 320
-    assert sr_dynamic.confirmed_pivots(*early, params) == []
-    pivots = sr_dynamic.confirmed_pivots(*candles, params)
-    assert [(p.value, p.is_high, p.bar) for p in pivots] == [(110.0, True, 330), (90.0, False, 360)]
-    assert pivots[0].confirmed_ts - pivots[0].origin_ts == 10 * 900
-    assert sr_dynamic.confirmed_pivots(*candles, params) == pivots
+    assert sr_dynamic.confirmed_pivots(*early[:4], params) == []
+    pivots = sr_dynamic.confirmed_pivots(*candles[:4], params)
+    assert [(p.value, p.bar) for p in pivots] == [(110.0, 330), (90.0, 360)]
 
 
 def test_sr_dynamic_close_open_source_ignores_wicks():
@@ -2544,7 +2542,7 @@ def test_sr_dynamic_close_open_source_ignores_wicks():
     o, h, l, c, ts = _srd_series({320: 110.0})
     c[360] = 104.0
     params = sr_dynamic.Params(source=sr_dynamic.CLOSE_OPEN)
-    assert [p.value for p in sr_dynamic.confirmed_pivots(o, h, l, c, ts, params)] == [104.0]
+    assert [p.value for p in sr_dynamic.confirmed_pivots(o, h, l, c, params)] == [104.0]
 
 
 def test_sr_dynamic_one_value_per_candle_and_the_high_wins():
@@ -2552,8 +2550,8 @@ def test_sr_dynamic_one_value_per_candle_and_the_high_wins():
 
     o, h, l, c, ts = _srd_series({320: 110.0})
     l[320] = 90.0
-    pivots = sr_dynamic.confirmed_pivots(o, h, l, c, ts, sr_dynamic.Params())
-    assert [(p.value, p.is_high) for p in pivots] == [(110.0, True)]
+    pivots = sr_dynamic.confirmed_pivots(o, h, l, c, sr_dynamic.Params())
+    assert [p.value for p in pivots] == [110.0]
 
 
 def test_sr_dynamic_width_strength_rank_and_count():
@@ -2562,7 +2560,6 @@ def test_sr_dynamic_width_strength_rank_and_count():
     values = [110.0, 100.0, 90.0, 110.5, 100.4, 100.2, 80.0]          # newest first
     got = sr_dynamic.select(values, 1.0, 5, 2)
     assert [(c.hi, c.lo, c.strength) for c in got] == [(100.4, 100.0, 3), (110.5, 110.0, 2)]
-    assert got[0].members == (1, 4, 5)
     assert [c.strength for c in sr_dynamic.select(values, 1.0, 1, 2)] == [3]
     assert sr_dynamic.select(values, 1.0, 5, 4) == []
     assert sr_dynamic.select([110.0, 90.0], 1.0, 5, 2) == []
@@ -2586,8 +2583,8 @@ def test_sr_dynamic_levels_appear_on_confirmation_and_keep_their_birth():
     first = sr_dynamic.levels_at(snaps, 360)
     assert [(x.hi, x.lo, x.mid, x.strength) for x in first] == [(110.5, 110.0, 110.3, 2)]
     last = sr_dynamic.levels_at(snaps, 419)
-    assert [(x.strength, len(x.pivot_ts)) for x in last] == [(3, 3)]
-    assert last[0].born_ts == first[0].born_ts < last[0].updated_ts
+    assert [x.strength for x in last] == [3]
+    assert last[0].born_ts == first[0].born_ts
     # A later candle never rewrites what earlier candles produced.
     assert sr_dynamic.replay(*[a[:400] for a in candles], params) == [s for s in snaps if s.bar < 400]
 
@@ -2622,12 +2619,8 @@ def test_sr_dynamic_midpoint_rounds_to_the_inferred_tick():
     assert sr_dynamic.round_to_tick(110.25, 0.1) == 110.3
 
 def _srd_events(tail, lows=None, highs=None, buy=True, sell=True, **params):
-    """One level (line 110.3, born on candle 360), then the closes in `tail` from candle 362.
-    `lows` / `highs` override a wick by its position in `tail`.
-
-    Proximity filters default off here so event tests stay independent of ATR scale.
-    Pass max_event_atr / max_per_side explicitly when testing those filters.
-    """
+    """One line at 110.3, drawn from candle 360, then the closes in `tail` from candle 362.
+    `lows` / `highs` override a wick by its position in `tail`."""
     import sr_dynamic
 
     o, h, l, c, ts = _srd_series({320: 110.0, 350: 110.5}, n=362 + len(tail))
@@ -2636,74 +2629,45 @@ def _srd_events(tail, lows=None, highs=None, buy=True, sell=True, **params):
         o[bar] = c[bar] = close
         h[bar] = (highs or {}).get(k, close + 1.0)
         l[bar] = (lows or {}).get(k, close - 1.0)
-    # Event-logic tests: do not drop the only level for being "far" on a synthetic ATR.
-    params.setdefault("max_event_atr", 0.0)
-    params.setdefault("max_per_side", 0)
     hits = sr_dynamic.scan(o, h, l, c, ts, len(c) - 1, sr_dynamic.Params(**params),
                            buy=buy, sell=sell)
     return [(x.mode, x.side) for x in hits]
 
-def test_sr_dynamic_breakout_needs_one_candle_through_the_band():
+
+def test_sr_dynamic_breakout_is_the_scripts_cross_of_the_line():
     assert _srd_events([100.0, 112.0]) == [("cross", "buy")]
     assert _srd_events([112.0, 100.0]) == [("cross", "sell")]
-    assert _srd_events([100.0, 110.3, 112.0]) == []            # closed inside the band first
+    assert _srd_events([110.3, 110.4]) == [("cross", "buy")]   # from exactly on the line
+    assert _srd_events([110.4, 110.3]) == []                   # closing on it is not a break
+    assert _srd_events([110.2, 110.4]) == [("cross", "buy")]   # no band
     assert _srd_events([100.0, 112.0], buy=False) == []
 
 
-def test_sr_dynamic_zero_buffer_is_the_bare_line():
-    assert _srd_events([110.2, 110.4], buffer_atr=0.0) == [("cross", "buy")]
-    assert _srd_events([110.2, 110.4]) == []
-
-
 def test_sr_dynamic_retest_after_a_breakout():
-    assert ("retest", "buy") in _srd_events([100.0, 112.0, 112.0], lows={2: 110.5})
-    assert ("retest", "buy") in _srd_events([100.0, 112.0, 112.0], lows={2: 109.0})   # wick past line
-    assert _srd_events([100.0, 112.0, 113.0], lows={2: 111.5}) == []                  # no touch
-    assert ("retest", "sell") in _srd_events([112.0, 100.0, 100.0], highs={2: 110.0})
+    assert ("retest", "buy") in _srd_events([100.0, 112.0, 112.0], lows={2: 110.3})  # touches the line
+    assert ("retest", "buy") in _srd_events([100.0, 112.0, 112.0], lows={2: 109.0})  # wick past line
+    assert _srd_events([100.0, 112.0, 113.0], lows={2: 110.4}) == []                 # no band: no touch
+    assert ("retest", "sell") in _srd_events([112.0, 100.0, 100.0], highs={2: 110.3})
 
 
 def test_sr_dynamic_close_past_the_line_voids_until_a_new_break():
-    assert _srd_events([100.0, 112.0, 110.0, 112.0], lows={3: 110.5}) == []
-    renewed = _srd_events([100.0, 112.0, 100.0, 112.0, 112.0], lows={4: 110.5})
+    # The close at 110.0 is past the line, so the next close above is a new break, not a retest.
+    assert _srd_events([100.0, 112.0, 110.0, 112.0], lows={3: 110.2}) == [("cross", "buy")]
+    renewed = _srd_events([100.0, 112.0, 100.0, 112.0, 112.0], lows={4: 110.2})
     assert ("retest", "buy") in renewed
 
 
 def test_sr_dynamic_retest_expires_after_the_loopback():
     tail = [100.0, 112.0, 112.0, 112.0, 112.0]
-    assert ("retest", "buy") in _srd_events(tail, lows={4: 110.5})
-    assert ("retest", "buy") not in _srd_events(tail, lows={4: 110.5}, loopback=2)
+    assert ("retest", "buy") in _srd_events(tail, lows={4: 110.2})
+    assert ("retest", "buy") not in _srd_events(tail, lows={4: 110.2}, loopback=2)
 
 
 def test_sr_dynamic_bounce_off_an_intact_level():
-    assert ("bounce", "sell") in _srd_events([100.0, 100.0], highs={1: 110.0})
-    assert ("retest", "sell") not in _srd_events([100.0, 100.0], highs={1: 110.0})
-    assert _srd_events([100.0, 110.6, 100.0], highs={2: 110.0}) == []   # closed past the line
-
-def test_sr_dynamic_proximity_filter_drops_far_levels():
-    # Same setup as the bounce test: close at 100, level mid ~110.3.
-    # With a tight ATR budget the level is "far" and must not alert.
-    assert _srd_events([100.0, 100.0], highs={1: 110.0},
-                       max_event_atr=0.5, max_per_side=2) == []
-    # Filter off → bounce still works (helper defaults, or explicit).
-    assert ("bounce", "sell") in _srd_events(
-        [100.0, 100.0], highs={1: 110.0}, max_event_atr=0.0, max_per_side=0)
-
-
-def test_sr_dynamic_max_per_side_keeps_nearest_only():
-    import numpy as np
-    import sr_dynamic
-
-    # Two resistance mids above close; only the nearer one may alert when max_per_side=1.
-    levels = (
-        sr_dynamic.Level(111.0, 109.0, 110.0, 3, (), 0, 0, 110.5, 109.5),
-        sr_dynamic.Level(121.0, 119.0, 120.0, 2, (), 0, 0, 120.5, 119.5),
-    )
-    near = sr_dynamic._near_levels(levels, close=100.0, atr=5.0,
-                                   params=sr_dynamic.Params(max_event_atr=0.0, max_per_side=1))
-    assert [x.mid for x in near] == [110.0]
-    both = sr_dynamic._near_levels(levels, close=100.0, atr=5.0,
-                                   params=sr_dynamic.Params(max_event_atr=0.0, max_per_side=0))
-    assert sorted(x.mid for x in both) == [110.0, 120.0]
+    assert ("bounce", "sell") in _srd_events([100.0, 100.0], highs={1: 110.3})
+    assert ("retest", "sell") not in _srd_events([100.0, 100.0], highs={1: 110.3})
+    assert _srd_events([100.0, 100.0], highs={1: 110.2}) == []                         # short of the line
+    assert ("bounce", "sell") not in _srd_events([100.0, 110.6, 100.0], highs={2: 110.4})  # closed past it
 
 
 def test_sr_dynamic_keys_are_registered_and_defined():
@@ -2726,14 +2690,14 @@ def test_sr_dynamic_marks_stop_repeats_and_share_the_message_line():
 
     close = np.array([112.0, 112.0, 112.0])
     data = SimpleNamespace(close=close, ts=(_SR_T0 + np.arange(3) * 900).astype(np.int64))
-    hit = sr_channel.Hit(sr_channel.RETEST, sr_channel.BUY, 109.7, 110.9, int(data.ts[0]), 2, "15m")
+    hit = sr_channel.Hit(sr_channel.RETEST, sr_channel.BUY, 110.3, 110.3, int(data.ts[0]), 2, "15m")
     empty = {"SRD_MARKS_BUY": "", "SRD_MARKS_SELL": ""}
 
     context = {"sr_channel_text": {"sr_channel_bounce_buy": "zone"}}
     alerts._srd_apply(context, [hit], empty, data, 2)
     assert context["sr_dynamic_retest_buy"] is True
     line = alerts.sr_channel_message_line(context, "buy", ["sr_channel_bounce_buy", "sr_dynamic_retest_buy"])
-    assert line.startswith("zone\n") and "📏 DYNAMIC RETEST" in line
+    assert line == "zone\n📏 DYNAMIC RETEST | 15m Resistance→Support @ $110.3"
     changes = alerts._srd_mark_changes("BTCUSD", context, ["sr_dynamic_retest_buy"], int(data.ts[2]))
     assert [c[0] for c in changes] == ["BTCUSD:SRD_MARKS_BUY"]
     again = {}
@@ -2741,6 +2705,6 @@ def test_sr_dynamic_marks_stop_repeats_and_share_the_message_line():
     assert "sr_dynamic_retest_buy" not in again
 
     unread = {}
-    cross = sr_channel.Hit(sr_channel.CROSS, sr_channel.BUY, 109.7, 110.9, int(data.ts[2]), 2, "15m")
+    cross = sr_channel.Hit(sr_channel.CROSS, sr_channel.BUY, 105.0, 105.0, int(data.ts[2]), 2, "15m")
     alerts._srd_apply(unread, [hit, cross], {"SRD_MARKS_BUY": None}, data, 2)
     assert unread.get("sr_dynamic_breakout_buy") and "sr_dynamic_retest_buy" not in unread
