@@ -6658,7 +6658,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                         },
                     }, None
 
-                # ��─ Reached only when reconfirm is True AND mark_agrees is True ──
+                # ─ Reached only when reconfirm is True AND mark_agrees is True ──
                 # 1. Hand outcome recording + ACTIVE activations to the dispatcher;
                 #    it runs them only after the Telegram send succeeds.
                 if cfg.ENABLE_WIN_RATE_FILTER:

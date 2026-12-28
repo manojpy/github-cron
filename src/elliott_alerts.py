@@ -404,8 +404,7 @@ def _outcome_kwargs(pair: str, s: WaveSetup, disposition: str) -> Dict[str, Any]
         "context": _jsonable(_context(s, disposition)),
     }
 
-
-# ── claims ───────────────────────���────────────────────────────────────
+# ── claims ───────────────────────────────────────────────────────────
 # A claim's value is this run's token, not "1". Attempt 1 is a plain SET NX EX
 # (one command per name, exactly like claim_notice). Only if that pipeline's
 # reply is lost does attempt 2 run the Lua below, which treats a key already
