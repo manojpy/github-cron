@@ -822,16 +822,18 @@ def calculate_pivot_levels_numpy(high: np.ndarray, low: np.ndarray, close: np.nd
             return piv
 
         P = (H_prev + L_prev + C_prev) / 3.0
+        # Traditional (floor-trader) pivots — Pine "Pivot Points Standard",
+        # kind = TRADITIONAL. Deliberately NOT Classic: R3/S3 use
+        # 2P + (H - 2L) and 2P - (2H - L), not P ± 2*range.
         piv.update({
             "P": P,
-            "R1": P + rng_prev * 0.382,
-            "R2": P + rng_prev * 0.618,
-            "R3": P + rng_prev,
-            "S1": P - rng_prev * 0.382,
-            "S2": P - rng_prev * 0.618,
-            "S3": P - rng_prev,
+            "R1": 2.0 * P - L_prev,
+            "S1": 2.0 * P - H_prev,
+            "R2": P + (H_prev - L_prev),
+            "S2": P - (H_prev - L_prev),
+            "R3": 2.0 * P + (H_prev - 2.0 * L_prev),
+            "S3": 2.0 * P - (2.0 * H_prev - L_prev),
         })
-
         if cfg.DEBUG_MODE:
             logger.debug(
                 f"✅ Pivots calculated | H={H_prev:.2f} L={L_prev:.2f} "
