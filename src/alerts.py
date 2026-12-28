@@ -9,7 +9,7 @@ import logging
 import aiohttp
 from enum import StrEnum
 from dataclasses import dataclass, field
-from typing import Dict, Any, Mapping, Optional, Sequence, Tuple, List, Set, Callable, Union, Awaitable, cast
+from typing import Dict, Any, Optional, Tuple, List, Set, Callable, Union, Awaitable, cast
 import numpy as np
 
 StateChange = Tuple[str, str, Optional[int]]
@@ -504,9 +504,8 @@ _SRD_KEY_OF: Dict[Tuple[str, str], str] = {
     (sr_channel.CROSS, sr_channel.BUY): "sr_dynamic_breakout_buy",
     (sr_channel.CROSS, sr_channel.SELL): "sr_dynamic_breakdown_sell",
 }
-# Order in which the timeframes of one SR Dynamic event are listed ("15m/1H").
-_SRD_TF_RANK: Dict[str, int] = {"15m": 0, "1H": 1, "4H": 2}
 # Both S/R families raise their flag on the event candle only and are de-duplicated by marks.
+
 _SR_EVENT_KEYS = SR_CHANNEL_KEYS | SR_DYNAMIC_KEYS
 
 def _srd_params() -> sr_dynamic.Params:
@@ -514,12 +513,8 @@ def _srd_params() -> sr_dynamic.Params:
         period=int(cfg.SR_DYNAMIC_PIVOT_PERIOD), source=str(cfg.SR_DYNAMIC_SOURCE),
         max_pivots=int(cfg.SR_DYNAMIC_MAX_PIVOTS), width_pct=float(cfg.SR_DYNAMIC_CHANNEL_WIDTH_PCT),
         max_levels=int(cfg.SR_DYNAMIC_MAX_LEVELS), min_strength=int(cfg.SR_DYNAMIC_MIN_STRENGTH),
-        buffer_atr=float(cfg.SR_DYNAMIC_BUFFER_ATR), loopback=int(cfg.SR_DYNAMIC_LOOPBACK),
-        touch_pct=float(cfg.SR_DYNAMIC_TOUCH_PCT),
-        max_event_atr=float(cfg.SR_DYNAMIC_MAX_EVENT_ATR),
-        max_per_side=int(cfg.SR_DYNAMIC_MAX_PER_SIDE),
+        loopback=int(cfg.SR_DYNAMIC_LOOPBACK),
     )
-
 def _srd_mark_params() -> sr_channel.Params:
     return sr_channel.Params(loopback=int(cfg.SR_DYNAMIC_LOOPBACK),
                              rearm_pct=float(cfg.SR_DYNAMIC_REARM_PCT))
@@ -531,19 +526,18 @@ def _srd_mode_on(hit: sr_channel.Hit) -> bool:
         return bool(cfg.ENABLE_SR_DYNAMIC_RETEST)
     return bool(cfg.ENABLE_SR_DYNAMIC_BREAKOUT)
 
-def _srd_describe(hit: sr_channel.Hit, tfs: Optional[str] = None) -> str:
-    """The alert line of one SR Dynamic event. `tfs` replaces the hit's own timeframe label
-    when one line stands for the same event on several timeframes ("15m/1H")."""
-    buy = hit.side == sr_channel.BUY
-    tfs = tfs or hit.tfs
-    if hit.mode == sr_channel.BOUNCE:
-        what = f"BOUNCE | {tfs} {'Support' if buy else 'Resistance'}"
-    elif hit.mode == sr_channel.RETEST:
-        what = f"RETEST | {tfs} {'Resistance→Support' if buy else 'Support→Resistance'}"
+def _srd_describe(hits: List[sr_channel.Hit]) -> str:
+    """The alert line for one event on one side; several lines hit by one candle share it.
+    Prices keep every digit of the line, so they read the same as the chart labels."""
+    mode, buy = hits[0].mode, hits[0].side == sr_channel.BUY
+    if mode == sr_channel.BOUNCE:
+        what = f"BOUNCE | 15m {'Support' if buy else 'Resistance'}"
+    elif mode == sr_channel.RETEST:
+        what = f"RETEST | 15m {'Resistance→Support' if buy else 'Support→Resistance'}"
     else:
-        what = f"BREAKOUT | {tfs} Resistance" if buy else f"BREAKDOWN | {tfs} Support"
-    return (f"📏 DYNAMIC {what} @ {_format_level_price(hit.mid)} "
-            f"(band {_format_level_price(hit.lo)} – {_format_level_price(hit.hi)}, pivots {hit.strength})")
+        what = "BREAKOUT | 15m Resistance" if buy else "BREAKDOWN | 15m Support"
+    prices = ", ".join(f"${x.mid:.10g}" for x in sorted(hits, key=lambda x: x.mid, reverse=not buy))
+    return f"📏 DYNAMIC {what} @ {prices}"
 
 def _srd_apply(context: Dict[str, Any], hits: List[sr_channel.Hit], raw: Dict[str, Optional[str]],
                data_15m: Any, i15: int) -> None:
@@ -565,16 +559,14 @@ def _srd_apply(context: Dict[str, Any], hits: List[sr_channel.Hit], raw: Dict[st
             side_hits, marks[side], data_15m.close, data_15m.ts, i15, params,
             retest_on=bool(cfg.ENABLE_SR_DYNAMIC_RETEST), bounce_on=bool(cfg.ENABLE_SR_DYNAMIC_BOUNCE)))
     live = [h for h in live if _srd_mode_on(h)]
-    # One line per alert key. The same event on several timeframes shares it: the level shown is
-    # the shortest timeframe's (then the strongest), the label lists every timeframe ("15m/1H").
     by_key: Dict[str, List[sr_channel.Hit]] = {}
     for h in live:
         by_key.setdefault(_SRD_KEY_OF[(h.mode, h.side)], []).append(h)
     texts: Dict[str, str] = {}
     for key, group in by_key.items():
-        group.sort(key=lambda x: (_SRD_TF_RANK.get(x.tfs, len(_SRD_TF_RANK)), -x.strength))
-        texts[key] = _srd_describe(group[0], "/".join(dict.fromkeys(x.tfs for x in group)))
+        texts[key] = _srd_describe(group)
         context[key] = True
+
     # One text map for both families, so sr_channel_message_line() carries these lines too.
     context["sr_channel_text"] = {**(context.get("sr_channel_text") or {}), **texts}
     context["sr_dynamic_hits"] = live
@@ -592,21 +584,13 @@ def _srd_mark_changes(pair: str, context: Dict[str, Any], sent_keys: List[str], 
             out.append((f"{pair}:SRD_MARKS_{side.upper()}", json_dumps(new), None))
     return out
 
-def _srd_htf_levels(pair: str) -> Dict[str, Sequence[sr_dynamic.Level]]:
-    """The 1H / 4H level sets of this run for `pair` that are switched on and available."""
-    have = sr_dynamic.HTF.get(pair) or {}
-    return {tf: have[tf] for tf, on in (("1H", cfg.ENABLE_SR_DYNAMIC_1H), ("4H", cfg.ENABLE_SR_DYNAMIC_4H))
-            if on and tf in have}
-
-def _srd_level_log(data_15m: Any, i15: int, htf: Optional[Mapping[str, Sequence[sr_dynamic.Level]]] = None) -> str:
-    """The levels on the last closed candle, for comparing with a chart."""
+def _srd_level_log(data_15m: Any, i15: int) -> str:
+    """The lines on the last closed candle, for comparing with a chart."""
     n = i15 + 1
     snaps = sr_dynamic.replay(data_15m.open[:n], data_15m.high[:n], data_15m.low[:n],
                               data_15m.close[:n], data_15m.ts[:n], _srd_params())
-    sets = [("15m", sr_dynamic.levels_at(snaps, i15))] + list((htf or {}).items())
-    return " | ".join(
-        f"{tf}: " + (", ".join(f"{x.mid:.10g} x{x.strength}" for x in sorted(lv, key=lambda x: -x.mid)) or "none")
-        for tf, lv in sets)
+    levels = sorted(sr_dynamic.levels_at(snaps, i15), key=lambda x: -x.mid)
+    return ", ".join(f"{x.mid:.10g}" for x in levels) or "none"
 
 def _format_price(price: Any) -> str:
     """Format a price with enough precision to be useful for low-priced pairs.
@@ -1191,7 +1175,7 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"ppo_adaptive_down","title":"🔴 PPO cross▼static","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and (ppo.get("prev",np.nan)>=-Constants.PPO_CROSS_STATIC) and (ppo.get("curr",np.nan)<-Constants.PPO_CROSS_STATIC) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"PPO {ppo.get('curr',0):.2f} vs static {-Constants.PPO_CROSS_STATIC:.2f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":["ppo","ppo_alerts"]},
     {"key":"rsi_cross_adaptive_up","title":"🟢 RSI▲static","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and (rsi.get("curr",50)>rsi.get("ema_curr",50)) and (rsi.get("prev",50)<=Constants.RSI_CROSS_STATIC_BUY) and (rsi.get("curr",50)>Constants.RSI_CROSS_STATIC_BUY) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"RSI {rsi.get('curr',50):.2f} ▲{Constants.RSI_CROSS_STATIC_BUY:g} | EMA5 {rsi.get('ema_curr',50):.2f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":["rsi","rsi_alerts"]},
     {"key":"rsi_cross_adaptive_down","title":"🔴 RSI▼static","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and (rsi.get("curr",50)<rsi.get("ema_curr",50)) and (rsi.get("prev",50)>=Constants.RSI_CROSS_STATIC_SELL) and (rsi.get("curr",50)<Constants.RSI_CROSS_STATIC_SELL) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"RSI {rsi.get('curr',50):.2f} ▼{Constants.RSI_CROSS_STATIC_SELL:g} | EMA5 {rsi.get('ema_curr',50):.2f} | PPOgate {ctx.get('ppo_gate_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":["rsi","rsi_alerts"]},
-    {"key":"hist_rma_buy","title":"🔵⬆️ RMA Rev BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and ctx.get("hist_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Hist ({ctx.get('hist_curr',0):.4f}) | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":[]},
+    {"key":"hist_rma_buy","title":"🔵⬆����������� RMA Rev BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and ctx.get("hist_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Hist ({ctx.get('hist_curr',0):.4f}) | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":[]},
     {"key":"hist_rma_sell","title":"🟣 ⬇️ RMA Rev SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and ctx.get("hist_reversal_sell",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Hist ({ctx.get('hist_curr',0):.4f}) | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":[]},
     {"key":"ppohist_buy","title":"🟢🔥 PPO Rev BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and ctx.get("ppohist_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"PPOHist ({ctx.get('ppohist_curr',0):.4f}) | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":["ppohist"]},
     {"key":"ppohist_sell","title":"🔴🔥 PPO Rev SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and ctx.get("ppohist_reversal_sell",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"PPOHist ({ctx.get('ppohist_curr',0):.4f}) | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":["ppohist"]},
@@ -1732,7 +1716,7 @@ async def send_trade_close_notices(sdb: RedisStateStore, telegram_queue: Telegra
             continue
         hit = e.get("hit_ts")
         when = (
-            f"{format_ist_time(int(hit), '%H:%M')}–{format_ist_time(int(hit) + 900, '%H:%M')} candle"
+            f"{format_ist_time(int(hit), '%H:%M')}��{format_ist_time(int(hit) + 900, '%H:%M')} candle"
             if hit else "latest candle"
         )
         lines.append(
@@ -4255,47 +4239,41 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         logger_pair.warning(f"[{pair_name}] SR zones: {', '.join(_sr_notes)}")
                 except Exception as _sr_exc:
                     logger_pair.warning(f"[{pair_name}] SR channel evaluation failed: {_sr_exc!r}")
-
-        # ── SR Dynamic (15m, 1H and 4H lines): raw events; with BUY and SELL both off it only logs levels ──
+        # ── SR Dynamic (15m lines): raw events; with BUY and SELL both off it only logs levels ──
         srd_hits: List[sr_channel.Hit] = []
         if cfg.ENABLE_SR_DYNAMIC_ALERTS:
             try:
                 _srd_buy = bool(cfg.ENABLE_SR_DYNAMIC_BUY and is_green and buy_common_relaxed_wick)
                 _srd_sell = bool(cfg.ENABLE_SR_DYNAMIC_SELL and is_red and sell_common_relaxed_wick)
                 _srd_log_only = not (cfg.ENABLE_SR_DYNAMIC_BUY or cfg.ENABLE_SR_DYNAMIC_SELL)
-                _srd_htf = _srd_htf_levels(pair_name)
                 if _srd_log_only or cfg.DEBUG_MODE:
-                    _srd_levels = await asyncio.to_thread(_srd_level_log, data_15m, i15, _srd_htf)
+                    _srd_levels = await asyncio.to_thread(_srd_level_log, data_15m, i15)
                     logger_pair.info(f"[{pair_name}] SR Dynamic levels: {_srd_levels}")
-                if cfg.ENABLE_SR_DYNAMIC_BUY or cfg.ENABLE_SR_DYNAMIC_SELL:
-                    _srd_off = [tf for tf, on in (("1H", cfg.ENABLE_SR_DYNAMIC_1H), ("4H", cfg.ENABLE_SR_DYNAMIC_4H))
-                                if on and tf not in _srd_htf]
-                    if _srd_off:
-                        logger_pair.warning(f"[{pair_name}] SR Dynamic: {', '.join(_srd_off)} levels unavailable, "
-                                            f"not evaluated on {'that timeframe' if len(_srd_off) == 1 else 'those timeframes'}")
+                if not _srd_log_only:
                     # One scan for both enabled sides; the candle colour and the common trend / wick gate
                     # then decide which events go on. Events held back here are logged, so a quiet
                     # SR Dynamic can be told from a blocked one.
                     _srd_raw = await asyncio.to_thread(
                         sr_dynamic.scan, data_15m.open, data_15m.high, data_15m.low,
                         data_15m.close, data_15m.ts, i15, _srd_params(),
-                        buy=bool(cfg.ENABLE_SR_DYNAMIC_BUY), sell=bool(cfg.ENABLE_SR_DYNAMIC_SELL),
-                        htf=_srd_htf)
+                        buy=bool(cfg.ENABLE_SR_DYNAMIC_BUY), sell=bool(cfg.ENABLE_SR_DYNAMIC_SELL))
                     _srd_held: List[str] = []
                     for _h in _srd_raw:
-                        logger_pair.info(
-                            f"[{pair_name}] SR Dynamic event: {_srd_describe(_h)} | "
-                            f"close {float(data_15m.close[i15 - 1]):.10g} -> {float(data_15m.close[i15]):.10g}")
                         _is_b = _h.side == sr_channel.BUY
                         if _srd_buy if _is_b else _srd_sell:
                             srd_hits.append(_h)
                         else:
                             _why = ("candle colour" if not (is_green if _is_b else is_red)
                                     else "trend / wick gate")
-                            _srd_held.append(f"{_h.mode} {_h.side} {_h.tfs} ({_why})")
-                    if _srd_held:
-                        logger_pair.info(f"[{pair_name}] SR Dynamic: held back before dispatch: "
-                                         f"{', '.join(_srd_held)}")
+                            _srd_held.append(f"{_h.mode} {_h.side} {_h.mid:.10g} ({_why})")
+                    if _srd_raw:
+                        _srd_levels = await asyncio.to_thread(_srd_level_log, data_15m, i15)
+                        logger_pair.info(
+                            f"[{pair_name}] SR Dynamic events: "
+                            f"{', '.join(f'{x.mode} {x.side} {x.mid:.10g}' for x in _srd_raw)} | "
+                            f"close {float(data_15m.close[i15 - 1]):.10g} -> {float(data_15m.close[i15]):.10g} | "
+                            f"lines {_srd_levels}"
+                            + (f" | held back before dispatch: {', '.join(_srd_held)}" if _srd_held else ""))
             except Exception as _srd_exc:
                 logger_pair.warning(f"[{pair_name}] SR Dynamic evaluation failed: {_srd_exc!r}")
         pullback_confirm_buy, pullback_confirm_sell = False, False

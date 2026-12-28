@@ -38,7 +38,6 @@ from state import (
 )
 from gates import GateResult, compute_confluence_score, _eval_gate, _resolve_pair_outcomes
 import sr_channel
-import sr_dynamic
 import threshold_engine as engine
 from brain_engine import BrainEngine
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, record_kill_switch_shadow
@@ -48,7 +47,7 @@ _ALERT_ONLY_MODE: bool = False
 from feedback import load_open_positions, poll_feedback, release_closed_auto_positions
 
 from alerts import (
-    TelegramQueue, _eval_alerts, _apply_and_dispatch_alerts, escape_markdown_v2, _srd_params,
+    TelegramQueue, _eval_alerts, _apply_and_dispatch_alerts, escape_markdown_v2,
     DEDUP_STATS, reset_dedup_stats, DLQ_STATS, reset_dlq_stats, replay_telegram_dlq, format_dedup_summary,
     send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch, send_hidden_div_headsup,
     send_blocked_confirm_notices,
@@ -222,74 +221,6 @@ async def _load_sr_base(fetcher: DataFetcher, state_db: RedisStateStore, symbols
             f"unavailable={len(missing)}" + (f" ({', '.join(missing)})" if missing else ""))
     except Exception as e:
         logger_main.warning(f"SR history load failed, no SR alerts for the rest: {e!r}")
-
-async def _load_srd_htf(fetcher: DataFetcher, state_db: RedisStateStore, symbols: List[str],
-                        reference_time: int) -> None:
-    """Fill sr_dynamic.HTF for this run: each pair's SR Dynamic levels on 1H and 4H candles at the
-    last closed candle of that timeframe. They change only when such a candle closes, so a pair's
-    levels are built from a fresh candle fetch once per candle and cached; other runs only read
-    the cache. A pair or timeframe without levels has no SR Dynamic events on it this run.
-    Never raises."""
-    sr_dynamic.HTF.clear()
-    try:
-        frames = [(name, sec) for name, sec, on in (
-            ("1H", sr_dynamic.H1_SEC, cfg.ENABLE_SR_DYNAMIC_1H),
-            ("4H", sr_dynamic.H4_SEC, cfg.ENABLE_SR_DYNAMIC_4H)) if on]
-        if not frames or not symbols:
-            return
-        params = _srd_params()
-        bars = int(cfg.SR_DYNAMIC_HTF_BARS)
-        signal_close = reference_time // sr_channel.BAR_SEC * sr_channel.BAR_SEC
-        tag = (f"{params.period}:{params.source}:{params.max_pivots}:{params.width_pct}:"
-               f"{params.max_levels}:{params.min_strength}:{params.buffer_atr}:{bars}")
-        # (symbol, timeframe, seconds, open time of its last closed candle, cache key)
-        jobs = []
-        for name, sec in frames:
-            last_open = signal_close // sec * sec - sec
-            jobs += [(s, name, sec, last_open, f"srdhtf:{tag}:{name}:{s}:{last_open}") for s in symbols]
-        cached = await state_db.batch_get_metadata([job[4] for job in jobs])
-        misses = []
-        for job in jobs:
-            raw = cached.get(job[4])
-            if raw:
-                try:
-                    sr_dynamic.HTF.setdefault(job[0], {})[job[1]] = sr_dynamic.levels_from_json(raw)
-                    continue
-                except Exception:
-                    pass
-            misses.append(job)
-
-        async def build(job: Any) -> Optional[str]:
-            symbol, name, sec, last_open, _key = job
-            try:
-                response = await fetcher.fetch_candles(symbol, str(sec // 60), bars, signal_close)
-                if not isinstance(response, dict):
-                    return None
-                data = parse_candles_to_numpy(response, label=f"{symbol} SRD {name}")
-                if data is None:
-                    return None
-                levels = await asyncio.to_thread(
-                    sr_dynamic.htf_levels, data.open, data.high, data.low, data.close, data.ts,
-                    last_open, params)
-                if levels is None:
-                    return None
-                sr_dynamic.HTF.setdefault(symbol, {})[name] = levels
-                return sr_dynamic.levels_to_json(levels)
-            except Exception as e:
-                logger_main.warning(f"SR Dynamic {name} levels failed for {symbol}: {e!r}")
-                return None
-
-        built = await asyncio.gather(*(build(job) for job in misses))
-        fresh = {job[4]: raw for job, raw in zip(misses, built) if raw}
-        if fresh:
-            await state_db.batch_set_metadata(fresh, ttl=sr_dynamic.H4_SEC + 3600)
-        counts = {name: sum(1 for v in sr_dynamic.HTF.values() if name in v) for name, _ in frames}
-        logger_main.info(
-            f"📏 SR Dynamic HTF levels: cached={len(jobs) - len(misses)} built={len(fresh)} "
-            f"unavailable={len(jobs) - sum(counts.values())} | pairs with levels: "
-            + ", ".join(f"{name} {n}/{len(symbols)}" for name, n in counts.items()))
-    except Exception as e:
-        logger_main.warning(f"SR Dynamic HTF load failed, 15m levels only for the rest: {e!r}")
 
 async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: PriceData,
     data_daily: Optional[Dict[str, np.ndarray]], sdb: RedisStateStore, telegram_queue: TelegramQueue, correlation_id: str,
@@ -982,14 +913,6 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             _load_sr_base(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
     else:
         sr_channel.BASE.clear()
-    srd_htf_task = None
-    if (cfg.ENABLE_SR_DYNAMIC_ALERTS and (cfg.ENABLE_SR_DYNAMIC_1H or cfg.ENABLE_SR_DYNAMIC_4H)
-            and valid_tasks):
-        srd_htf_task = asyncio.ensure_future(
-            _load_srd_htf(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
-    else:
-        sr_dynamic.HTF.clear()
-
     if fetch_daily and daily_symbols:
         day_key = get_utc_date_key(reference_time)
         seconds_into_utc_day = reference_time % 86400
@@ -1048,8 +971,6 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             all_candles.setdefault(symbol, {})["D"] = daily_data
     if sr_base_task is not None:
         await sr_base_task
-    if srd_htf_task is not None:
-        await srd_htf_task
 
     # Expose cache stats for structured run summary
     _daily_cache_stats = {
