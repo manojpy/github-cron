@@ -2708,3 +2708,78 @@ def test_sr_dynamic_marks_stop_repeats_and_share_the_message_line():
     cross = sr_channel.Hit(sr_channel.CROSS, sr_channel.BUY, 105.0, 105.0, int(data.ts[2]), 2, "15m")
     alerts._srd_apply(unread, [hit, cross], {"SRD_MARKS_BUY": None}, data, 2)
     assert unread.get("sr_dynamic_breakout_buy") and "sr_dynamic_retest_buy" not in unread
+
+
+# ======================================================================
+# Traditional daily pivots (deliberate Fib -> Traditional switch)
+# Pine "Pivot Points Standard": Type=Traditional, Daily, daily-based values.
+# Locks the NEW formula so a future edit cannot silently revert to 0.382/0.618.
+# ======================================================================
+from indicators import calculate_pivot_levels_numpy
+
+_PIVOT_DAY = 86400
+_PIVOT_Y0 = 1_700_000_000 // _PIVOT_DAY * _PIVOT_DAY      # a UTC midnight = "yesterday 00:00"
+_PIVOT_ZERO = {k: 0.0 for k in ("P", "R1", "R2", "R3", "S1", "S2", "S3")}
+
+
+def _pivot_cfg(monkeypatch):
+    """Pin the two config values the pivot day-gate reads (no config-default dependence)."""
+    monkeypatch.setattr(cfg, "MIN_CANDLES_PER_DAY", 94, raising=False)
+    monkeypatch.setattr(cfg, "DAILY_RESET_BUFFER_SEC", 300, raising=False)
+
+
+def _pivot_inputs(h=110.0, l=90.0, c=100.0, include_yesterday=True):
+    """Daily bars: yesterday (H/L/C given) + today's FORMING bar with absurd
+    extremes that must never leak into the levels. 96 closed 15m candles cover
+    yesterday so is_previous_day_complete() passes; ref = today 00:06 UTC."""
+    y0 = _PIVOT_Y0
+    ts15 = (y0 + np.arange(96) * 900).astype(np.int64)
+    prev_ts = y0 if include_yesterday else y0 - _PIVOT_DAY
+    ts_d = np.array([prev_ts, y0 + _PIVOT_DAY], dtype=np.int64)
+    h_d = np.array([h, 999.0])
+    l_d = np.array([l, 1.0])
+    c_d = np.array([c, 50.0])
+    ref = y0 + _PIVOT_DAY + 360
+    return h_d, l_d, c_d, ts_d, ts15, ref
+
+
+def test_pivot_traditional_matches_pine(monkeypatch):
+    # H=110 L=90 C=100 -> P=100. Traditional (NOT Classic: Classic R3 would be 140).
+    _pivot_cfg(monkeypatch)
+    piv = calculate_pivot_levels_numpy(*_pivot_inputs())
+    expected = {"P": 100.0, "R1": 110.0, "S1": 90.0,
+                "R2": 120.0, "S2": 80.0, "R3": 130.0, "S3": 70.0}
+    assert set(piv) == set(expected)
+    for k, v in expected.items():
+        assert piv[k] == pytest.approx(v, abs=1e-9), f"{k}: got {piv[k]}, want {v}"
+
+
+def test_pivot_not_fibonacci(monkeypatch):
+    # Regression lock: the old 0.382/0.618/1.0 range multipliers must not return.
+    _pivot_cfg(monkeypatch)
+    piv = calculate_pivot_levels_numpy(*_pivot_inputs())
+    p, rng = 100.0, 20.0
+    assert abs(piv["R1"] - (p + 0.382 * rng)) > 1.0     # fib 107.64 vs traditional 110
+    assert abs(piv["R2"] - (p + 0.618 * rng)) > 1.0     # fib 112.36 vs traditional 120
+    assert abs(piv["R3"] - (p + 1.000 * rng)) > 1.0     # fib 120    vs traditional 130
+    assert abs(piv["S1"] - (p - 0.382 * rng)) > 1.0
+    assert abs(piv["S2"] - (p - 0.618 * rng)) > 1.0
+    assert abs(piv["S3"] - (p - 1.000 * rng)) > 1.0
+
+
+def test_pivot_day_gate_fails_closed_unchanged(monkeypatch):
+    # Guards untouched by the formula switch: no yesterday daily bar -> all zeros
+    # (never an older day's fallback); <2 daily bars -> all zeros.
+    _pivot_cfg(monkeypatch)
+    h_d, l_d, c_d, ts_d, ts15, ref = _pivot_inputs(include_yesterday=False)
+    assert calculate_pivot_levels_numpy(h_d, l_d, c_d, ts_d, ts15, ref) == _PIVOT_ZERO
+    assert calculate_pivot_levels_numpy(h_d[-1:], l_d[-1:], c_d[-1:], ts_d[-1:], ts15, ref) == _PIVOT_ZERO
+
+
+def test_pivot_nonpositive_levels_still_zeroed(monkeypatch):
+    # Traditional S2/S3 can go negative on a wide-range day; the existing
+    # non-positive guard keeps zeroing them (that level's alerts stay off).
+    _pivot_cfg(monkeypatch)
+    piv = calculate_pivot_levels_numpy(*_pivot_inputs(h=110.0, l=10.0, c=100.0))
+    assert piv["S2"] == 0.0 and piv["S3"] == 0.0
+    assert piv["P"] > 0.0 and piv["R1"] > 0.0 and piv["S1"] > 0.0
