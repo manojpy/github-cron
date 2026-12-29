@@ -31,7 +31,7 @@ class BotConfig(BaseModel):
     DEBUG_MODE: bool = Field(default=False)
     SEND_TEST_MESSAGE: bool = Field(default=False, description="Send test message on startup")
     BOT_NAME: str = "Unified Alert Bot"
-    PAIRS: List[str] = Field(default=["ETHUSD", "AVAXUSD", "XRPUSD", "BNBUSD", "LTCUSD", "DOTUSD", "ADAUSD", "SUIUSD", "AAVEUSD", "SOLUSD", "PAXGUSD", "PIPPINUSD", "RIVERUSD", "BLESSUSD", "BASEDUSD","SKYAIUSD","HUSD","EDENUSD","XAUTUSD", "ZECUSD", "LABUSD", "BTCUSD", "LINKUSD", "ARBUSD", "KITEUSD", "VVVUSD", "BEATUSD", "BILLUSD", "BCHUSD", "WLDUSD" ], min_length=1) 
+    PAIRS: List[str] = Field(default=["ETHUSD", "XRPUSD", "BNBUSD", "LTCUSD", "DOTUSD", "ADAUSD", "SUIUSD", "AAVEUSD", "SOLUSD", "PAXGUSD", "PIPPINUSD", "RIVERUSD", "BLESSUSD", "BASEDUSD","SKYAIUSD","HUSD","EDENUSD","XAUTUSD", "ZECUSD", "LABUSD", "BTCUSD", "LINKUSD", "ARBUSD", "KITEUSD", "VVVUSD", "BEATUSD", "BILLUSD", "BCHUSD", "WLDUSD" ], min_length=1) 
     PPO_FAST: int = Field(default=7, ge=1, le=50, description="PPO fast period")
     PPO_SLOW: int = Field(default=16, ge=2, le=100, description="PPO slow period")
     PPO_SIGNAL: int = Field(default=5, ge=1, le=25, description="PPO signal period")
@@ -202,7 +202,7 @@ class BotConfig(BaseModel):
     ACTION_GATE_DRIFT_SCOPE: str = Field(default="per_key", pattern="^(global|per_key)$", description="What a CUSUM edge-decay alarm freezes. global = any alarm closes the action gate for everything (config patches AND re-enables). per_key = when the CUSUM layer is the ONLY failing layer, re-enabling an alert key whose own detector has no alarm may proceed; config patches stay frozen either way (they change settings shared by every key), and every other layer still blocks")
     PAIR_COHORTS: Dict[str, List[str]] = Field(
         default_factory=lambda: {
-            "large_cap": ["BTCUSD", "ETHUSD", "BNBUSD", "SOLUSD", "XRPUSD", "ADAUSD", "AVAXUSD", "LINKUSD", "DOTUSD", "LTCUSD", "BCHUSD"],
+            "large_cap": ["BTCUSD", "ETHUSD", "BNBUSD", "SOLUSD", "XRPUSD", "ADAUSD", "LINKUSD", "DOTUSD", "LTCUSD", "BCHUSD"],
             "mid_cap": ["SUIUSD", "AAVEUSD", "ARBUSD", "WLDUSD", "ZECUSD"],
             "gold_token": ["PAXGUSD", "XAUTUSD"],
             "low_cap": ["PIPPINUSD", "RIVERUSD", "BLESSUSD", "BASEDUSD", "SKYAIUSD", "HUSD", "EDENUSD", "LABUSD", "KITEUSD", "VVVUSD", "BEATUSD", "BILLUSD"],
@@ -1172,7 +1172,7 @@ def load_config() -> BotConfig:
         val = data.get(key, "")
         if not val or val.startswith("__SET_IN_"):
             print(f"❌ ERROR: Missing required config: {key}", file=sys.stderr)
-            print("❌ Set this in your CI/CD secrets (GitHub Actions → Secrets, GitLab → Variables)", file=sys.stderr)
+            print("❌ Set this in your CI/CD secrets (GitHub Actions �� Secrets, GitLab → Variables)", file=sys.stderr)
             sys.exit(1)
     try:
         return BotConfig(**data)
