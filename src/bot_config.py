@@ -1172,7 +1172,7 @@ def load_config() -> BotConfig:
         val = data.get(key, "")
         if not val or val.startswith("__SET_IN_"):
             print(f"❌ ERROR: Missing required config: {key}", file=sys.stderr)
-            print("❌ Set this in your CI/CD secrets (GitHub Actions �� Secrets, GitLab → Variables)", file=sys.stderr)
+            print("❌ Set this in your CI/CD secrets (GitHub Actions → Secrets, GitLab ��� Variables)", file=sys.stderr)
             sys.exit(1)
     try:
         return BotConfig(**data)
