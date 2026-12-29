@@ -1732,6 +1732,13 @@ def _reversal_trigger_at(o: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndar
     depth = top - low
     if depth <= 0 or depth < float(cfg_obj.REVTRIG_MIN_LEG_ATR) * a:
         return None
+    min_retr = float(cfg_obj.REVTRIG_MIN_RETRACE)
+    if min_retr > 0:
+        before = ll[max(0, ih - int(cfg_obj.REVTRIG_RETRACE_LOOKBACK)):ih + 1]
+        before = before[np.isfinite(before)]
+        whole = top - float(np.min(before)) if len(before) else 0.0
+        if whole <= 0 or depth < min_retr * whole:
+            return None             # a shallow dip inside a much larger move
     kind = "negates_prev" if negates_prev else ""
     if not kind and rev_fn is not None:
         rev_bull, rev_bear = rev_fn(k)

@@ -120,6 +120,9 @@ class BotConfig(BaseModel):
     SR_DYNAMIC_REQUIRE_OSC_GROUP: bool = Field(default=False, description="SR Dynamic: also require the oscillator group")
     FIB_REVERSAL_REQUIRE_OSC_GROUP: bool = Field(default=False, description="Fib Pivot Reversal (alerts and heads-ups): also require the oscillator group")
     ELLIOTT_REQUIRE_OSC_GROUP: bool = Field(default=False, description="All Elliott Wave alerts and heads-ups: also require the oscillator group")
+    STRONG_REVERSAL_REQUIRE_OSC_GROUP: bool = Field(default=False, description="True = the Strong Reversal alerts require the oscillator group (PPO gate / RSI guard / Momentum, any 1 of 3); False = they do not")
+    HIDDEN_DIV_REQUIRE_OSC_GROUP: bool = Field(default=False, description="True = the Hidden Divergence alerts and their heads-ups require the oscillator group; False = they do not")
+    EARLY_REVERSAL_REQUIRE_OSC_GROUP: bool = Field(default=False, description="True = the reversal TRIGGER heads-up (and the EARLY_REVERSAL_MODE trend memory) require the oscillator group; False = they do not")
     # SR Dynamic (sr_dynamic.py): LonesomeTheBlue 15m support / resistance lines
     ENABLE_SR_DYNAMIC_ALERTS: bool = Field(default=False, description="Master switch for the 15m SR Dynamic engine. Off until its levels have been checked against TradingView")
     ENABLE_SR_DYNAMIC_BUY: bool = Field(default=True, description="SR Dynamic: allow BUY alerts")
@@ -452,6 +455,8 @@ class BotConfig(BaseModel):
     REVERSAL_TRIGGER_MODE: str = Field(default="off", pattern="^(off|shadow|live)$", description="Early heads-up for the REVERSAL alerts (Strong Reversal, Fib Pivot Reversal), the same idea as the pullback trigger. On the close of the candle that turns a fall into a rise (SELL: a rally into a fall) while at least one of those reversal setups is present, BEFORE the trend / cloud / oscillator gate agrees, it names the level whose break confirms the turn and the level that voids it. Never an entry, never recorded, never changes when the normal alerts fire. off = nothing; shadow = candidate rows only, no Telegram; live = one heads-up message (sent with the pullback heads-ups)")
     REVTRIG_LOOKBACK_CANDLES: int = Field(default=24, ge=8, le=96, description="Closed 15m candles searched for the top of the move that the turn candle ends (the highest high for a BUY turn).")
     REVTRIG_MIN_LEG_ATR: float = Field(default=3.0, ge=0.5, le=20.0, description="The fall from that top to the low must be at least this many ATR_SHORT, so a small wiggle is not a reversal.")
+    REVTRIG_MIN_RETRACE: float = Field(default=0.0, ge=0.0, le=1.0, description="Reversal turn candle (Strong / Fib reversal and their heads-up): the fall must also give back at least this fraction of the whole move before it (top minus the lowest low of the REVTRIG_RETRACE_LOOKBACK candles before the top; mirrored for SELL). 0 = off")
+    REVTRIG_RETRACE_LOOKBACK: int = Field(default=48, ge=8, le=288, description="Candles before the top searched for the origin of the whole move (REVTRIG_MIN_RETRACE)")
     REVTRIG_MIN_LEG_BARS: int = Field(default=3, ge=1, le=20, description="Fewest candles between the top and the low of the move.")
     REVTRIG_MAX_BARS_FROM_LOW: int = Field(default=2, ge=0, le=6, description="The low must be the turn candle itself or at most this many candles before it, so the heads-up is the FIRST turn candle.")
     HEADSUP_ICHIMOKU_FILTER: str = Field(default="off", pattern="^(off|shadow|live)$", description="Ichimoku cloud filter for the pullback TRIGGER and hidden-divergence TRIGGER heads-ups and for the EARLY REVERSAL heads-ups (Strong / Fib / Order Block reversal heads-up, Elliott Wave 3 / 5 pullback reversal-candle heads-up, Elliott ABC heads-up). BUY needs the heads-up candle close ABOVE the 15m Ichimoku cloud and the future cloud green (Span A >= Span B); SELL needs the close BELOW the cloud and the future cloud red (Span A <= Span B). Same cloud and periods as ENABLE_ICHIMOKU_COMMON_FILTER (BIAS_ICHIMOKU_*), but this switch is independent of it and needs ICHIMOKU_CLOUD_ENABLED. Fails closed when the cloud is not ready. off = no filter. shadow = the heads-up is still sent, and a candidate row (headsup_ichimoku_shadow) records each one the filter would have blocked. live = a heads-up that fails the test is not sent (candidate row headsup_ichimoku_block). Pullback-trigger and hidden-divergence heads-ups are not affected")
@@ -1172,7 +1177,7 @@ def load_config() -> BotConfig:
         val = data.get(key, "")
         if not val or val.startswith("__SET_IN_"):
             print(f"❌ ERROR: Missing required config: {key}", file=sys.stderr)
-            print("❌ Set this in your CI/CD secrets (GitHub Actions → Secrets, GitLab ��� Variables)", file=sys.stderr)
+            print("❌ Set this in your CI/CD secrets (GitHub Actions → Secrets, GitLab ����� Variables)", file=sys.stderr)
             sys.exit(1)
     try:
         return BotConfig(**data)

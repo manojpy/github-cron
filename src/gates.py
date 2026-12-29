@@ -52,6 +52,9 @@ def osc_free_open(buy_no_osc: bool, sell_no_osc: bool) -> Tuple[bool, bool]:
         (cfg.ENABLE_SR_CHANNEL_ALERTS and not cfg.SR_CHANNEL_REQUIRE_OSC_GROUP)
         or (cfg.ENABLE_SR_DYNAMIC_ALERTS and not cfg.SR_DYNAMIC_REQUIRE_OSC_GROUP)
         or (cfg.ENABLE_FIB_REVERSAL_ALERT and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP)
+        or (cfg.ENABLE_STRONG_REVERSAL_ALERT and not cfg.STRONG_REVERSAL_REQUIRE_OSC_GROUP)
+        or (cfg.ENABLE_HIDDEN_DIV_ALERT and not cfg.HIDDEN_DIV_REQUIRE_OSC_GROUP)
+        or (cfg.REVERSAL_TRIGGER_MODE != "off" and not cfg.EARLY_REVERSAL_REQUIRE_OSC_GROUP)
     )
     return bool(any_free and buy_no_osc), bool(any_free and sell_no_osc)
 
@@ -394,7 +397,8 @@ def _cloud_group_decision(cirrus_ok: Optional[bool], gaussian_ok: Optional[bool]
         return False
     return sum(1 for v in enabled if v is True) >= need
 
-def _relaxed_trend_memory(gi: Dict[str, Any], d15: Any, d5: Any, i15: int, is_buy: bool, bars: int) -> bool:
+def _relaxed_trend_memory(gi: Dict[str, Any], d15: Any, d5: Any, i15: int, is_buy: bool, bars: int,
+                          osc_group: bool = True) -> bool:
     """True when the RELAXED trend gate (base trend + cloud group + oscillator group +
     Ichimoku common filter) held on at least one of the last `bars` closed 15m candles up to
     and including i15. The live relaxed flag also requires effective_cpr_ok; CPR is a daily
@@ -452,7 +456,7 @@ def _relaxed_trend_memory(gi: Dict[str, Any], d15: Any, d5: Any, i15: int, is_bu
             osc_ok = sum(osc) >= min(Constants.OSCILLATOR_GROUP_MIN_VOTES, len(osc))
         else:
             osc_ok = not (cfg.ENABLE_PPO_GATE or cfg.RSI_GUARD_ENABLED or cfg.MOMENTUM_OSCILLATOR_ENABLED)
-        if not osc_ok:
+        if osc_group and not osc_ok:
             continue
         # Ichimoku common filter
         if cfg.ENABLE_ICHIMOKU_COMMON_FILTER and cfg.ICHIMOKU_CLOUD_ENABLED:
@@ -1397,13 +1401,17 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             # Cheap pre-checks first. The trigger candle of a confirmed pullback closes green (buy) / red
             # (sell), so the two sides can never both be true. If the OPPOSITE relaxed trend is fully on
             # right now the trend has flipped, which is not a pullback, so the memory is void.
+            _er_osc = bool(cfg.EARLY_REVERSAL_REQUIRE_OSC_GROUP)
+            _er_now_buy = buy_trend_common_relaxed if _er_osc else buy_relaxed_no_osc
+            _er_now_sell = sell_trend_common_relaxed if _er_osc else sell_relaxed_no_osc
             early_trend_buy = bool(is_green) and not sell_trend_common_relaxed and (
-                bool(buy_trend_common_relaxed) or _relaxed_trend_memory(
-                    gate_indicators, data_15m, data_5m, i15, True, _mem))
+                bool(_er_now_buy) or _relaxed_trend_memory(
+                    gate_indicators, data_15m, data_5m, i15, True, _mem, _er_osc))
             early_trend_sell = bool(is_red) and not buy_trend_common_relaxed and (
-                bool(sell_trend_common_relaxed) or _relaxed_trend_memory(
-                    gate_indicators, data_15m, data_5m, i15, False, _mem))
+                bool(_er_now_sell) or _relaxed_trend_memory(
+                    gate_indicators, data_15m, data_5m, i15, False, _mem, _er_osc))
             # Drift guard: the helper is a looser copy of the live gate, so live relaxed True must
+
             # imply helper True. A violation means the live gate changed and the helper is stale.
             for _dg_flag, _dg_buy in ((buy_trend_common_relaxed, True), (sell_trend_common_relaxed, False)):
                 if _dg_flag and not _relaxed_trend_memory(

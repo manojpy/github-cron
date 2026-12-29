@@ -1183,9 +1183,9 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"tk_conversion_down","title":"🌐🔴 Tenkan Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Conv {ctx.get('tk_conversion_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":[]},
     {"key":"kijun_cross_up","title":"⚓🟢 Kijun Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("buy_common_relaxed_wick",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Base {ctx.get('tk_base_curr',0):.2f} | Wick {ctx.get('buy_wick_ratio',0)*100:.1f}%","requires":[]},
     {"key":"kijun_cross_down","title":"⚓🔴 Kijun Cross","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sell_common_relaxed_wick",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"Base {ctx.get('tk_base_curr',0):.2f} | Wick {ctx.get('sell_wick_ratio',0)*100:.1f}%","requires":[]},
-    {"key":"strong_reversal_buy","title":"🟢🔄 Strong Reversal BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("buy_common_relaxed_wick",False) and ctx.get("strong_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('reversal_pattern_name','Reversal candle')} confluence confirmed","requires":["strong_reversal"]},
-    {"key":"strong_reversal_sell","title":"🔴🔄 Strong Reversal SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("sell_common_relaxed_wick",False) and ctx.get("strong_reversal_sell",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('reversal_pattern_name','Reversal candle')} confluence confirmed","requires":["strong_reversal"]},
-    {"key":"fib_reversal_buy","title":"🟢🌀 Fib Pivot Reversal BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("fib_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('fib_reversal_reason') or 'Fibonacci zone reversal'}","requires":["fib_reversal"]},
+    {"key":"strong_reversal_buy","title":"🟢🔄 Strong Reversal BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("strong_gate_buy",ctx.get("buy_common_relaxed_wick",False)) and ctx.get("strong_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY) and (ctx.get("ppo_gate_curr",np.nan)<Constants.PPO_RSI_GUARD_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('reversal_pattern_name','Reversal candle')} confluence confirmed","requires":["strong_reversal"]},
+    {"key":"strong_reversal_sell","title":"🔴🔄 Strong Reversal SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("strong_gate_sell",ctx.get("sell_common_relaxed_wick",False)) and ctx.get("strong_reversal_sell",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL) and (ctx.get("ppo_gate_curr",np.nan)>Constants.PPO_RSI_GUARD_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('reversal_pattern_name','Reversal candle')} confluence confirmed","requires":["strong_reversal"]},
+    {"key":"fib_reversal_buy","title":"🟢🌀 Fib Pivot Reversal BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("fib_reversal_buy",False) and (ppo.get("curr",np.nan)<Constants.PPO_SIGNAL_CROSS_MAX_BUY or rsi.get("curr",np.nan)<Constants.RSI_SIGNAL_CROSS_MAX_BUY)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('fib_reversal_reason') or 'Fibonacci zone reversal'}","requires":["fib_reversal"]},   
     {"key":"fib_reversal_sell","title":"🔴🌀 Fib Pivot Reversal SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:(ctx.get("fib_reversal_sell",False) and (ppo.get("curr",np.nan)>Constants.PPO_SIGNAL_CROSS_MIN_SELL or rsi.get("curr",np.nan)>Constants.RSI_SIGNAL_CROSS_MIN_SELL)),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('fib_reversal_reason') or 'Fibonacci zone reversal'}","requires":["fib_reversal"]},
     {"key":"tl_break_buy","title":"🟢💥 Trendline Break BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_break_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_break_buy') or 'Trendline break'}","requires":["trendline","tl_break"]},
     {"key":"tl_break_sell","title":"🔴💥 Trendline Break SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("tl_break_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{(ctx.get('tl_reasons') or {}).get('tl_break_sell') or 'Trendline break'}","requires":["trendline","tl_break"]},
@@ -3343,7 +3343,8 @@ async def send_hidden_div_headsup(context: Dict[str, Any], gr: GateResult, sdb: 
                 kind="hidden_div_trigger", label="hidden divergence trigger"):
             continue
         if deliver and tier == "trigger":
-            _q_ok, _q_why = _headsup_quality_from_context(context, gr, side)
+            _q_ok, _q_why = _headsup_quality_from_context(
+                context, gr, side, osc_group=bool(cfg.HIDDEN_DIV_REQUIRE_OSC_GROUP))
             if not await _headsup_quality_allows(
                     sdb, gr.pair_name, side, int(gr.ts_curr), _q_ok, _q_why, _extra, logger_pair,
                     kind="hidden_div_trigger", label="hidden divergence trigger"):
@@ -3502,17 +3503,18 @@ async def _headsup_ichi_allows(sdb: RedisStateStore, pair: str, side: str, ts: i
     await sdb.log_candidate_event(pair, kind, side, int(ts), "headsup_ichimoku_block", extra)
     return False
 
-def _headsup_quality_from_context(context: Dict[str, Any], gr: GateResult, side: str) -> Tuple[bool, str]:
+def _headsup_quality_from_context(context: Dict[str, Any], gr: GateResult, side: str,
+                                  osc_group: bool = True) -> Tuple[bool, str]:
     """(ok, why) for HEADSUP_QUALITY_GATE_MODE on the trigger candle of a legacy heads-up:
     the shared *_common_relaxed_wick verdict (common-relaxed gate AND the relaxed wick-or-
     reversal test). Common-relaxed already includes CPR (effective_cpr_ok), trend, Ichimoku,
     and the 45m Gaussian filter when enabled. why names the first failing component when
     blocked (preferring 'cpr' when that is the failing piece)."""
-    ok = bool(context.get(f"{side}_common_relaxed_wick", False))
+    ok = bool(context.get(f"{side}_common_relaxed_wick" if osc_group else f"{side}_no_osc_wick", False))
     if ok or str(cfg.HEADSUP_QUALITY_GATE_MODE) == "off":
         return ok, ""
     try:
-        _detail = legacy_common_wick_check(gr.pair_name, gr.data_15m, gr.i15)[side]
+        _detail = legacy_common_wick_check(gr.pair_name, gr.data_15m, gr.i15, osc_group=osc_group)[side]
         why = str(_detail[1] or "gate")
         # Prefer an explicit CPR label when the snapshot says CPR is the first failure.
         if why in ("gate", "relaxed_common") and not bool((_detail[2] or {}).get("cpr", True)):
@@ -3619,14 +3621,8 @@ async def send_reversal_trigger(context: Dict[str, Any], gr: GateResult, sdb: Re
                 continue
         if not await _headsup_ichi_allows(sdb, gr.pair_name, side, int(gr.ts_curr), _ichi_ok, _extra, logger_pair):
             continue
-        _q_ok, _q_why = _headsup_quality_from_context(context, gr, side)
-        if not _q_ok and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP and context.get(f"{side}_no_osc_wick"):
-            # Only the Fib family is free of the oscillator group: it goes on alone.
-            _fib_only = [f for f in info["families"] if f["family"] == "fib_reversal"]
-            if _fib_only:
-                info = {**info, "families": _fib_only}
-                _extra["families"] = ["fib_reversal"]
-                _q_ok, _q_why = True, ""
+        _q_ok, _q_why = _headsup_quality_from_context(
+            context, gr, side, osc_group=bool(cfg.EARLY_REVERSAL_REQUIRE_OSC_GROUP))
         if not await _headsup_quality_allows(
                 sdb, gr.pair_name, side, int(gr.ts_curr), _q_ok, _q_why, _extra, logger_pair,
                 kind="reversal_trigger", label="reversal"):
@@ -4137,6 +4133,15 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         fib_osc = bool(cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP)
         fib_gate_buy = buy_common_relaxed_wick if fib_osc else buy_no_osc_wick
         fib_gate_sell = sell_common_relaxed_wick if fib_osc else sell_no_osc_wick
+        # Strong Reversal and Hidden Divergence: relaxed gate with or without the oscillator group.
+        strong_osc = bool(cfg.STRONG_REVERSAL_REQUIRE_OSC_GROUP)
+        strong_open_buy = bool(buy_trend_common_relaxed if strong_osc else gr.buy_relaxed_no_osc)
+        strong_open_sell = bool(sell_trend_common_relaxed if strong_osc else gr.sell_relaxed_no_osc)
+        strong_gate_buy = bool(strong_open_buy and wick_or_pattern_buy)
+        strong_gate_sell = bool(strong_open_sell and wick_or_pattern_sell)
+        hidden_osc = bool(cfg.HIDDEN_DIV_REQUIRE_OSC_GROUP)
+        hidden_gate_buy = buy_common_relaxed_wick if hidden_osc else buy_no_osc_wick
+        hidden_gate_sell = sell_common_relaxed_wick if hidden_osc else sell_no_osc_wick
         buy_early_wick = bool(buy_early_ok and wick_or_pattern_buy)
         sell_early_wick = bool(sell_early_ok and wick_or_pattern_sell)
         # Publish the early-reversal verdict for the modules that read the legacy snapshot
@@ -4191,8 +4196,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             ppohist_reversal_sell = (sell_common_wick and ppohist_curr < 0 and ppohist_m3 < ppohist_m2 < ppohist_m1 and ppohist_curr < ppohist_m1)
 
         if cfg.ENABLE_STRONG_REVERSAL_ALERT:
-            strong_reversal_buy = bool((buy_trend_common_relaxed or buy_early_ok) and reversal_bullish and reversal_prior_leg_direction == -1)
-            strong_reversal_sell = bool((sell_trend_common_relaxed or sell_early_ok) and reversal_bearish and reversal_prior_leg_direction == 1)
+            strong_reversal_buy = bool((strong_open_buy or buy_early_ok) and reversal_bullish and reversal_prior_leg_direction == -1)
+            strong_reversal_sell = bool((strong_open_sell or sell_early_ok) and reversal_bearish and reversal_prior_leg_direction == 1)
         else:
             strong_reversal_buy, strong_reversal_sell = False, False
 
@@ -4335,7 +4340,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     _b, _s, _n, _l = detect_reversal_candle_pattern_with_context(data_15m, int(_k))
                     return bool(_b), bool(_s)
 
-                for _hs_buy, _hs_ok in ((True, buy_common_relaxed_wick), (False, sell_common_relaxed_wick)):
+                for _hs_buy, _hs_ok in ((True, hidden_gate_buy), (False, hidden_gate_sell)):
                     _hs_side = "buy" if _hs_buy else "sell"
                     _hs_scan = _hidden_div_trigger_scan(
                         data_15m.open, data_15m.high, data_15m.low, data_15m.close, data_15m.ts,
@@ -4366,7 +4371,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     else:
                         _hs_why = "gate"
                         try:
-                            _hs_why = legacy_common_wick_check(pair_name, data_15m, i15)[_hs_side][1] or "gate"
+                            _hs_why = legacy_common_wick_check(
+                                pair_name, data_15m, i15, osc_group=hidden_osc)[_hs_side][1] or "gate"
                         except Exception as _hsw_err:
                             logger_pair.debug(f"[{pair_name}] hidden divergence blocked-reason lookup failed: {_hsw_err}")
                         hidden_div_blocked[_hs_side] = {"why": str(_hs_why), "level": _hs_conf.get("level"), "trigger_ts": _hs_conf.get("ts")}
@@ -4463,6 +4469,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             "wick_or_pattern_buy": wick_or_pattern_buy, "wick_or_pattern_sell": wick_or_pattern_sell,
             "buy_common_wick": buy_common_wick, "sell_common_wick": sell_common_wick,
             "buy_common_relaxed_wick": buy_common_relaxed_wick, "sell_common_relaxed_wick": sell_common_relaxed_wick,
+            "strong_gate_buy": strong_gate_buy, "strong_gate_sell": strong_gate_sell,
             "buy_no_osc_wick": buy_no_osc_wick, "sell_no_osc_wick": sell_no_osc_wick,
             "vwap_available": vwap_available,
             "vwap_enabled": cfg.ENABLE_VWAP and vwap_available,
@@ -4612,9 +4619,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     return bool(_b if _buy else _s), str(_n or ""), int(_l)
 
                 for _side, _is_buy, _turn_now, _gate_strong, _gate_fib in (
-                    ("buy", True, gr.rev_turn_buy, bool(buy_trend_common_relaxed or buy_early_ok),
+                    ("buy", True, gr.rev_turn_buy, bool(strong_open_buy or buy_early_ok),
                      bool(fib_gate_buy or buy_early_wick)),
-                    ("sell", False, gr.rev_turn_sell, bool(sell_trend_common_relaxed or sell_early_ok),
+                    ("sell", False, gr.rev_turn_sell, bool(strong_open_sell or sell_early_ok),
                      bool(fib_gate_sell or sell_early_wick)),
                 ):
                     _raw: Dict[str, Callable[[int], Optional[str]]] = {}
@@ -4934,7 +4941,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 if alert_key in _EARLY_REVERSAL_KEYS:
                     _er_s = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
                     _er_open = context.get("buy_trend_common_relaxed" if _er_s == "buy" else "sell_trend_common_relaxed")
-                    if alert_key.startswith("fib_reversal") and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP:
+                    _er_fam_free = ((alert_key.startswith("fib_reversal") and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP)
+                                    or (alert_key.startswith("strong_reversal") and not cfg.STRONG_REVERSAL_REQUIRE_OSC_GROUP))
+                    if _er_fam_free:
                         _er_open = gr.buy_relaxed_no_osc if _er_s == "buy" else gr.sell_relaxed_no_osc
                     if context.get(f"{_er_s}_early_ok") and not _er_open and cfg.EARLY_REVERSAL_MODE == "shadow":
                         # Fired only because of the early path and the mode is shadow: never sent,
