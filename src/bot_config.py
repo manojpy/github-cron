@@ -273,14 +273,17 @@ class BotConfig(BaseModel):
     GAUSSIAN_TREND_MULTIPLIER: float = Field(default=0.8, ge=0.1, le=20.0, description="ATR width when efficiency is high (Pine: Adaptive Trend Multiplier)")
     GAUSSIAN_CHOP_MULTIPLIER: float = Field(default=2.5, ge=0.1, le=20.0, description="ATR width when efficiency is low (Pine: Adaptive Chop Multiplier)")
     GAUSSIAN_EFFICIENCY_SMOOTH: int = Field(default=5, ge=1, le=200, description="EMA length applied to the Efficiency Ratio (Pine: Efficiency Smoothing)")
-    ENABLE_GAUSSIAN_45M_COMMON_FILTER: bool = Field(default=False, description="When True, every buy alert additionally requires the last fully CLOSED 45m candle's close to be ABOVE the 45m Gaussian Filter Trend line, and every sell alert requires it to be BELOW the line — the line colour (trend_dir) is ignored. 45m candles are aggregated from closed 15m candles (3 per bar; the forming 45m bar is never used). Same GAUSSIAN_* parameters as the 15m Gaussian. Applies to buy/sell_trend_common and buy/sell_trend_common_relaxed (all legacy alert families, the early-reversal trend memory, and, through the legacy snapshot and gates.legacy_common_wick_check, Elliott, the EMA21 / VWAP / Dynamic Flow / Cirrus retests). The pair-universe bias header uses the same 45m line whatever this switch says. Fails closed (blocks) when the 45m line is not ready.")
-    GAUSSIAN_45M_MIN_BARS: int = Field(default=70, ge=20, le=480, description="Minimum number of completed 45m bars required before the 45m Gaussian common filter produces a verdict; below this it fails closed") 
-    GAUSSIAN_45M_MAX_BARS: int = Field(default=300, ge=80, le=480, description="Maximum number of completed 45m bars fed to the 45m Gaussian, newest first (FETCH_LIMIT_15M=1500 holds at most 500 completed 45m bars)")
+    ENABLE_SUPERTREND_1H_COMMON_FILTER: bool = Field(default=False, description="1H Supertrend common filter: every BUY also needs the last fully CLOSED 1H close above BOTH Supertrends, every SELL below both; in between is neutral and blocks both. 1H candles are built from closed 15m candles (the forming hour is never used). Applies to buy/sell_trend_common and buy/sell_trend_common_relaxed, the early-reversal trend memory and, through the legacy snapshot, Elliott and the EMA21 / VWAP / Dynamic Flow / Cirrus retests. The bias header uses the same two lines whatever this switch says. Fails closed (blocks) when the lines are not ready.")
+    SUPERTREND1_PERIOD: int = Field(default=5, ge=2, le=50, description="1H Supertrend 1: ATR period")
+    SUPERTREND1_MULTIPLIER: float = Field(default=2.15, gt=0.0, le=10.0, description="1H Supertrend 1: ATR multiplier")
+    SUPERTREND2_PERIOD: int = Field(default=7, ge=2, le=50, description="1H Supertrend 2: ATR period")
+    SUPERTREND2_MULTIPLIER: float = Field(default=1.85, gt=0.0, le=10.0, description="1H Supertrend 2: ATR multiplier")
+    SUPERTREND_1H_MIN_BARS: int = Field(default=100, ge=20, le=300, description="Minimum completed 1H candles before the Supertrends give a verdict; below this the filter fails closed (FETCH_LIMIT_15M=1500 holds at most 375)")
     ENABLE_CANDLE_SPIKE_GUARD: bool = Field(default=True, description="When True, EVERY alert, trigger and heads-up (all legacy families, the pullback WATCH/TRIGGER, hidden-divergence and reversal heads-ups, the EMA21 / VWAP / Dynamic Flow / Cirrus retests and Elliott) is INVALID on a side whose last fully CLOSED 15m candle moved more than CANDLE_SPIKE_GUARD_PCT percent versus the previous closed 15m close: BUY invalid on a move UP bigger than the threshold, SELL invalid on a move DOWN bigger than it. Exactly the threshold passes; the opposite side is unaffected; the forming candle is never used. Invalid signals are dropped before any send, Recorded row, shadow row, candidate row or dedup claim — nothing is recorded or shadowed for them. Fails open (no veto) when the move cannot be measured")
     CANDLE_SPIKE_GUARD_PCT: float = Field(default=3.0, gt=0.0, le=50.0, description="Percent threshold of the 15m candle-spike guard: close-to-close change of the last closed 15m candle vs the closed candle before it, in percent")
     ICHIMOKU_TK_CONVERSION_PERIODS: int = Field(default=23, ge=1, le=300, description="Tenkan (conversion) length used for TK guard + cross alerts, independent of cloud conversion length")
     ICHIMOKU_TK_BASE_PERIODS: int = Field(default=65, ge=1, le=400, description="Kijun (base) length used for TK guard + cross alerts, independent of cloud base length")
-    ENABLE_BIAS_HEADER: bool = Field(default=True, description="Add the pair-universe bias bar (share of pairs in Uptrend / Downtrend / Neutral: any 2 of 3 of last closed 45m close vs the 45m Gaussian line, 15m Ichimoku cloud + future cloud colour, 15m Gaussian line colour; cosmetic only, does not gate alerts) to every outgoing Telegram message")
+    ENABLE_BIAS_HEADER: bool = Field(default=True, description="Add the pair-universe bias bar (share of pairs in Uptrend / Downtrend / Neutral: any 2 of 3 of last closed 1H close vs both 1H Supertrends, 15m Ichimoku cloud + future cloud colour, 15m Gaussian line colour; cosmetic only, does not gate alerts) to every outgoing Telegram message")
     ALERT_TAKE_MIN_CONVICTION: float = Field(default=70.0, ge=0.0, le=100.0, description="Telegram alert verdict: conviction % at or above which an alert reads TAKE")
     ALERT_WATCH_MIN_CONVICTION: float = Field(default=50.0, ge=0.0, le=100.0, description="Telegram alert verdict: conviction % at or above which an alert reads WATCH (below = AVOID)")
     ALERT_SHADOW_CONVICTION_CAP: float = Field(default=55.0, ge=0.0, le=100.0, description="Conviction ceiling while the only evidence is SHADOW/INSUFFICIENT, so nothing reads TAKE before it has real results")
@@ -502,7 +505,7 @@ class BotConfig(BaseModel):
     EMA21_RETEST_MAX_CANDLES: int = Field(default=5, ge=4, le=12, description="Horizon of a setup, COUNTING THE CROSSOVER CANDLE AS CANDLE 1: the qualifying breakout candle must be no later than the 5th candle (default). No qualifying breakout by then expires the setup. Replaces EMA21_RETEST_EXPIRY_CANDLES")
     EMA21_RETEST_HISTORY_BARS: int = Field(default=300, ge=100, le=1000, description="Most recent contiguous 15m candles used to seed the lines (a timestamp gap or a corrupt candle shortens the window to the candles after it)")
     EMA21_RETEST_MIN_HISTORY_BARS: int = Field(default=100, ge=50, le=500, description="A pair is skipped (and counted) when fewer clean contiguous candles than this are available")  
-    VWAP_RETEST_ENABLED: bool = Field(default=False, description="15m crossover / crossunder alert on the daily-anchored VWAP (15m candles): vwap_retest_buy / vwap_retest_sell. Fires on the crossover/crossunder candle only (no retest/breakout wait) and keeps all other existing conditions (common trend, CPR, Ichimoku, 45m Gaussian, wick-or-reversal, downstream gates)")
+    VWAP_RETEST_ENABLED: bool = Field(default=False, description="15m crossover / crossunder alert on the daily-anchored VWAP (15m candles): vwap_retest_buy / vwap_retest_sell. Fires on the crossover/crossunder candle only (no retest/breakout wait) and keeps all other existing conditions (common trend, CPR, Ichimoku, 1H Supertrend, wick-or-reversal, downstream gates)")
     DYNAMIC_FLOW_RETEST_ENABLED: bool = Field(default=False, description="15m crossover / crossunder alert on the Dynamic Flow Ribbon line (15m candles): flow_retest_buy / flow_retest_sell. Fires on the crossover/crossunder candle only (green candle + green ribbon for BUY, red candle + red ribbon for SELL) with all other existing conditions unchanged")
     CIRRUS_RETEST_ENABLED: bool = Field(default=False, description="15m crossover / crossunder alert on the Cirrus Cloud: BUY crosses the TOP Cirrus line while the cloud is green, SELL crosses the BOTTOM line while it is red (cirrus_retest_buy / cirrus_retest_sell). Fires on the crossover/crossunder candle only with all other existing conditions unchanged. Follows CIRRUS_CROSS_TF (5m = read at the 5m bar that closes with each 15m candle)")
     EXHAUSTION_MODE: str = Field(default="shadow", pattern="^(off|shadow|live)$", description="Late-trend exhaustion filter for the host alerts (same list as the pullback layer). off = not computed; shadow = score computed, stored with every Recorded/Shadowed trade and shown on the alert, nothing blocked; live = a host alert whose exhaustion score reaches EXHAUSTION_VETO_SCORE (in at least EXHAUSTION_MIN_CATEGORIES categories) is not sent and is shadow-tracked as 'exhaustion_veto'. Existing alert conditions are never changed. Keep shadow until the Brain's exhaustion study shows the veto catches early stops without losing winners")
@@ -1038,11 +1041,6 @@ class BotConfig(BaseModel):
                 f"HEADSUP_ICHIMOKU_FILTER={self.HEADSUP_ICHIMOKU_FILTER} but ICHIMOKU_CLOUD_ENABLED is False — "
                 "the filter cannot read the cloud and will treat every heads-up as failing"
             )
-        if self.ENABLE_GAUSSIAN_45M_COMMON_FILTER and self.GAUSSIAN_45M_MIN_BARS > self.GAUSSIAN_45M_MAX_BARS:
-            errors.append(
-                f"GAUSSIAN_45M_MIN_BARS ({self.GAUSSIAN_45M_MIN_BARS}) must be <= "
-                f"GAUSSIAN_45M_MAX_BARS ({self.GAUSSIAN_45M_MAX_BARS})"
-            )
         if not self.ENABLE_WIN_RATE_FILTER and (self.ENABLE_BRAIN or self.ENABLE_SINGLE_ACTIVE_TRADE or self.ENABLE_CALIBRATION_GATE):
             warnings.append(
                 "ENABLE_WIN_RATE_FILTER is False: this also stops Recorded outcomes, outcome resolution, "
@@ -1101,6 +1099,9 @@ class BotConfig(BaseModel):
                 5 * self.GAUSSIAN_LENGTH + self.GAUSSIAN_EFFICIENCY_LENGTH
                 + 3 * self.GAUSSIAN_EFFICIENCY_SMOOTH + self.GAUSSIAN_ATR_LENGTH
                 if (self.GAUSSIAN_TREND_ENABLED or self.ENABLE_BIAS_HEADER) else 0,
+            '1H SUPERTREND (4 x SUPERTREND_1H_MIN_BARS)':
+                4 * self.SUPERTREND_1H_MIN_BARS + 4
+                if (self.ENABLE_SUPERTREND_1H_COMMON_FILTER or self.ENABLE_BIAS_HEADER) else 0,
             'ICHIMOKU TK lines (TK_BASE-1)':
                 self.ICHIMOKU_TK_BASE_PERIODS - 1
                 if (self.ENABLE_TK_CONVERSION_CROSS or self.ENABLE_KIJUN_CROSS) else 0,

@@ -26,7 +26,7 @@ from indicators import (
 # Per-run, per-pair record of the legacy "relaxed common" gate, written by _eval_gate
 # (read-only for everyone else). The Elliott and EMA21 / line-retest modules read it, through
 # legacy_common_wick_check() below, so that they respect the same trend / Ichimoku-cloud / CPR /
-# 45m Gaussian / wick conditions as the legacy alerts without re-running the gate.
+# 1H Supertrend / wick conditions as the legacy alerts without re-running the gate.
 # Pure bookkeeping: nothing in the legacy decision path reads it.
 LEGACY_COMMON_SNAPSHOT: Dict[str, Dict[str, Any]] = {}
 
@@ -42,8 +42,8 @@ def _first_gate_failure(snap: Dict[str, Any], side: str) -> str:
         return "trend_gate"
     if not snap.get("cpr_ok", False):
         return "cpr"
-    if not snap.get(f"gaussian45_ok_{side}", True):
-        return "gaussian45"
+    if not snap.get(f"supertrend_ok_{side}", True):
+        return "supertrend"
     return "relaxed_common"
 
 def osc_free_open(buy_no_osc: bool, sell_no_osc: bool) -> Tuple[bool, bool]:
@@ -70,14 +70,13 @@ def legacy_common_wick_check(
     Per side:   ok  <=>  buy_trend_common_relaxed  AND  (buy wick ratio <= MIN_WICK_RATIO
                          OR a bullish reversal candle)            (sell mirrored)
     buy_trend_common_relaxed already contains the base trend, the cloud + oscillator groups, CPR,
-    the Ichimoku common filter and the 45m Gaussian filter (when ENABLE_GAUSSIAN_45M_COMMON_FILTER
+    the Ichimoku common filter and the 1H Supertrend filter (when ENABLE_SUPERTREND_1H_COMMON_FILTER
     is on, the snapshot folds it in; when it is off the snapshot value is True).
 
     allow_early=True also accepts the legacy early-reversal verdict that alerts.py publishes into
     the snapshot (`early_buy` / `early_sell`: a CONFIRMED pullback continuation inside a trend whose
     relaxed gate held within EARLY_REVERSAL_TREND_MEMORY_BARS candles). That path still needs the
-    wick-or-reversal test AND the 45m Gaussian filter of the current candle.
-
+    wick-or-reversal test AND the 1H Supertrend filter of the current candle.  
     Fails closed: a missing snapshot, or one written for another candle, vetoes both sides with
     reason "gate_unavailable". `reversal` = (bullish, bearish) when the caller already ran the
     detector for candle i; None = detected here. osc_group=False leaves the oscillator group out
@@ -95,7 +94,7 @@ def legacy_common_wick_check(
         ratio = float(snap[f"{side}_wick_ratio"])
         relaxed = bool(snap[f"{side}_relaxed" if osc_group else f"{side}_relaxed_no_osc"])
         trend_gate = bool(snap[f"trend_gate_ok_{side}" if osc_group else f"cloud_ok_{side}"])
-        g45 = bool(snap.get(f"gaussian45_ok_{side}", True))
+        st_ok = bool(snap.get(f"supertrend_ok_{side}", True))
         wick_ok = bool(ratio <= Constants.MIN_WICK_RATIO or rev)
         via, reason = "relaxed", ""
         if relaxed:
@@ -103,8 +102,8 @@ def legacy_common_wick_check(
                 reason = "wick"
         elif allow_early and bool(snap.get(f"early_{side}", False)):
             via = "early"
-            if not g45:
-                reason = "gaussian45"
+            if not st_ok:
+                reason = "supertrend"
             elif not wick_ok:
                 reason = "wick"
         else:
@@ -117,7 +116,7 @@ def legacy_common_wick_check(
             "trend": bool(snap[f"base_{side}_trend"]),
             "trend_gate": trend_gate,
             "cpr": bool(snap["cpr_ok"]),
-            "gaussian45": g45,
+            "supertrend": st_ok,
             "wick_ratio": round(ratio, 4),
             "reversal_candle": rev,
             "wick_ok": wick_ok,
@@ -475,21 +474,18 @@ def _relaxed_trend_memory(gi: Dict[str, Any], d15: Any, d5: Any, i15: int, is_bu
                     continue
             elif not (c15 < cl and bool(fg[k])):
                 continue
-        # 45m Gaussian common filter (same cached maps as the live gate; fail-closed)
-        if cfg.ENABLE_GAUSSIAN_45M_COMMON_FILTER:
-            g45l, g45c, g45v = (gi.get("gaussian45_line_15"), gi.get("gaussian45_close_15"),
-                                gi.get("gaussian45_valid_15"))
-            if (g45l is None or g45c is None or g45v is None
-                    or k >= len(g45v) or not bool(g45v[k])):
-                continue
-            l45, c45 = float(g45l[k]), float(g45c[k])
-            if not (np.isfinite(l45) and np.isfinite(c45)):
+        # 1H Supertrend common filter (same cached maps as the live gate; fail-closed)
+        if cfg.ENABLE_SUPERTREND_1H_COMMON_FILTER:
+            stc, stu, stl, stv = (gi.get("supertrend_close_15"), gi.get("supertrend_upper_15"),
+                                  gi.get("supertrend_lower_15"), gi.get("supertrend_valid_15"))
+            if (stc is None or stu is None or stl is None or stv is None
+                    or k >= len(stv) or not bool(stv[k])):
                 continue
             if is_buy:
-                if not (c45 > l45):
+                if not (float(stc[k]) > float(stu[k])):
                     continue
-            elif not (c45 < l45):
-                continue
+            elif not (float(stc[k]) < float(stl[k])):
+                continue       
         return True
     return False
 
@@ -1308,54 +1304,55 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             ichimoku_filter_ok_buy = True
             ichimoku_filter_ok_sell = True
 
-        # ── 45m Gaussian common filter (togglable) ──────────────────────────
-        # Last fully CLOSED 45m candle (aggregated from 15m): buy needs its
-        # close ABOVE the 45m Gaussian line, sell BELOW it. Line colour is
-        # ignored. Fail-closed when enabled but the 45m line is not ready.
-        gaussian45_filter_ok_buy: Optional[bool] = None
-        gaussian45_filter_ok_sell: Optional[bool] = None
+        # ── 1H Supertrend common filter (togglable) ─────────────────────────
+        # Last fully CLOSED 1H candle (aggregated from 15m): buy needs its close
+        # ABOVE both Supertrends, sell BELOW both. In between is neutral and
+        # blocks both sides. Fail-closed when enabled but the lines are not ready.
+        supertrend_filter_ok_buy: Optional[bool] = None
+        supertrend_filter_ok_sell: Optional[bool] = None
 
-        if cfg.ENABLE_GAUSSIAN_45M_COMMON_FILTER:
-            _g45_line_arr = gate_indicators.get("gaussian45_line_15")
-            _g45_close_arr = gate_indicators.get("gaussian45_close_15")
-            _g45_valid_arr = gate_indicators.get("gaussian45_valid_15")
+        if cfg.ENABLE_SUPERTREND_1H_COMMON_FILTER:
+            _st_close_arr = gate_indicators.get("supertrend_close_15")
+            _st_upper_arr = gate_indicators.get("supertrend_upper_15")
+            _st_lower_arr = gate_indicators.get("supertrend_lower_15")
+            _st_valid_arr = gate_indicators.get("supertrend_valid_15")
             if (
-                _g45_line_arr is not None
-                and _g45_close_arr is not None
-                and _g45_valid_arr is not None
-                and i15 < len(_g45_valid_arr)
-                and bool(_g45_valid_arr[i15])
+                _st_close_arr is not None
+                and _st_upper_arr is not None
+                and _st_lower_arr is not None
+                and _st_valid_arr is not None
+                and i15 < len(_st_valid_arr)
+                and bool(_st_valid_arr[i15])
             ):
-                _g45_line = float(_g45_line_arr[i15])
-                _g45_close = float(_g45_close_arr[i15])
-                gaussian45_filter_ok_buy = bool(_g45_close > _g45_line)
-                gaussian45_filter_ok_sell = bool(_g45_close < _g45_line)
+                _st_close = float(_st_close_arr[i15])
+                supertrend_filter_ok_buy = bool(_st_close > float(_st_upper_arr[i15]))
+                supertrend_filter_ok_sell = bool(_st_close < float(_st_lower_arr[i15]))
             else:
-                gaussian45_filter_ok_buy = False
-                gaussian45_filter_ok_sell = False
+                supertrend_filter_ok_buy = False
+                supertrend_filter_ok_sell = False
                 if cfg.DEBUG_MODE:
                     logger_pair.debug(
-                        f"[{pair_name}] 45m Gaussian common filter blocked "
-                        f"(45m line/close not ready at i15={i15})"
+                        f"[{pair_name}] 1H Supertrend common filter blocked "
+                        f"(1H lines not ready at i15={i15})"
                     )
         else:
             # Filter disabled → do not constrain
-            gaussian45_filter_ok_buy = True
-            gaussian45_filter_ok_sell = True
+            supertrend_filter_ok_buy = True
+            supertrend_filter_ok_sell = True
 
         buy_trend_common = (
             base_buy_trend
             and volatility_filter_ok and effective_cpr_ok
             and trend_gate_ok_buy
             and bool(ichimoku_filter_ok_buy)
-            and bool(gaussian45_filter_ok_buy)
+            and bool(supertrend_filter_ok_buy)
         )
         sell_trend_common = (
             base_sell_trend
             and volatility_filter_ok and effective_cpr_ok
             and trend_gate_ok_sell
             and bool(ichimoku_filter_ok_sell)
-            and bool(gaussian45_filter_ok_sell)
+            and bool(supertrend_filter_ok_sell)
         )
         buy_common  = buy_trend_common and is_valid_for_buy
         sell_common = sell_trend_common and is_valid_for_sell
@@ -1364,23 +1361,23 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             and effective_cpr_ok
             and trend_gate_ok_buy
             and bool(ichimoku_filter_ok_buy)
-            and bool(gaussian45_filter_ok_buy)
+            and bool(supertrend_filter_ok_buy)
         )
         sell_trend_common_relaxed = (
             base_sell_trend
             and effective_cpr_ok
             and trend_gate_ok_sell
             and bool(ichimoku_filter_ok_sell)
-            and bool(gaussian45_filter_ok_sell)
+            and bool(supertrend_filter_ok_sell)
         )
         # The same relaxed gate with the oscillator group left out (cloud group only).
         buy_relaxed_no_osc = bool(
             base_buy_trend and effective_cpr_ok and cloud_group_ok_buy
-            and ichimoku_filter_ok_buy and gaussian45_filter_ok_buy
+            and ichimoku_filter_ok_buy and supertrend_filter_ok_buy
         )
         sell_relaxed_no_osc = bool(
             base_sell_trend and effective_cpr_ok and cloud_group_ok_sell
-            and ichimoku_filter_ok_sell and gaussian45_filter_ok_sell
+            and ichimoku_filter_ok_sell and supertrend_filter_ok_sell
         )
         LEGACY_COMMON_SNAPSHOT[pair_name] = {
             "i15": int(i15), "ts": int(ts_curr),
@@ -1392,7 +1389,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             "base_buy_trend": bool(base_buy_trend), "base_sell_trend": bool(base_sell_trend),
             "trend_gate_ok_buy": bool(trend_gate_ok_buy), "trend_gate_ok_sell": bool(trend_gate_ok_sell),
             "ichimoku_ok_buy": bool(ichimoku_filter_ok_buy), "ichimoku_ok_sell": bool(ichimoku_filter_ok_sell),
-            "gaussian45_ok_buy": bool(gaussian45_filter_ok_buy), "gaussian45_ok_sell": bool(gaussian45_filter_ok_sell),
+            "supertrend_ok_buy": bool(supertrend_filter_ok_buy), "supertrend_ok_sell": bool(supertrend_filter_ok_sell),
             "cpr_ok": bool(effective_cpr_ok),
             # (Cirrus, Dynamic Flow, Gaussian, RMA) votes per side, for the Elliott alert's cloud line
             "clouds_buy": (cirrus_ok_buy, dynamic_flow_ok_buy, gaussian_gate_ok_buy, rma_cloud_ok_buy),
@@ -1501,9 +1498,9 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
                         f"lower={ichimoku_cloud_lower[i15]:.4f} "
                         f"green={ichimoku_future_green} red={ichimoku_future_red})"
                     )
-            if cfg.ENABLE_GAUSSIAN_45M_COMMON_FILTER:
-                if not gaussian45_filter_ok_buy and not gaussian45_filter_ok_sell:
-                    reasons.append("gaussian45_filter=False")
+            if cfg.ENABLE_SUPERTREND_1H_COMMON_FILTER:
+                if not supertrend_filter_ok_buy and not supertrend_filter_ok_sell:
+                    reasons.append("supertrend_filter=False")
             if not volatility_filter_ok:
                 reasons.append(
                     f"market_filter=False (adx={adx_val:.1f}, "
