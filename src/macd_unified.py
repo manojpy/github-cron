@@ -37,7 +37,7 @@ from state import (
     RedisKeyPrefix, RedisStateStore, RedisLock, _rc, format_outcome_totals,
 )
 from gates import GateResult, compute_confluence_score, osc_free_open, _eval_gate, _resolve_pair_outcomes
-import sr_channel
+import sr_flip
 import threshold_engine as engine
 from brain_engine import BrainEngine
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, record_kill_switch_shadow
@@ -131,49 +131,18 @@ def get_trigger_timestamp() -> int:
     
     return int(datetime.now(timezone.utc).timestamp())
 
-async def _fetch_sr_history(fetcher: DataFetcher, symbol: str, anchor: int) -> Optional[Any]:
-    """(high, low, close, ts) of up to sr_channel.HISTORY_BARS closed 15m candles before `anchor`,
-    fetched in pages of the normal 15m request size. None when a page fails or is stale."""
-    page = Constants.FETCH_LIMIT_15M
-    ends = [anchor - n * page * sr_channel.BAR_SEC for n in range(-(-sr_channel.HISTORY_BARS // page))]
-    responses = await asyncio.gather(*(fetcher.fetch_candles(symbol, "15", page, end) for end in ends))
-    parts = []
-    for response in responses:
-        if not isinstance(response, dict):
-            return None
-        if not (response.get("result") or {}).get("t"):
-            continue                                          # before the listing
-        data = parse_candles_to_numpy(response, label=f"{symbol} SR 15m")
-        if data is None:
-            return None
-        parts.append(data)
-    if not parts:
-        return None
-    ts, first = np.unique(np.concatenate([d.ts for d in parts]), return_index=True)
-    keep = np.flatnonzero(ts < anchor)[-sr_channel.HISTORY_BARS:]
-    if keep.size == 0 or int(ts[keep[-1]]) != anchor - sr_channel.BAR_SEC:
-        return None
-    pick = first[keep]
-    return tuple(np.concatenate([getattr(d, name) for d in parts])[pick]
-                 for name in ("high", "low", "close")) + (ts[keep],)
-
-async def _load_sr_base(fetcher: DataFetcher, state_db: RedisStateStore, symbols: List[str],
-                        reference_time: int) -> None:
-    """Fill sr_channel.BASE for this run. A base is built from a long history once per 4H
-    candle per pair and cached; other runs only read it. A pair without one gets no SR alerts
-    this run. Never raises."""
-    sr_channel.BASE.clear()
+async def _load_sr_flip_1h(fetcher: DataFetcher, state_db: RedisStateStore, symbols: List[str],
+                           reference_time: int) -> None:
+    """Fill sr_flip.ZONES_1H for this run. The 1H zones of a pair are built once per 1H candle
+    from HISTORY_1H candles and cached; other runs only read them. A pair without them gets no
+    1H zone events this run (its 15m zones still work). Never raises."""
+    sr_flip.ZONES_1H.clear()
     try:
-        params = sr_channel.Params(
-            left=int(cfg.SR_CHANNEL_PIVOT_LEFT), right=int(cfg.SR_CHANNEL_PIVOT_RIGHT),
-            atr_len=int(cfg.SR_CHANNEL_ATR_LEN), width_atr=float(cfg.SR_CHANNEL_ZONE_WIDTH_ATR),
-            merge_atr=float(cfg.SR_CHANNEL_MERGE_ATR), loopback=int(cfg.SR_CHANNEL_LOOPBACK))
-        signal_close = reference_time // sr_channel.BAR_SEC * sr_channel.BAR_SEC
-        # The last 4H boundary before the signal candle, so that candle is always replayed live.
-        anchor = (signal_close - sr_channel.BAR_SEC) // sr_channel.H4_SEC * sr_channel.H4_SEC
-        tag = (f"{params.left}:{params.right}:{params.atr_len}:{params.width_atr}:"
-               f"{params.merge_atr}:{params.loopback}")
-        keys = {s: f"srbase:{tag}:{s}:{anchor}" for s in symbols}
+        swing = int(cfg.SR_FLIP_SWING_1H)
+        signal_open = reference_time // sr_flip.BAR_SEC * sr_flip.BAR_SEC - sr_flip.BAR_SEC
+        # Zones as they stood when the signal candle opened.
+        anchor = signal_open // sr_flip.H1_SEC * sr_flip.H1_SEC
+        keys = {s: f"srflip1h:{swing}:{s}:{anchor}" for s in symbols}
         cached = await state_db.batch_get_metadata(list(keys.values()))
         misses: List[str] = []
         for symbol, key in keys.items():
@@ -182,45 +151,40 @@ async def _load_sr_base(fetcher: DataFetcher, state_db: RedisStateStore, symbols
                 if not raw:
                     misses.append(symbol)
                     continue
-                sr_channel.BASE[symbol] = sr_channel.base_from_json(raw)
+                sr_flip.ZONES_1H[symbol] = sr_flip.zones_from_json(raw)
             except Exception:
                 misses.append(symbol)
 
         async def build(symbol: str) -> Optional[str]:
             try:
-                history, response = await asyncio.gather(
-                    _fetch_sr_history(fetcher, symbol, anchor),
-                    fetcher.fetch_candles(symbol, "240", 400, anchor))
-                if history is None or not isinstance(response, dict):
+                response = await fetcher.fetch_candles(symbol, "60", sr_flip.HISTORY_1H, anchor)
+                if not isinstance(response, dict):
                     return None
-                data = parse_candles_to_numpy(response, label=f"{symbol} 4h")
+                data = parse_candles_to_numpy(response, label=f"{symbol} 1h")
                 if data is None:
                     return None
-                run = sr_channel.contiguous_tail(data.ts, sr_channel.H4_SEC, anchor - sr_channel.H4_SEC)
+                run = sr_flip.contiguous_tail(data.ts, sr_flip.H1_SEC, anchor - sr_flip.H1_SEC)
                 if run is None:
                     return None
-                h4 = sr_channel.htf_pivots(
-                    data.high[run], data.low[run], data.close[run], data.ts[run],
-                    sr_channel.H4_SEC, params)
-                high, low, close, ts = history
-                base = await asyncio.to_thread(
-                    sr_channel.build_base, high, low, close, ts, params, h4, anchor)
-                sr_channel.BASE[symbol] = base
-                return sr_channel.base_to_json(base)
+                zones = await asyncio.to_thread(
+                    sr_flip.build, data.open[run], data.high[run], data.low[run], data.close[run],
+                    data.ts[run], swing, sr_flip.H1_SEC)
+                sr_flip.ZONES_1H[symbol] = zones
+                return sr_flip.zones_to_json(zones)
             except Exception as e:
-                logger_main.warning(f"SR history failed for {symbol}: {e!r}")
+                logger_main.warning(f"SR 1H history failed for {symbol}: {e!r}")
                 return None
 
         built = await asyncio.gather(*(build(s) for s in misses))
         fresh = {keys[s]: raw for s, raw in zip(misses, built) if raw}
         if fresh:
-            await state_db.batch_set_metadata(fresh, ttl=sr_channel.H4_SEC + 3600)
-        missing = [s for s in symbols if s not in sr_channel.BASE]
+            await state_db.batch_set_metadata(fresh, ttl=2 * sr_flip.H1_SEC)
+        missing = [s for s in symbols if s not in sr_flip.ZONES_1H]
         logger_main.info(
-            f"📐 SR zones: cached={len(symbols) - len(misses)} built={len(fresh)} "
+            f"📐 SR 1H zones: cached={len(symbols) - len(misses)} built={len(fresh)} "
             f"unavailable={len(missing)}" + (f" ({', '.join(missing)})" if missing else ""))
     except Exception as e:
-        logger_main.warning(f"SR history load failed, no SR alerts for the rest: {e!r}")
+        logger_main.warning(f"SR 1H load failed, no 1H zone events for the rest: {e!r}")
 
 async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: PriceData,
     data_daily: Optional[Dict[str, np.ndarray]], sdb: RedisStateStore, telegram_queue: TelegramQueue, correlation_id: str,
@@ -288,7 +252,7 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
          or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
          or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
          or cfg.ENABLE_HIDDEN_DIV_ALERT
-         or cfg.ENABLE_SR_CHANNEL_ALERTS or cfg.ENABLE_SR_DYNAMIC_ALERTS
+         or cfg.ENABLE_SR_FLIP_ALERTS
          or cfg.ENABLE_TRENDLINE_ALERTS)
         and (gr.buy_trend_common_relaxed or gr.sell_trend_common_relaxed
              or gr.early_trend_buy or gr.early_trend_sell)
@@ -909,12 +873,12 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
     live_task = asyncio.ensure_future(
         fetcher.fetch_all_candles_truly_parallel(pair_requests, reference_time)
     )
-    sr_base_task = None
-    if cfg.ENABLE_SR_CHANNEL_ALERTS and valid_tasks:
-        sr_base_task = asyncio.ensure_future(
-            _load_sr_base(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
+    sr_1h_task = None
+    if cfg.ENABLE_SR_FLIP_ALERTS and valid_tasks:
+        sr_1h_task = asyncio.ensure_future(
+            _load_sr_flip_1h(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
     else:
-        sr_channel.BASE.clear()
+        sr_flip.ZONES_1H.clear()
     if fetch_daily and daily_symbols:
         day_key = get_utc_date_key(reference_time)
         seconds_into_utc_day = reference_time % 86400
@@ -971,8 +935,8 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
                 logger_main.warning(f"Daily fetch failed for {symbol}: {daily_data}")
                 daily_data = None
             all_candles.setdefault(symbol, {})["D"] = daily_data
-    if sr_base_task is not None:
-        await sr_base_task
+    if sr_1h_task is not None:
+        await sr_1h_task
 
     # Expose cache stats for structured run summary
     _daily_cache_stats = {

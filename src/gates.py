@@ -49,8 +49,7 @@ def osc_free_open(buy_no_osc: bool, sell_no_osc: bool) -> Tuple[bool, bool]:
     """(buy, sell): is the relaxed gate WITHOUT the oscillator group open for a family that is
     both enabled and configured not to require that group? Keeps such a pair in evaluation."""
     any_free = bool(
-        (cfg.ENABLE_SR_CHANNEL_ALERTS and not cfg.SR_CHANNEL_REQUIRE_OSC_GROUP)
-        or (cfg.ENABLE_SR_DYNAMIC_ALERTS and not cfg.SR_DYNAMIC_REQUIRE_OSC_GROUP)
+        (cfg.ENABLE_SR_FLIP_ALERTS and not cfg.SR_FLIP_REQUIRE_OSC_GROUP)
         or (cfg.ENABLE_FIB_REVERSAL_ALERT and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP)
         or (cfg.ENABLE_STRONG_REVERSAL_ALERT and not cfg.STRONG_REVERSAL_REQUIRE_OSC_GROUP)
         or (cfg.ENABLE_HIDDEN_DIV_ALERT and not cfg.HIDDEN_DIV_REQUIRE_OSC_GROUP)
@@ -1477,7 +1476,7 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
              or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
              or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
              or cfg.ENABLE_HIDDEN_DIV_ALERT
-             or cfg.ENABLE_SR_CHANNEL_ALERTS or cfg.ENABLE_SR_DYNAMIC_ALERTS
+             or cfg.ENABLE_SR_FLIP_ALERTS
              or cfg.ENABLE_TRENDLINE_ALERTS)
             and (buy_trend_common_relaxed or sell_trend_common_relaxed or early_trend_buy or early_trend_sell)
         )

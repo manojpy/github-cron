@@ -31,8 +31,7 @@ __all__ = [
     "get_spec", "keys_for", "redis_key_of", "direction_of", "registry_problems",
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
     "is_own_book_key", "is_retired_key", "RETIRED_KEY_PREFIXES",
-    "RETEST_KEYS", "is_stage_research_row", "SR_CHANNEL_KEYS",
-    "SR_CHANNEL_STATS_SINCE_TS", "is_superseded_row", "SR_DYNAMIC_KEYS",
+    "RETEST_KEYS", "is_stage_research_row", "SR_FLIP_KEYS",
 ]
 BUY = "buy"
 SELL = "sell"
@@ -62,8 +61,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("pullback_confirm_", "Pullback Trigger"),
     ("hidden_div_", "Hidden Divergence"),
     ("elliott_", "Elliott Wave"),
-    ("sr_channel_", "SR Channel"),
-    ("sr_dynamic_", "SR Dynamic"),
+    ("sr_flip_", "SR Zone"),
     ("ema21_retest_", "21 EMA Retest"),
     ("vwap_retest_", "VWAP Retest"),
     ("flow_retest_", "Dynamic Flow Retest"),
@@ -186,18 +184,12 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("hidden_div_buy", BUY, "Hidden Divergence", "ENABLE_HIDDEN_DIV_ALERT"),
     ("hidden_div_sell", SELL, "Hidden Divergence", "ENABLE_HIDDEN_DIV_ALERT"),
 
-    ("sr_channel_bounce_buy", BUY, "SR Channel", "ENABLE_SR_CHANNEL_BOUNCE"),
-    ("sr_channel_bounce_sell", SELL, "SR Channel", "ENABLE_SR_CHANNEL_BOUNCE"),
-    ("sr_channel_retest_buy", BUY, "SR Channel", "ENABLE_SR_CHANNEL_RETEST"),
-    ("sr_channel_retest_sell", SELL, "SR Channel", "ENABLE_SR_CHANNEL_RETEST"),
-    ("sr_channel_crossover_buy", BUY, "SR Channel", "ENABLE_SR_CHANNEL_CROSSOVER"),
-    ("sr_channel_crossunder_sell", SELL, "SR Channel", "ENABLE_SR_CHANNEL_CROSSUNDER"),
-    ("sr_dynamic_bounce_buy", BUY, "SR Dynamic", "ENABLE_SR_DYNAMIC_BOUNCE"),
-    ("sr_dynamic_bounce_sell", SELL, "SR Dynamic", "ENABLE_SR_DYNAMIC_BOUNCE"),
-    ("sr_dynamic_retest_buy", BUY, "SR Dynamic", "ENABLE_SR_DYNAMIC_RETEST"),
-    ("sr_dynamic_retest_sell", SELL, "SR Dynamic", "ENABLE_SR_DYNAMIC_RETEST"),
-    ("sr_dynamic_breakout_buy", BUY, "SR Dynamic", "ENABLE_SR_DYNAMIC_BREAKOUT"),
-    ("sr_dynamic_breakdown_sell", SELL, "SR Dynamic", "ENABLE_SR_DYNAMIC_BREAKOUT"),
+    ("sr_flip_bounce_buy", BUY, "SR Zone", "ENABLE_SR_FLIP_BOUNCE"),
+    ("sr_flip_bounce_sell", SELL, "SR Zone", "ENABLE_SR_FLIP_BOUNCE"),
+    ("sr_flip_retest_buy", BUY, "SR Zone", "ENABLE_SR_FLIP_RETEST"),
+    ("sr_flip_retest_sell", SELL, "SR Zone", "ENABLE_SR_FLIP_RETEST"),
+    ("sr_flip_breakout_buy", BUY, "SR Zone", "ENABLE_SR_FLIP_BREAKOUT"),
+    ("sr_flip_breakdown_sell", SELL, "SR Zone", "ENABLE_SR_FLIP_BREAKOUT"),
 
 ]
 
@@ -248,7 +240,7 @@ ELLIOTT_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in ELLIOTT_REGISTRY.it
 
 # Alerts that have been removed from the bot. Rows they wrote earlier can still be in Redis or in
 # the archives: they are kept out of learning, and HTF S/R outcomes are kept out of the totals.
-RETIRED_KEY_PREFIXES = ("htf_sr_", "choch_", "ob_reversal_", "equilibrium_cross_")
+RETIRED_KEY_PREFIXES = ("htf_sr_", "choch_", "ob_reversal_", "equilibrium_cross_", "sr_channel_", "sr_dynamic_")
 
 # The four line-retest alerts (ema21_alerts.py detects them, alerts._eval_alerts evaluates them) are
 # ordinary REGISTRY rows above. This set names them for the placeholder-row check below.
@@ -256,19 +248,11 @@ RETEST_KEYS = frozenset({
     "ema21_retest_buy", "ema21_retest_sell", "vwap_retest_buy", "vwap_retest_sell",
     "flow_retest_buy", "flow_retest_sell", "cirrus_retest_buy", "cirrus_retest_sell",
 })
-# Support Resistance Channels alerts (sr_channel.py detects, alerts._eval_alerts evaluates).
-SR_CHANNEL_KEYS = frozenset({
-    "sr_channel_bounce_buy", "sr_channel_bounce_sell", "sr_channel_retest_buy",
-    "sr_channel_retest_sell", "sr_channel_crossover_buy", "sr_channel_crossunder_sell",
+# PhenLabs S/R zone alerts (sr_flip.py detects, alerts._eval_alerts evaluates).
+SR_FLIP_KEYS = frozenset({
+    "sr_flip_bounce_buy", "sr_flip_bounce_sell", "sr_flip_retest_buy",
+    "sr_flip_retest_sell", "sr_flip_breakout_buy", "sr_flip_breakdown_sell",
 })
-# 15m SR Dynamic alerts (sr_dynamic.py detects, alerts._eval_alerts evaluates).
-SR_DYNAMIC_KEYS = frozenset({
-    "sr_dynamic_bounce_buy", "sr_dynamic_bounce_sell", "sr_dynamic_retest_buy",
-    "sr_dynamic_retest_sell", "sr_dynamic_breakout_buy", "sr_dynamic_breakdown_sell",
-})
-# When the 1H/4H zone engine went live (Unix seconds, UTC). SR Channel outcomes that were
-# entered before this are left out of learning. SET THIS to your deploy time: `date +%s`.
-SR_CHANNEL_STATS_SINCE_TS = 1798171200   # 2026-12-25 04:00:00 UTC (09:30 IST) — first candle the 1H/4H engine evaluated
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})
 
@@ -296,16 +280,6 @@ def is_own_book_key(key: str) -> bool:
     """Rows kept out of legacy learning and the legacy shadow slot: Elliott (its score is not a
     confluence score) and rows left behind by removed alerts."""
     return is_elliott_key(key) or is_retired_key(key)
-
-def is_superseded_row(key: str, entry_ts: object) -> bool:
-    """True for an SR Channel outcome produced by the old 15m channel engine. Such rows share
-    the keys of the 1H/4H engine but say nothing about it."""
-    if str(key or "").lower() not in SR_CHANNEL_KEYS:
-        return False
-    try:
-        return float(str(entry_ts)) < SR_CHANNEL_STATS_SINCE_TS
-    except ValueError:
-        return False
 
 def is_stage_research_row(key: str, score: object, total: object) -> bool:
     """True for an outcome row written by the old separate retest stage: a retest key with the
