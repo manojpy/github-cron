@@ -14,6 +14,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from plan_replay import outcome_path_fields, outcome_path_stream_fields
 from bot_config import cfg, logger, json_dumps, json_loads, JSONDecodeError, CONFIG_OVERRIDE_ALLOWED_FIELDS, CONFIG_OVERRIDE_METADATA_KEY, BRAIN_DISABLED_KEYS_METADATA_KEY, PAIR_THRESHOLDS_METADATA_KEY, _get_session_from_ts
 from fetcher import compute_backoff
+import day_limits
 from alert_registry import direction_of, is_elliott_key, is_own_book_key, is_retired_key
 
 StreamField = Union[bytes, memoryview, str, int, float]
@@ -2039,6 +2040,7 @@ class RedisStateStore:
             )
             return False
         self.note_recorded_this_run(pair, alert_key, direction, int(entry_ts))
+        await day_limits.record_attempt(self, pair, direction, int(entry_ts))
         await self.mark_shadow_overlap(pair, int(entry_ts))
         if confluence_votes is not None:
             await self.record_vote_count(alert_key, confluence_votes)
@@ -2959,6 +2961,10 @@ class RedisStateStore:
                 active = await self.get_active_trade(pair, elliott=None)
                 if active:
                     return "IGNORED", active
+            if cfg.ENABLE_DAY_LIMITS:
+                limited = await day_limits.record_status(self, pair, direction, entry_ts)
+                if limited is not None:
+                    return limited
             if book_cap:
                 _ok, _n_open, _cap = await self.book_check_and_reserve(pair, direction)
                 if not _ok:
@@ -3505,6 +3511,8 @@ class RedisStateStore:
         """Queue 'Target Done / Stop Hit' notices for this run's Telegram update and
         start the re-entry cooldown. Call only AFTER the closed_ts write succeeded,
         so each trade is announced once. `source` is 'Recorded' or 'Shadowed'."""
+        if source == "Recorded":
+            await day_limits.record_close(self, pair, rows)
         if not getattr(cfg, "ENABLE_TRADE_CLOSE_NOTICE", True):
             return
         cooldown_hit_ts: Optional[int] = None

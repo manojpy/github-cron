@@ -74,8 +74,10 @@ from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_car
 from elliott_wave import (
     Analysis, ElliottParams, FEATURE_VERSION, WaveEvent, WaveSetup, analyze, family_rank,
 )
-from fetcher import get_last_closed_index_from_array
+import day_limits
+from fetcher import get_last_closed_index_from_array, detect_reversal_candle_pattern_with_context
 from gates import LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto
+
 from state import RedisKeyPrefix, RedisStateStore, _execute_pipeline, _rc, candidate_snapshot
 
 __all__ = ["params_from_cfg", "scan_pair", "legacy_gate", "run_elliott_scan",
@@ -188,9 +190,14 @@ def scan_pair(pair: str, pd_15m: Any, reference_time: int,
     if i is None:
         return None, None
     veto, detail = legacy_gate(pair, pd_15m, int(i))
+    def _strong_reversal(k: int, is_buy: bool) -> bool:
+        bull, bear, _name, _leg = detect_reversal_candle_pattern_with_context(pd_15m, int(k))
+        return bool(bull if is_buy else bear)
+
     res = analyze(pair, pd_15m.ts, pd_15m.open, pd_15m.high, pd_15m.low,
                   pd_15m.close, pd_15m.volume, end=int(i), params=params,
-                  external_gate=veto)
+                  external_gate=veto,
+                  rev_fn=_strong_reversal if cfg.ELLIOTT_WAVE_PB_ALL_PATTERNS else None)
     for s in res.setups:
         if detail:
             s.features["elliott_legacy_gate_detail"] = dict(detail.get(s.direction, {}))
@@ -404,7 +411,7 @@ def _outcome_kwargs(pair: str, s: WaveSetup, disposition: str) -> Dict[str, Any]
         "context": _jsonable(_context(s, disposition)),
     }
 
-# ── claims ───────────────────────────────────────────────────────────
+# ── claims ────────���──────────────────────────────────────────────────
 # A claim's value is this run's token, not "1". Attempt 1 is a plain SET NX EX
 # (one command per name, exactly like claim_notice). Only if that pipeline's
 # reply is lost does attempt 2 run the Lua below, which treats a key already
@@ -863,7 +870,7 @@ def _spike_guard_filter(
     registration: nothing is sent, recorded or shadowed for them. Already-tracked
     structures are unaffected (update_all still advances them). Fails open when the
     pair's candle data is missing. Returns (all_c, events)."""
-    if not cfg.ENABLE_CANDLE_SPIKE_GUARD:
+    if not (cfg.ENABLE_CANDLE_SPIKE_GUARD or (cfg.ENABLE_DAY_LIMITS and day_limits.BLOCKED)):
         return all_c, events
 
     def _vetoed(pair: str, direction: str) -> bool:

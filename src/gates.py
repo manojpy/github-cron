@@ -13,6 +13,7 @@ from fetcher import (
     PriceData, detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array,
     validate_candle_for_alerts,
 )
+import day_limits
 from state import RedisStateStore, _blanket_reset_pair
 from indicators import (
     calculate_gate_indicators_numpy, get_atr_percentile, get_adx_percentile,
@@ -161,7 +162,10 @@ def candle_spike_veto(pair: str, pd_15m: Any, i: int, side: str) -> Tuple[bool, 
     """(vetoed, pct) for one side on the last closed 15m candle. BUY vetoed on
     pct > +CANDLE_SPIKE_GUARD_PCT, SELL on pct < -CANDLE_SPIKE_GUARD_PCT.
     Switch off or unmeasurable move -> (False, None): fail-open, so a data gap
-    never silences the bot (the legacy gate already rejects invalid close_prev)."""
+    never silences the bot (the legacy gate already rejects invalid close_prev).
+    A side locked by the daily limits is vetoed too, with pct None."""
+    if day_limits.is_blocked(pair, side):
+        return True, None
     if not cfg.ENABLE_CANDLE_SPIKE_GUARD:
         return False, None
     pct = candle_spike_pct(pd_15m, i)
@@ -647,7 +651,8 @@ async def _resolve_pair_outcomes(pair_name, data_15m, i15, sdb, logger_pair, dat
     if not cfg.ENABLE_WIN_RATE_FILTER:
         return
     await sdb.resolve_pending_outcomes(pair_name, data_15m, i15, logger_pair, data_5m)
-
+    if cfg.ENABLE_DAY_LIMITS and data_15m is not None:
+        await day_limits.load(sdb, pair_name, int(data_15m.ts[i15]))
     if cfg.ENABLE_BRAIN and cfg.BRAIN_SHADOW_MODE:
         await sdb.resolve_shadow_pending_outcomes(pair_name, data_15m, i15, logger_pair, data_5m)
 

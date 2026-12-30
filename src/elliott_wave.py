@@ -37,8 +37,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
-
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
@@ -612,7 +611,8 @@ def _clean_start(ts: np.ndarray, o: np.ndarray, h: np.ndarray, l: np.ndarray,
 def analyze(pair: str, ts: np.ndarray, open_: np.ndarray, high: np.ndarray, low: np.ndarray,
             close: np.ndarray, volume: np.ndarray, end: Optional[int] = None,
             params: Optional[ElliottParams] = None,
-            external_gate: Optional[Mapping[str, Optional[str]]] = None) -> Analysis:
+            external_gate: Optional[Mapping[str, Optional[str]]] = None,
+            rev_fn: Optional[Callable[[int, bool], bool]] = None) -> Analysis:
     """Find wave candidates as they were knowable at candle `end` (last CLOSED
     candle). Only candles 0..end are read.
 
@@ -690,7 +690,7 @@ def analyze(pair: str, ts: np.ndarray, open_: np.ndarray, high: np.ndarray, low:
         ctx = _Ctx(pair=pair, P=P, s=s, direction=direction, off=s0, e=e, ts=t, o=o, h=h, l=l,
                    c=c, v=v, Ht=Ht, Lt=Lt, Ot=Ot, Ct=Ct, atr=atr, atr_e=atr_e, hist=hist,
                    rsi=rsi, tp=tp, ip=ip, bias=bias, block=gate_reason,
-                   gate_state=("n/a" if external_gate is None else (gate_reason or "pass")))
+                   gate_state=("n/a" if external_gate is None else (gate_reason or "pass")), rev=rev_fn)
         if tp and tp[-1].kind == 1:
             # the last confirmed pivot is a high: a finished impulse, not a setup start
             if P.enable_exhaustion:
@@ -781,6 +781,7 @@ class _Ctx:
     block: Optional[str] = None         # external (legacy) gate veto for this direction
     gate_state: str = "n/a"             # "n/a" | "pass" | <veto reason>
     notes: List[Dict[str, Any]] = field(default_factory=list)   # pullback-first heads-up candidates
+    rev: Optional[Callable[[int, bool], bool]] = None   # (full-array index, is_buy) -> strong reversal candle
 
 def _label(ctx: _Ctx, p: Pivot) -> Tuple[int, int, float]:
     return (ctx.off + p.idx, int(ctx.ts[p.idx]), float(ctx.s * p.price))
@@ -970,8 +971,11 @@ def _pb_first(ctx: _Ctx, family: str, top_i: int, low_i: int, top_p: float, low_
         return "pb_shallow_vs_move"
 
     def _is_rev(k: int) -> bool:
-        return bool(k > low_i and ctx.Ct[k] > ctx.Ot[k] and ctx.Ct[k - 1] < ctx.Ot[k - 1] and ctx.Ct[k] > ctx.Ht[k - 1])
-
+        if not (k > low_i and ctx.Ct[k] > ctx.Ot[k]):
+            return False
+        if ctx.Ct[k - 1] < ctx.Ot[k - 1] and ctx.Ct[k] > ctx.Ht[k - 1]:
+            return True
+        return bool(ctx.rev is not None and ctx.rev(ctx.off + k, ctx.s > 0))
     if ctx.Ct[e] > ctx.Ot[e]:
         for back in range(1, int(P.pb_confirm_bars) + 1):
             r = e - back

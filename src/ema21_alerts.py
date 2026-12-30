@@ -397,8 +397,9 @@ def detect_signals(pair: str, pd_15m: Any, pd_5m: Any, i: int,
             buy = side == "buy"
             line_arr = buy_line if buy else sell_line
             cross_ok = ok_buy if buy else ok_sell
-
             if spec.mode == "cross":
+                if name == "vwap" and cfg.VWAP_CROSS_SKIP_FIRST_CANDLE and int(ts[last]) % 86400 == 0:
+                    continue                             # previous value is yesterday's VWAP
                 s = evaluate_cross(side, o, c, line_arr, last, cross_ok)
                 if s is None:
                     continue

@@ -67,6 +67,7 @@ from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_line
 from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto
 import threshold_engine as engine
 from ema21_alerts import detect_signals as _detect_line_retests, enabled_lines as _enabled_retest_lines, Ema21Signal
+import day_limits
 import sr_flip
 
 from indicators import (
@@ -862,6 +863,8 @@ def _record_status_line(status: str, active: Optional[Dict[str, Any]]) -> str:
         side = "BUY" if str(active.get("direction", "")).lower() in ("buy", "long") else "SELL"
         return (f"⏭ Ignored — directional book full ({active.get('open_n', '?')}/{active.get('cap', '?')} "
                 f"{side} trades already open), not recorded")
+    if status == "IGNORED" and active and active.get("day_reason"):
+        return f"⏭ Not recorded — {active['day_reason']}"
     if status == "IGNORED" and active:
         side = "buy" if str(active.get("direction", "")).lower() in ("buy", "long") else "sell"
         try:
@@ -3595,6 +3598,8 @@ async def send_blocked_confirm_notices(context: Dict[str, Any], gr: GateResult, 
         ("hid", context.get("hid_confirm_blocked") or {}, "🔥", "Hidden divergence trigger"),
     ):
         for _side, _blk in _blocked.items():
+            if day_limits.is_blocked(gr.pair_name, _side):
+                continue
             if _fam == "pbt" and "pbt" in (_TRIGGER_PARTS.get((gr.pair_name, _side, int(gr.ts_curr))) or {}):
                 continue        # the heads-up on this candle already carries the ℹ️ line
             _why = str(_blk.get("why") or "gate")
@@ -4029,8 +4034,10 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         strong_osc = bool(cfg.STRONG_REVERSAL_REQUIRE_OSC_GROUP)
         strong_open_buy = bool(buy_trend_common_relaxed if strong_osc else gr.buy_relaxed_no_osc)
         strong_open_sell = bool(sell_trend_common_relaxed if strong_osc else gr.sell_relaxed_no_osc)
-        strong_gate_buy = bool((strong_open_buy or buy_early_ok) and wick_or_pattern_buy)
-        strong_gate_sell = bool((strong_open_sell or sell_early_ok) and wick_or_pattern_sell)
+        # The reversal candle already passed the pattern test; optionally do not ask it of the breakout candle.
+        strong_no_wick = bool(cfg.REVERSAL_PB_FIRST_MODE == "live" and not cfg.STRONG_REVERSAL_BREAKOUT_NEEDS_WICK)
+        strong_gate_buy = bool((strong_open_buy or buy_early_ok) and (wick_or_pattern_buy or strong_no_wick))
+        strong_gate_sell = bool((strong_open_sell or sell_early_ok) and (wick_or_pattern_sell or strong_no_wick))
         hidden_osc = bool(cfg.HIDDEN_DIV_REQUIRE_OSC_GROUP)
         hidden_gate_buy = buy_common_relaxed_wick if hidden_osc else buy_no_osc_wick
         hidden_gate_sell = sell_common_relaxed_wick if hidden_osc else sell_no_osc_wick
@@ -4648,7 +4655,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                                     or bool(alert_key in SR_FLIP_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_buy" and pullback_confirm_buy)
                 hidden_div_exception = (alert_key == "hidden_div_buy" and hidden_div_buy)
-                fib_reversal_exception = (alert_key == "fib_reversal_buy" and fib_reversal_buy)
+                fib_reversal_exception = ((alert_key == "fib_reversal_buy" and fib_reversal_buy)
+                                          or (alert_key == "strong_reversal_buy" and strong_no_wick
+                                              and bool(context.get("strong_reversal_buy"))))
                 if not (is_valid_for_buy or reversal_bullish or momentum_cross_exception or gaussian_cross_exception or retest_exception or pullback_confirm_exception or hidden_div_exception or fib_reversal_exception):
                     if cfg.DEBUG_MODE:
                         logger_pair.debug(f"Skipping {alert_key}: not valid for buy (wick/body fail, no reversal pattern)")
@@ -4667,7 +4676,9 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                                     or bool(alert_key in SR_FLIP_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_sell" and pullback_confirm_sell)
                 hidden_div_exception = (alert_key == "hidden_div_sell" and hidden_div_sell)
-                fib_reversal_exception = (alert_key == "fib_reversal_sell" and fib_reversal_sell)
+                fib_reversal_exception = ((alert_key == "fib_reversal_sell" and fib_reversal_sell)
+                                          or (alert_key == "strong_reversal_sell" and strong_no_wick
+                                              and bool(context.get("strong_reversal_sell"))))
                 if not (is_valid_for_sell or reversal_bearish or momentum_cross_exception or gaussian_cross_exception or retest_exception or pullback_confirm_exception or hidden_div_exception or fib_reversal_exception):
                     if cfg.DEBUG_MODE:
                         logger_pair.debug(f"Skipping {alert_key}: not valid for sell (wick/body fail, no reversal pattern)")
@@ -5034,7 +5045,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
     # CANDLE_SPIKE_GUARD_PCT % vs the previous closed close; SELL when it fell
     # more than that. Dropped HERE, before any send / Recorded row / shadow
     # row / candidate row / dedup claim is produced for it.
-    if cfg.ENABLE_CANDLE_SPIKE_GUARD:
+    if cfg.ENABLE_CANDLE_SPIKE_GUARD or cfg.ENABLE_DAY_LIMITS:
         _spike_buy, _spike_pct = candle_spike_veto(pair_name, gr.data_15m, gr.i15, "buy")
         _spike_sell, _ = candle_spike_veto(pair_name, gr.data_15m, gr.i15, "sell")
         if _spike_buy or _spike_sell:
@@ -5054,7 +5065,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             _do_hits = {r: [t for t in lst if not _spiked(t[2])] for r, lst in _do_hits.items()}
             logger_pair.log(
                 logging.INFO if _spike_dropped else logging.DEBUG,
-                f"[{pair_name}] candle-spike guard: 15m move {_spike_pct:+.2f}% "
+                f"[{pair_name}] candle-spike guard / daily limit: 15m move {_spike_pct or 0.0:+.2f}% "
                 f"(threshold {float(cfg.CANDLE_SPIKE_GUARD_PCT):.2f}%) — "
                 f"{len(_spike_dropped)} signal(s) invalidated, not sent/recorded/shadowed"
                 + (f": {', '.join(_spike_dropped)}" if _spike_dropped else "")
@@ -5974,7 +5985,9 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             _cs, _ct, _cv = _confluence_for(_k)
                             await sdb.log_candidate_event(
                                 pair_name, _k, "buy" if _k in BUY_ALERT_KEYS else "sell", int(ts_curr),
-                                "ignored_book_full" if _book_full else "ignored_open_trade",
+                                "ignored_book_full" if _book_full
+                                else "ignored_day_limit" if (record_active or {}).get("day_reason")
+                                else "ignored_open_trade",
                                 {"open_key": (record_active or {}).get("alert_key"),
                                  "open_direction": (record_active or {}).get("direction"),
                                  "open_entry_ts": (record_active or {}).get("entry_ts"),
@@ -6355,6 +6368,12 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 record_status = "IGNORED"
                 record_active = {"pair": pair_name, "alert_key": "", "direction": _bk_dir,
                                  "entry_ts": int(ts_curr), "book_full": True, "open_n": _bk_n, "cap": _bk_cap}
+                record_line = _record_status_line(record_status, record_active)
+        if record_status == "RECORDED" and alerts_to_send and cfg.ENABLE_DAY_LIMITS and cfg.ENABLE_WIN_RATE_FILTER:
+            _limited = await day_limits.record_status(sdb, pair_name, "buy" if is_buy_batch else "sell", int(ts_curr))
+            if _limited is not None:
+                sdb.book_release(pair_name)
+                record_status, record_active = _limited
                 record_line = _record_status_line(record_status, record_active)
         if record_status == "RECORDED" and alerts_to_send and cfg.ENABLE_BRAIN:
             # Never blocks anything: the alert is sent AND recorded. The open shadow row is
