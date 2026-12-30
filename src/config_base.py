@@ -208,17 +208,17 @@ class BiasContext:
     prepended to every outgoing Telegram message this run — see
     cfg.ENABLE_BIAS_HEADER. Never gates or filters an alert.
     A pair counts as (any 2 of the 3 conditions below):
-      up      - 1) close of the last fully CLOSED 1H bar above both
-                   1H Supertrends
+      up      - 1) close of the last fully CLOSED 45m bar above the 45m
+                   Gaussian line (line colour ignored)
                 2) 15m close above the 15m Ichimoku cloud AND the
                    future cloud green (Span A >= Span B)
                 3) 15m Gaussian trend line green
-      down    - 1) close of the last fully CLOSED 1H bar below both
-                   1H Supertrends
+      down    - 1) close of the last fully CLOSED 45m bar below the 45m
+                   Gaussian line
                 2) 15m close below the Ichimoku cloud AND the future cloud red
                    (Span A <= Span B)
                 3) 15m Gaussian trend line red
-      neutral - anything else (e.g. 1H close between the Supertrends, close
+      neutral - anything else (e.g. 45m close exactly on the line, close
                 inside the cloud, or fewer than 2 conditions on one side)
       (pairs with missing/not-yet-valid inputs are skipped)"""
     up_count: int

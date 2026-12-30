@@ -3403,7 +3403,7 @@ def _headsup_quality_from_context(context: Dict[str, Any], gr: GateResult, side:
     """(ok, why) for HEADSUP_QUALITY_GATE_MODE on the trigger candle of a legacy heads-up:
     the shared *_common_relaxed_wick verdict (common-relaxed gate AND the relaxed wick-or-
     reversal test). Common-relaxed already includes CPR (effective_cpr_ok), trend, Ichimoku,
-    and the 1H Supertrend filter when enabled. why names the first failing component when
+    and the 45m Gaussian filter when enabled. why names the first failing component when
     blocked (preferring 'cpr' when that is the failing piece)."""
     ok = bool(context.get(f"{side}_common_relaxed_wick" if osc_group else f"{side}_no_osc_wick", False))
     if ok or str(cfg.HEADSUP_QUALITY_GATE_MODE) == "off":
@@ -3590,7 +3590,7 @@ async def send_blocked_confirm_notices(context: Dict[str, Any], gr: GateResult, 
     # heads-up time by HEADSUP_QUALITY_GATE_MODE. Do not fire a second message when
     # the confirming candle fails the same common-relaxed conditions.
     _GATE_WHYS = frozenset({
-        "cpr", "trend", "trend_gate", "ichimoku", "supertrend",
+        "cpr", "trend", "trend_gate", "ichimoku", "gaussian45",
         "relaxed_common", "gate", "gate_unavailable",
     })
     for _fam, _blocked, _emoji, _name in (

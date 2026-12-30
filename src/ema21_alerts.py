@@ -31,7 +31,7 @@ without an alert as "no_retest" (no retest inside the window) or "expired" (no q
 by the horizon). A new crossover starts a new setup.
 
 Common conditions: the alert candle must pass gates.passes_legacy_common_wick, the SAME check the
-MACD alerts use (relaxed trend gate, CPR, Ichimoku common filter, the 1H Supertrend filter, and
+MACD alerts use (relaxed trend gate, CPR, Ichimoku common filter, the 45m Gaussian filter, and
 wick-or-reversal). A setup that fails it gives no signal.
 
 This module only DETECTS. `detect_signals` is a pure function of the closed candles (no Redis, no

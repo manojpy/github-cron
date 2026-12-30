@@ -30,7 +30,7 @@ from indicators import (
     get_utc_date_key, should_reset_daily_state, warmup_if_needed,
     _normalize_samples, _prune_stale_samples, _oi_funding_gate_reason,
     calculate_gaussian_trend_numpy, calculate_ichimoku_numpy,
-    calculate_supertrend_1h_maps_numpy,
+    calculate_gaussian_45m_maps_numpy,
 )
 from state import (
     _blanket_reset_pair, _clear_all_redis_states, _redis_key_inventory, build_products_map_from_cfg,
@@ -583,9 +583,9 @@ async def compute_bias_context(prepared_tasks: List[Tuple[str, str, Dict[str, An
     """Pair-universe directional-bias pre-pass. Cosmetic only: feeds the bias line
     appended to every outgoing alert this run (cfg.ENABLE_BIAS_HEADER); never gates
     or filters an alert. See BiasContext docstring for the per-pair rule
-    (any 2 of 3: last closed 1H close vs both 1H Supertrends, 15m Ichimoku cloud
-    + future cloud colour, 15m Gaussian line colour). The 1H vote is computed here
-    whatever ENABLE_SUPERTREND_1H_COMMON_FILTER says."""
+    (any 2 of 3: last closed 45m close vs the 45m Gaussian line, 15m Ichimoku cloud
+    + future cloud colour, 15m Gaussian line colour). The 45m vote is computed here
+    whatever ENABLE_GAUSSIAN_45M_COMMON_FILTER says."""
     parsed_cache = parsed_cache or {}
     up = down = neutral = 0
     counted = 0
@@ -600,14 +600,15 @@ async def compute_bias_context(prepared_tasks: List[Tuple[str, str, Dict[str, An
             if i15 is None or i15 < Constants.MIN_CLOSED_CANDLES_15M:
                 continue
             price = float(pd_15m.close[i15])
-            # ── 1) 1H Supertrends: close of the last fully CLOSED 1H bar above both / below both ──
-            # Computed here whatever ENABLE_SUPERTREND_1H_COMMON_FILTER says (the gate only fills these maps
+
+            # ── 1) 45m Gaussian line: close of the last fully CLOSED 45m bar vs the line (colour ignored) ──
+            # Computed here whatever ENABLE_GAUSSIAN_45M_COMMON_FILTER says (the gate only fills these maps
             # when that filter is on). Same function and same arrays as the gate, so a run that has both
             # reads the per-process memo, not a second calculation.
-            st_close, st_upper, st_lower, st_valid = calculate_supertrend_1h_maps_numpy(pd_15m.as_dict(), reference_time)
-            if not bool(st_valid[i15]):
+            g45_line, g45_close, g45_valid = calculate_gaussian_45m_maps_numpy(pd_15m.as_dict(), reference_time)
+            if not bool(g45_valid[i15]):
                 continue
-            close1h, upper1h, lower1h = float(st_close[i15]), float(st_upper[i15]), float(st_lower[i15])
+            line45, close45 = float(g45_line[i15]), float(g45_close[i15])
 
             # ── 2) 15m Ichimoku cloud + future cloud colour ──
             ichi = calculate_ichimoku_numpy(
@@ -634,23 +635,23 @@ async def compute_bias_context(prepared_tasks: List[Tuple[str, str, Dict[str, An
                 cfg.GAUSSIAN_EFFICIENCY_SMOOTH,
             )
 
-            # Missing price / 1H Supertrend / cloud -> the pair is skipped (not counted), never guessed.
-            if (not np.isfinite(price) or not np.isfinite(close1h) or not np.isfinite(upper1h) or not np.isfinite(lower1h)
+            # Missing price / 45m Gaussian / cloud -> the pair is skipped (not counted), never guessed.
+            if (not np.isfinite(price) or not np.isfinite(line45) or not np.isfinite(close45)
                     or not np.isfinite(cloud_top) or not np.isfinite(cloud_bottom)):
                 continue
 
             # A Gaussian line with no direction yet is neither green nor red (no vote).
             g_dir = int(gauss['trend_dir'][i15]) if bool(gauss['valid'][i15]) else 0
 
-            # Each vote is up, down, or neither (1H close between the two Supertrends,
+            # Each vote is up, down, or neither (45m close exactly on the line,
             # close inside the cloud / future cloud against the close, Gaussian flat).
             up_votes = (
-                int(close1h > upper1h)
+                int(close45 > line45)
                 + int(price > cloud_top and bool(ichi['future_green'][i15]))
                 + int(g_dir == 1)
             )
             down_votes = (
-                int(close1h < lower1h)
+                int(close45 < line45)
                 + int(price < cloud_bottom and bool(ichi['future_red'][i15]))
                 + int(g_dir == -1)
             )
