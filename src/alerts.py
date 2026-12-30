@@ -4746,7 +4746,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
 
             # S/R zone events are de-duplicated by their own marks, and a second zone may
             # qualify on the very next candle, so the ACTIVE state must not hold them back.
-            if trigger and (alert_key in _SR_FLIP_KEYS or alert_key in RETEST_KEYS or alert_key.startswith("gaussian_cross_")
+            if trigger and (alert_key in SR_FLIP_KEYS or alert_key in RETEST_KEYS or alert_key.startswith("gaussian_cross_")
                     or not previous_states.get(key, False)):
                 extra = ""
                 try:
