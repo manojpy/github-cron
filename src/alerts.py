@@ -4029,8 +4029,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
         strong_osc = bool(cfg.STRONG_REVERSAL_REQUIRE_OSC_GROUP)
         strong_open_buy = bool(buy_trend_common_relaxed if strong_osc else gr.buy_relaxed_no_osc)
         strong_open_sell = bool(sell_trend_common_relaxed if strong_osc else gr.sell_relaxed_no_osc)
-        strong_gate_buy = bool(strong_open_buy and wick_or_pattern_buy)
-        strong_gate_sell = bool(strong_open_sell and wick_or_pattern_sell)
+        strong_gate_buy = bool((strong_open_buy or buy_early_ok) and wick_or_pattern_buy)
+        strong_gate_sell = bool((strong_open_sell or sell_early_ok) and wick_or_pattern_sell)
         hidden_osc = bool(cfg.HIDDEN_DIV_REQUIRE_OSC_GROUP)
         hidden_gate_buy = buy_common_relaxed_wick if hidden_osc else buy_no_osc_wick
         hidden_gate_sell = sell_common_relaxed_wick if hidden_osc else sell_no_osc_wick
@@ -4746,7 +4746,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
 
             # S/R zone events are de-duplicated by their own marks, and a second zone may
             # qualify on the very next candle, so the ACTIVE state must not hold them back.
-            if trigger and (alert_key in SR_FLIP_KEYS or not previous_states.get(key, False)):
+            if trigger and (alert_key in _SR_FLIP_KEYS or alert_key in RETEST_KEYS or alert_key.startswith("gaussian_cross_")
+                    or not previous_states.get(key, False)):
                 extra = ""
                 try:
                     base_extra = def_.extra_fn(context, ppo_ctx, ppo_sig_ctx, rsi_ctx, None) or ""
