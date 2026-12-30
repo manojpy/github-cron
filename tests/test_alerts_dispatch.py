@@ -2262,452 +2262,98 @@ def test_ppo_level_cross_edge_semantics():
 
 
 
-# ── SR Channel (Pineify 1H/4H zones, 15m entries) ────────────────────────
+# ── SR Zone (PhenLabs flip zones, 15m and 1H) ─────────────────────────────
 
-_SR_T0 = 1_700_006_400          # a 4H boundary
-
-
-def _sr_pivot(price=100.0, is_high=False, tf=14400, atr=4.0, available=_SR_T0, origin=None):
-    """With the default ATR the zone is price - 1 .. price + 1."""
-    import sr_channel
-
-    origin = available - 9 * tf if origin is None else origin
-    return sr_channel.Pivot(tf, is_high, origin, available, price, atr)
+def _srf_zones(*zones, atr=2.0):
+    import sr_flip
+    return sr_flip.ZoneSet([sr_flip.Zone(top, bot, role, born_ts=0, touches=touches)
+                            for bot, top, role, touches in zones], atr)
 
 
-def _sr_scan(closes, lows=None, highs=None, pivots=None, **flags):
-    """Flat 15m history (no 1H pivots of its own) followed by `closes`; zones come from `pivots`."""
-    import numpy as np
-    import sr_channel
-
-    head = [closes[0]] * (80 - len(closes))
-    close = np.array(head + list(closes), dtype=float)
-    open_ = np.r_[close[0], close[:-1]]
-    high = np.maximum(open_, close) + 0.05
-    low = np.minimum(open_, close) - 0.05
-    for series, override in ((low, lows), (high, highs)):
-        for back, value in (override or {}).items():
-            series[close.size - 1 - back] = value
-    ts = (_SR_T0 + np.arange(close.size) * 900).astype(np.int64)
-    kwargs = {"buy": True, "sell": True, "h4": [_sr_pivot()] if pivots is None else pivots}
-    kwargs.update(flags)
-    return sr_channel.scan(open_, high, low, close, ts, close.size - 1, sr_channel.Params(), **kwargs)
+def _srf_events(closes, lows=None, highs=None, zones=None):
+    import sr_flip
+    c = np.array(closes, float)
+    l = np.array(lows if lows is not None else c - 0.1, float)
+    h = np.array(highs if highs is not None else c + 0.1, float)
+    ts = np.arange(len(c), dtype=np.int64) * 900 + 900
+    hits = sr_flip.events(c, h, l, ts, len(c) - 1, zones or _srf_zones((99.0, 101.0, -1, 2)),
+                          "15m", sr_flip.Params(), buy=True, sell=True)
+    return sorted((x.mode, x.side) for x in hits)
 
 
-def _sr_modes(hits):
-    return sorted((hit.mode, hit.side) for hit in hits)
+def test_sr_flip_breakout_needs_the_buffer_and_price_from_the_other_side():
+    assert _srf_events([95, 96, 101.5]) == [("cross", "buy")]
+    assert _srf_events([95, 96, 101.1]) == []                       # inside 0.1 ATR of the edge
+    assert _srf_events([95, 100, 101.5]) == [("cross", "buy")]      # one close in between
+    assert _srf_events([95, 100, 100, 101.5]) == []                 # two closes in between
+    assert _srf_events([105, 104, 98.5]) == [("cross", "sell")]
 
 
-def test_sr_channel_breakout_needs_price_from_the_other_side_within_two_candles():
-    buy, sell = ("cross", "buy"), ("cross", "sell")
-    assert buy in _sr_modes(_sr_scan([95.0, 95.0, 103.0]))                      # one candle
-    assert buy in _sr_modes(_sr_scan([95.0, 95.0, 100.5, 103.0]))               # two candles
-    assert buy not in _sr_modes(_sr_scan([95.0, 95.0, 100.5, 100.5, 103.0]))    # three
-    assert buy not in _sr_modes(_sr_scan([95.0, 103.0, 103.5]))                 # already across
-    assert buy not in _sr_modes(_sr_scan([105.0, 105.0, 99.5, 103.0]))          # dipped into support
-    assert sell in _sr_modes(_sr_scan([105.0, 105.0, 97.0]))
-    assert sell not in _sr_modes(_sr_scan([95.0, 95.0, 100.5, 97.0]))
+def test_sr_flip_retest_after_a_break_and_voided_by_a_close_past_the_middle():
+    assert _srf_events([95, 102, 104, 102], lows=[95, 101, 103, 100.9]) == [
+        ("bounce", "buy"), ("retest", "buy")]
+    assert _srf_events([95, 102, 99.5, 102], lows=[95, 101, 99, 100.9]) == []
 
 
-def test_sr_channel_retest_allows_wicks_past_half_but_not_closes():
-    retest = ("retest", "buy")
-    # break, then the very next candle dips with a wick below the middle
-    assert retest in _sr_modes(_sr_scan([95.0, 103.0, 102.0], lows={0: 99.2}))
-    assert retest not in _sr_modes(_sr_scan([95.0, 103.0, 99.5, 102.0]))
-    assert retest in _sr_modes(_sr_scan([95.0, 103.0, 100.5, 102.0]))
-    assert ("retest", "sell") in _sr_modes(_sr_scan([105.0, 97.0, 98.0], highs={0: 100.8}))
+def test_sr_flip_bounce_needs_a_touch_from_outside():
+    assert _srf_events([105, 104, 103], lows=[105, 104, 100.5]) == [("bounce", "buy")]
+    assert _srf_events([105, 104, 103], lows=[105, 104, 102.5]) == []
 
 
-def test_sr_channel_bounce_allows_wicks_past_half_but_not_closes():
-    bounce = ("bounce", "buy")
-    assert bounce in _sr_modes(_sr_scan([105.0, 105.0, 102.0], lows={0: 99.2}))
-    assert bounce in _sr_modes(_sr_scan([105.0, 100.5, 102.0]))
-    assert bounce not in _sr_modes(_sr_scan([105.0, 99.5, 102.0]))
-    assert ("bounce", "sell") in _sr_modes(_sr_scan([95.0, 95.0, 98.0], highs={0: 100.8},
-                                                  pivots=[_sr_pivot(is_high=True)]))
+def test_sr_flip_only_drawn_zones_raise_events():
+    import sr_flip
+    assert _srf_events([95, 96, 101.5], zones=_srf_zones((99.0, 101.0, -1, 1))) == []   # one touch
+    zs = _srf_zones(*[(100.0 + 3 * k, 101.0 + 3 * k, -1, 2) for k in range(5)])
+    assert len(sr_flip.drawn(zs, 90.0, sr_flip.Params())) == 3
 
 
-def test_sr_channel_failed_test_stays_off_until_a_new_break():
-    bounce, retest = ("bounce", "buy"), ("retest", "buy")
-    wick = {0: 100.5}
-    # closed below the middle, recovered: neither a bounce nor a retest later
-    assert bounce not in _sr_modes(_sr_scan([105.0, 99.5, 103.0, 102.0], lows=wick))
-    after_break = _sr_modes(_sr_scan([95.0, 103.0, 99.5, 103.0, 102.0], lows=wick))
-    assert bounce not in after_break and retest not in after_break
-    # a close below the zone followed by a close above it starts again
-    again = _sr_modes(_sr_scan([105.0, 98.0, 103.0, 102.0], lows=wick))
-    assert bounce in again and retest in again
-    assert bounce in _sr_modes(_sr_scan([105.0, 98.0, 99.5, 103.0, 102.0], lows=wick))
-    # a close exactly at the middle does not switch it off
-    assert bounce in _sr_modes(_sr_scan([105.0, 100.0, 103.0, 102.0], lows=wick))
-    # SELL mirrored
-    high = {0: 99.5}
-    assert ("bounce", "sell") not in _sr_modes(_sr_scan([95.0, 100.5, 97.0, 98.0], highs=high))
-    assert ("bounce", "sell") in _sr_modes(_sr_scan([95.0, 102.0, 97.0, 98.0], highs=high))
+def test_sr_flip_build_counts_touches_and_flips_a_zone():
+    import sr_flip
+    # A flat market with two swing highs at 110, a break above, a move away and a retest.
+    n = 120
+    c = np.full(n, 100.0)
+    h = c + 0.5
+    l = c - 0.5
+    for k in (30, 50):
+        h[k] = 110.0
+    c[60:66] = 114.0
+    h[60:66] = 114.5
+    l[60:66] = 113.5
+    c[66], h[66], l[66] = 112.0, 114.0, 109.8
+    c[67:] = 112.0
+    h[67:] = 112.5
+    l[67:] = 111.5
+    o = c.copy()
+    ts = np.arange(n, dtype=np.int64) * 900
+    zs = sr_flip.build(o, h, l, c, ts, 5, 900)
+    top = [z for z in zs.zones if z.bot < 110 <= z.top]
+    assert top and top[0].role == 1 and top[0].flips == 1 and top[0].touches >= 3
+    again = sr_flip.zones_from_json(sr_flip.zones_to_json(zs))
+    assert [(z.top, z.bot, z.touches) for z in again.zones] == [(z.top, z.bot, z.touches) for z in zs.zones]
 
 
-def test_sr_channel_side_flags_limit_the_scan():
-    hits = _sr_scan([95.0, 95.0, 103.0], buy=False)
-    assert not any(hit.side == "buy" for hit in hits)
+def test_sr_flip_marks_block_repeats_until_price_moves_away():
+    import sr_flip
+    ts = np.arange(6, dtype=np.int64) * 900
+    close = np.array([103, 103, 103, 103, 103, 103], float)
+    hit = sr_flip.Hit("bounce", "buy", 99.0, 101.0, 3600, 2, "15m")
+    marks = sr_flip.add_marks({}, [hit], int(ts[1]), sr_flip.Params())
+    run = lambda c: sr_flip.apply_marks([hit], marks, c, ts, 5, sr_flip.Params(),
+                                        retest_on=True, bounce_on=True)
+    assert run(close) == [hit]                  # price already closed 0.5% above the zone
+    assert run(np.full(6, 101.2)) == []
+    assert sr_flip.parse_marks("junk") == {"b": [], "r": []}
 
 
-def test_sr_channel_merge_is_the_scripts_weighted_average_across_roles():
-    import sr_channel
-
-    params = sr_channel.Params()
-    zones = []
-    sr_channel.upsert(zones, 100.0, 4.0, False, "4H", 0, params)
-    sr_channel.upsert(zones, 104.0, 4.0, True, "1H", 1, params)      # a high within 1.5 x ATR
-    sr_channel.upsert(zones, 120.0, 4.0, True, "1H", 2, params)
-    assert [(z.mid, z.top - z.bot, z.touches, z.is_res, z.tfs) for z in zones] == [
-        (102.0, 2.0, 2, False, "4H+1H"), (120.0, 2.0, 1, True, "1H")]
-    for n in range(40):
-        sr_channel.upsert(zones, 200.0 + 10 * n, 1.0, True, "1H", 3, params)
-    assert len(zones) == 24 and zones[-1].mid == 590.0               # oldest dropped first
-
-
-def test_sr_channel_only_three_spaced_zones_per_side_are_drawn():
-    import sr_channel
-
-    params = sr_channel.Params()
-    zones = []
-    for level in (90.0, 80.0, 70.0, 60.0, 110.0, 110.5):
-        sr_channel.upsert(zones, level, 0.2, level > 100, "1H", 0, params)
-    mids = [z.mid for z in sr_channel.drawn(zones, 100.0, 1.0, params)]
-    assert mids == [110.0, 90.0, 80.0, 70.0]                          # 110.5 too close, 60 is 4th
-
-
-def test_sr_channel_15m_pivots_make_no_zones():
-    import numpy as np
-    import sr_channel
-
-    close = np.array([100.0] * 60)
-    high, low = close + 0.5, close - 0.5
-    high[20], low[30] = 110.0, 90.0
-    ts = (_SR_T0 + np.arange(close.size) * 900).astype(np.int64)
-    eng = sr_channel.Engine(high, low, close, ts, sr_channel.Params(), [])
-    assert eng.zones == [] and eng.chart == []
-
-
-def test_sr_channel_4h_level_arrives_one_4h_candle_after_its_confirmation():
-    late = _sr_pivot(available=_SR_T0 + 80 * 900 - 14400)   # delivered by the last 15m candle
-    assert ("cross", "buy") in _sr_modes(_sr_scan([95.0, 95.0, 103.0], pivots=[late]))
-    later = _sr_pivot(available=_SR_T0 + 81 * 900 - 14400)
-    assert _sr_scan([95.0, 95.0, 103.0], pivots=[later]) == []
-
-
-def test_sr_channel_pivot_waits_for_its_right_side_and_1h_needs_whole_hours():
-    import numpy as np
-    import sr_channel
-
-    params = sr_channel.Params()
-    high = np.array([10.0] * 20 + [20.0] + [10.0] * 8)
-    low, ts = high - 1.0, (_SR_T0 + np.arange(high.size) * 3600).astype(np.int64)
-    assert sr_channel.htf_pivots(high[:28], low[:28], low[:28], ts[:28], 3600, params) == []
-    (pivot,) = sr_channel.htf_pivots(high, low, low, ts, 3600, params)
-    assert (pivot.origin_ts, pivot.available_ts) == (int(ts[20]), int(ts[28]) + 3600)
-
-    t15 = (_SR_T0 + np.arange(10) * 900).astype(np.int64)
-    flat = np.arange(10, dtype=float)
-    hourly = sr_channel.h1_from_15m(flat, flat, flat, t15)
-    assert hourly is not None and list(hourly[2]) == [3.0, 7.0]     # the forming hour is ignored
-    gap = np.delete(np.arange(10), 5)
-    assert sr_channel.h1_from_15m(flat[gap], flat[gap], flat[gap], t15[gap]) is None
-
-
-def test_sr_channel_old_engine_rows_stay_out_of_learning():
-    import alert_registry
-
-    since = alert_registry.SR_CHANNEL_STATS_SINCE_TS
-    assert alert_registry.is_superseded_row("sr_channel_bounce_buy", since - 1)
-    assert not alert_registry.is_superseded_row("sr_channel_bounce_buy", since)
-    assert not alert_registry.is_superseded_row("fib_reversal_buy", since - 1)
-
-
-def test_sr_channel_marks_block_repeats_until_price_moves_away():
-    import numpy as np
-    import sr_channel
-
-    params = sr_channel.Params()
-    hit = sr_channel.Hit(sr_channel.BOUNCE, sr_channel.BUY, 99.0, 100.0, 900, 40)
-    marks = sr_channel.add_marks({"b": [], "r": []}, [hit], 900, params)
-    ts = np.array([900, 1800, 2700], dtype=np.int64)
-
-    near = np.array([100.2, 100.3, 100.3])
-    blocked = sr_channel.apply_marks([hit], marks, near, ts, 2, params, retest_on=True, bounce_on=True)
-    assert blocked == []
-
-    away = np.array([100.2, 101.0, 100.3])
-    allowed = sr_channel.apply_marks([hit], marks, away, ts, 2, params, retest_on=True, bounce_on=True)
-    assert allowed == [hit]
-
-
-def test_sr_channel_bad_marks_payload_is_ignored():
-    import sr_channel
-
-    for raw in (None, "", "not json", "[1]", '{"b": 5}'):
-        assert sr_channel.parse_marks(raw) == {"b": [], "r": []}
-
-
-def test_sr_channel_keys_are_registered_with_definitions():
+def test_sr_flip_keys_are_registered_and_defined_and_old_keys_retired():
     import alert_registry
     import alerts
-
-    assert len(alert_registry.SR_CHANNEL_KEYS) == 6
-    assert alert_registry.SR_CHANNEL_KEYS <= set(alerts.ALERT_KEYS)
-    defined = {d.key for d in alerts.ALERT_DEFINITIONS}
-    assert alert_registry.SR_CHANNEL_KEYS <= defined
-
-
-def test_removed_alert_families_are_gone_and_their_old_rows_stay_out_of_learning():
-    import alert_registry
-    import state
-
-    removed = ("choch_", "ob_reversal_", "equilibrium_cross_", "htf_sr_")
-    assert not [k for k in alert_registry.REGISTRY if k.startswith(removed)]
-    assert alert_registry.registry_problems() == []
-    for key in ("choch_sell", "ob_reversal_buy", "equilibrium_cross_up", "htf_sr_buy"):
-        assert alert_registry.is_own_book_key(key)
-    assert not alert_registry.is_own_book_key("sr_channel_retest_buy")
-    assert state._totals_bucket("htf_sr_buy", "Recorded") == "Retired"
-    assert state._totals_bucket("sr_channel_retest_buy", "Recorded") == "Recorded"
-
-
-def test_sr_channel_base_plus_live_window_equals_one_long_replay():
-    import numpy as np
-    import sr_channel
-
-    params = sr_channel.Params()
-    n, window = 3000, 1500
-    rng = np.random.default_rng(7)
-    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.004, n)))
-    high, low = close * 1.002, close * 0.998
-    ts = (_SR_T0 + np.arange(n) * 900).astype(np.int64)
-    quad = np.arange(n // 16 * 16).reshape(-1, 16)
-    h4 = sr_channel.htf_pivots(high[quad].max(axis=1), low[quad].min(axis=1), close[quad[:, -1]],
-                               ts[quad[:, 0]], 14400, params)
-
-    anchor = int(ts[2960])                                      # a 4H boundary
-    seen = [p for p in h4 if p.available_ts <= anchor]
-    base = sr_channel.build_base(high[:2960], low[:2960], close[:2960], ts[:2960],
-                                 params, seen, anchor)
-    base = sr_channel.base_from_json(sr_channel.base_to_json(base))
-    part = slice(n - window, n)
-    live = sr_channel.h1_from_15m(high[part], low[part], close[part], ts[part])
-    assert live is not None
-    resumed = sr_channel.Engine(
-        high[part], low[part], close[part], ts[part], params,
-        base.pending + sr_channel.htf_pivots(*live, 3600, params), base)
-
-    whole = sr_channel.h1_from_15m(high, low, close, ts, gaps_ok=True)
-    assert whole is not None
-    full = sr_channel.Engine(high, low, close, ts, params,
-                             [p for p in h4 if p.available_ts <= int(ts[-1]) + 900]
-                             + sr_channel.htf_pivots(*whole, 3600, params))
-
-    def view(zones):
-        return [(round(z.top, 9), round(z.bot, 9), z.touches, z.is_res, z.tfs) for z in zones]
-
-    assert full.chart and view(resumed.zones) == view(full.zones)
-    assert view(resumed.chart) == view(full.chart)
-
-
-# ── SR Dynamic (LonesomeTheBlue 15m levels) ──────────────────────────────
-
-def _srd_series(spikes, n=420):
-    """Flat 15m candles 99..101 (open = close = 100) with single-candle wicks: {bar: price}."""
-    import numpy as np
-
-    o, c = np.full(n, 100.0), np.full(n, 100.0)
-    h, l = np.full(n, 101.0), np.full(n, 99.0)
-    for bar, price in spikes.items():
-        (h if price > 100 else l)[bar] = price
-    return o, h, l, c, (_SR_T0 + np.arange(n) * 900).astype(np.int64)
-
-
-def test_sr_dynamic_pivot_needs_ten_closed_candles_and_is_stored_once():
-    import sr_dynamic
-
-    params = sr_dynamic.Params()
-    candles = _srd_series({320: 110.0, 350: 90.0})
-    early = [a[:330] for a in candles]                        # 9 candles after bar 320
-    assert sr_dynamic.confirmed_pivots(*early[:4], params) == []
-    pivots = sr_dynamic.confirmed_pivots(*candles[:4], params)
-    assert [(p.value, p.bar) for p in pivots] == [(110.0, 330), (90.0, 360)]
-
-
-def test_sr_dynamic_close_open_source_ignores_wicks():
-    import sr_dynamic
-
-    o, h, l, c, ts = _srd_series({320: 110.0})
-    c[360] = 104.0
-    params = sr_dynamic.Params(source=sr_dynamic.CLOSE_OPEN)
-    assert [p.value for p in sr_dynamic.confirmed_pivots(o, h, l, c, params)] == [104.0]
-
-
-def test_sr_dynamic_one_value_per_candle_and_the_high_wins():
-    import sr_dynamic
-
-    o, h, l, c, ts = _srd_series({320: 110.0})
-    l[320] = 90.0
-    pivots = sr_dynamic.confirmed_pivots(o, h, l, c, sr_dynamic.Params())
-    assert [p.value for p in pivots] == [110.0]
-
-
-def test_sr_dynamic_width_strength_rank_and_count():
-    import sr_dynamic
-
-    values = [110.0, 100.0, 90.0, 110.5, 100.4, 100.2, 80.0]          # newest first
-    got = sr_dynamic.select(values, 1.0, 5, 2)
-    assert [(c.hi, c.lo, c.strength) for c in got] == [(100.4, 100.0, 3), (110.5, 110.0, 2)]
-    assert [c.strength for c in sr_dynamic.select(values, 1.0, 1, 2)] == [3]
-    assert sr_dynamic.select(values, 1.0, 5, 4) == []
-    assert sr_dynamic.select([110.0, 90.0], 1.0, 5, 2) == []
-
-
-def test_sr_dynamic_selection_keeps_the_scripts_first_overlap_rule():
-    import sr_dynamic
-
-    # Seeds in order give 102-104, 100-102, 102-104: each tie replaces the level it overlaps.
-    got = sr_dynamic.select([104.0, 100.0, 102.0], 2.0, 5, 2)
-    assert [(c.hi, c.lo) for c in got] == [(104.0, 102.0)]
-
-
-def test_sr_dynamic_levels_appear_on_confirmation_and_keep_their_birth():
-    import sr_dynamic
-
-    params = sr_dynamic.Params()
-    candles = _srd_series({320: 110.0, 350: 110.5, 380: 90.0, 400: 110.2})
-    snaps = sr_dynamic.replay(*candles, params)
-    assert sr_dynamic.levels_at(snaps, 359) == ()
-    first = sr_dynamic.levels_at(snaps, 360)
-    assert [(x.hi, x.lo, x.mid, x.strength) for x in first] == [(110.5, 110.0, 110.3, 2)]
-    last = sr_dynamic.levels_at(snaps, 419)
-    assert [x.strength for x in last] == [3]
-    assert last[0].born_ts == first[0].born_ts
-    # A later candle never rewrites what earlier candles produced.
-    assert sr_dynamic.replay(*[a[:400] for a in candles], params) == [s for s in snaps if s.bar < 400]
-
-
-def test_sr_dynamic_only_the_newest_pivots_are_kept():
-    import sr_dynamic
-
-    candles = _srd_series({320: 110.0, 350: 110.5, 380: 90.0, 400: 110.2})
-    snaps = sr_dynamic.replay(*candles, sr_dynamic.Params(max_pivots=2))
-    assert sr_dynamic.levels_at(snaps, 419) == ()              # only 110.2 and 90 remain
-
-
-def test_sr_dynamic_bad_or_short_history_gives_no_levels():
-    import numpy as np
-    import sr_dynamic
-
-    params = sr_dynamic.Params()
-    short = _srd_series({100: 110.0, 130: 110.5}, n=200)       # under 300 candles
-    assert all(s.levels == () for s in sr_dynamic.replay(*short, params))
-    o, h, l, c, ts = _srd_series({320: 110.0})
-    h[5] = np.nan
-    assert sr_dynamic.replay(o, h, l, c, ts, params) == []
-    assert sr_dynamic.replay(*_srd_series({}), params) == []
-
-
-def test_sr_dynamic_midpoint_rounds_to_the_inferred_tick():
-    import numpy as np
-    import sr_dynamic
-
-    assert sr_dynamic.infer_tick(np.array([0.0634, 0.063, 0.07])) == 0.0001
-    assert sr_dynamic.round_to_tick(0.06345, 0.0001) == 0.0635
-    assert sr_dynamic.round_to_tick(110.25, 0.1) == 110.3
-
-def _srd_events(tail, lows=None, highs=None, buy=True, sell=True, **params):
-    """One line at 110.3, drawn from candle 360, then the closes in `tail` from candle 362.
-    `lows` / `highs` override a wick by its position in `tail`."""
-    import sr_dynamic
-
-    o, h, l, c, ts = _srd_series({320: 110.0, 350: 110.5}, n=362 + len(tail))
-    for k, close in enumerate(tail):
-        bar = 362 + k
-        o[bar] = c[bar] = close
-        h[bar] = (highs or {}).get(k, close + 1.0)
-        l[bar] = (lows or {}).get(k, close - 1.0)
-    hits = sr_dynamic.scan(o, h, l, c, ts, len(c) - 1, sr_dynamic.Params(**params),
-                           buy=buy, sell=sell)
-    return [(x.mode, x.side) for x in hits]
-
-
-def test_sr_dynamic_breakout_is_the_scripts_cross_of_the_line():
-    assert _srd_events([100.0, 112.0]) == [("cross", "buy")]
-    assert _srd_events([112.0, 100.0]) == [("cross", "sell")]
-    assert _srd_events([110.3, 110.4]) == [("cross", "buy")]   # from exactly on the line
-    assert _srd_events([110.4, 110.3]) == []                   # closing on it is not a break
-    assert _srd_events([110.2, 110.4]) == [("cross", "buy")]   # no band
-    assert _srd_events([100.0, 112.0], buy=False) == []
-
-
-def test_sr_dynamic_retest_after_a_breakout():
-    assert ("retest", "buy") in _srd_events([100.0, 112.0, 112.0], lows={2: 110.3})  # touches the line
-    assert ("retest", "buy") in _srd_events([100.0, 112.0, 112.0], lows={2: 109.0})  # wick past line
-    assert _srd_events([100.0, 112.0, 113.0], lows={2: 110.4}) == []                 # no band: no touch
-    assert ("retest", "sell") in _srd_events([112.0, 100.0, 100.0], highs={2: 110.3})
-
-
-def test_sr_dynamic_close_past_the_line_voids_until_a_new_break():
-    # The close at 110.0 is past the line, so the next close above is a new break, not a retest.
-    assert _srd_events([100.0, 112.0, 110.0, 112.0], lows={3: 110.2}) == [("cross", "buy")]
-    renewed = _srd_events([100.0, 112.0, 100.0, 112.0, 112.0], lows={4: 110.2})
-    assert ("retest", "buy") in renewed
-
-
-def test_sr_dynamic_retest_expires_after_the_loopback():
-    tail = [100.0, 112.0, 112.0, 112.0, 112.0]
-    assert ("retest", "buy") in _srd_events(tail, lows={4: 110.2})
-    assert ("retest", "buy") not in _srd_events(tail, lows={4: 110.2}, loopback=2)
-
-
-def test_sr_dynamic_bounce_off_an_intact_level():
-    assert ("bounce", "sell") in _srd_events([100.0, 100.0], highs={1: 110.3})
-    assert ("retest", "sell") not in _srd_events([100.0, 100.0], highs={1: 110.3})
-    assert _srd_events([100.0, 100.0], highs={1: 110.2}) == []                         # short of the line
-    assert ("bounce", "sell") not in _srd_events([100.0, 110.6, 100.0], highs={2: 110.4})  # closed past it
-
-
-def test_sr_dynamic_keys_are_registered_and_defined():
-    import alert_registry
-    import alerts
-
-    keys = alert_registry.SR_DYNAMIC_KEYS
-    assert len(keys) == 6 and keys <= set(alerts.ALERT_KEYS) and keys == set(alerts._SRD_KEY_OF.values())
-    assert keys <= {d["key"] if isinstance(d, dict) else d.key for d in alerts.ALERT_DEFINITIONS}
-    assert not keys & alert_registry.SR_CHANNEL_KEYS
-    assert {alert_registry.alert_family_of(k) for k in keys} == {"SR Dynamic"}
-    assert alert_registry.registry_problems() == []
-
-def test_sr_dynamic_marks_stop_repeats_and_share_the_message_line():
-    from types import SimpleNamespace
-
-    import numpy as np
-    import alerts
-    import sr_channel
-
-    close = np.array([112.0, 112.0, 112.0])
-    data = SimpleNamespace(close=close, ts=(_SR_T0 + np.arange(3) * 900).astype(np.int64))
-    hit = sr_channel.Hit(sr_channel.RETEST, sr_channel.BUY, 110.3, 110.3, int(data.ts[0]), 2, "15m")
-    empty = {"SRD_MARKS_BUY": "", "SRD_MARKS_SELL": ""}
-
-    context = {"sr_channel_text": {"sr_channel_bounce_buy": "zone"}}
-    alerts._srd_apply(context, [hit], empty, data, 2)
-    assert context["sr_dynamic_retest_buy"] is True
-    line = alerts.sr_channel_message_line(context, "buy", ["sr_channel_bounce_buy", "sr_dynamic_retest_buy"])
-    assert line == "zone\n📏 DYNAMIC RETEST | 15m Resistance→Support @ $110.3"
-    changes = alerts._srd_mark_changes("BTCUSD", context, ["sr_dynamic_retest_buy"], int(data.ts[2]))
-    assert [c[0] for c in changes] == ["BTCUSD:SRD_MARKS_BUY"]
-    again = {}
-    alerts._srd_apply(again, [hit], {**empty, "SRD_MARKS_BUY": changes[0][1]}, data, 2)
-    assert "sr_dynamic_retest_buy" not in again
-
-    unread = {}
-    cross = sr_channel.Hit(sr_channel.CROSS, sr_channel.BUY, 105.0, 105.0, int(data.ts[2]), 2, "15m")
-    alerts._srd_apply(unread, [hit, cross], {"SRD_MARKS_BUY": None}, data, 2)
-    assert unread.get("sr_dynamic_breakout_buy") and "sr_dynamic_retest_buy" not in unread
+    keys = {d["key"] for d in alerts.ALERT_DEFINITIONS} if isinstance(alerts.ALERT_DEFINITIONS[0], dict) \
+        else {d.key for d in alerts.ALERT_DEFINITIONS}
+    assert alert_registry.SR_FLIP_KEYS <= keys
+    assert alert_registry.SR_FLIP_KEYS <= set(alert_registry.ALERT_KEYS)
+    assert alert_registry.is_retired_key("sr_channel_bounce_buy")
+    assert alert_registry.is_retired_key("sr_dynamic_retest_sell")
 
 
 # ======================================================================
