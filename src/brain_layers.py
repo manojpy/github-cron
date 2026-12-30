@@ -53,6 +53,7 @@ LAYER_OF: Dict[str, str] = {
 
     # ── policy ──
     "brain_enhanced": POLICY, "brain": POLICY, "alerts": POLICY, "gates": POLICY,
+    "day_limits": POLICY,
     "macd_unified": POLICY, "alert_advisor": POLICY,
     "brain_engine": POLICY,
     # ── infra ──
