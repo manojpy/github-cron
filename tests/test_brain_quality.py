@@ -1201,15 +1201,14 @@ def test_cusum_late_resolving_trade_on_another_pair_is_not_dropped(monkeypatch):
     assert sdb.store["vwap_buy"][1]["n"] == 2                                     # a timestamp-only watermark would give 1
 
 
-def test_cusum_alarm_fires_once_threshold_crossed_and_stops_consuming(monkeypatch):
+def test_cusum_alarm_fires_once_threshold_crossed_and_keeps_consuming(monkeypatch):
     _sc_cfg(monkeypatch)
     sdb = _CusumSdb()
     alerts = asyncio.run(_cusum_engine(sdb)._check_cusum_drift(_cusum_rows(30)))
-    assert [a["type"] for a in alerts] == ["cusum_drift"] and alerts[0]["n"] == 25
+    assert [a["type"] for a in alerts] == ["cusum_drift"] and alerts[0]["n"] == 25   # one alert, at the crossing
     st = sdb.store["vwap_buy"][1]
-    assert st["n"] == 25 and len(st["seen"]) == 25                                # break: rows 26-30 stay unconsumed
+    assert st["n"] == 30 and len(st["seen"]) == 30                                # rows 26-30 are consumed too
     assert st["s_neg"] > st["h"] == 8.0
-
 
 def test_cusum_legacy_watermark_state_and_setting_rebase(monkeypatch):
     _sc_cfg(monkeypatch)
