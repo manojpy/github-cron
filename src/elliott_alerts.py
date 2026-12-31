@@ -709,6 +709,7 @@ async def _record_delivered_batch(sdb: RedisStateStore,
     if mirror and await _write_entries(sdb, entries):
         for _p, _s in mirror:
             sdb.note_recorded_this_run(_p, alert_key_of(_s), _s.direction, int(_s.signal_ts))
+            await day_limits.record_attempt(sdb, _p, _s.direction, int(_s.signal_ts))
             await sdb.mark_shadow_overlap(_p, int(_s.signal_ts))
         mirrored_ids = {s.structure_id for _, s in mirror}
         left = [(p, s) for p, s in selected if s.structure_id not in mirrored_ids]
