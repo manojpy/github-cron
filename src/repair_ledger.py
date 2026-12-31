@@ -12,10 +12,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
-
 from bot_config import cfg, json_dumps, json_loads
 from threshold_engine import _flatten_row_features, wilson_ci, ev_and_kelly_for, row_net_pnl_pct
 from plan_replay import cluster_se
@@ -463,13 +463,28 @@ async def evaluate_pending_repairs(sdb, current_rows: List[dict], horizon_hours:
 
         lo, hi, _ = wilson_ci(post_wins, len(post_scope))
 
+        # The EV branches need the change to be distinguishable from noise: the
+        # post-repair mean must clear its own clustered standard error (30 pairs
+        # move together, so alerts on one move count as about one observation).
+        # With a true effect of zero the bare thresholds below said "hurt" in
+        # roughly 40% of trials. The before-repair EV is a stored point value, so
+        # its own uncertainty is not counted; the test is therefore one-sided on
+        # the post side only.
+        _cost = (float(getattr(cfg, "BRAIN_FEE_PCT", 0.0006)) + float(getattr(cfg, "BRAIN_SLIPPAGE_PCT", 0.0003))) * 2 * 100
+        _se, _nb = cluster_se(
+            [row_net_pnl_pct(r, _cost) for r in post_scope],
+            [float(r["entry_ts"]) for r in post_scope],
+        )
+        _ev_margin = 1.645 * _se if math.isfinite(_se) else float("inf")
+
         # ── EV-first verdict ──      
-        if delta_ev > 0.02 and delta_wr > -0.03:
+        if delta_ev > 0.02 and delta_ev - _ev_margin > 0 and delta_wr > -0.03:
             verdict = "helped"
-        elif delta_ev < -0.02 and delta_wr < 0.03:
+        elif delta_ev < -0.02 and delta_ev + _ev_margin < 0 and delta_wr < 0.03:
             verdict = "hurt"
         elif delta_wr > 0.03 and lo > pre_wr:
             verdict = "helped"
+
         elif delta_wr < -0.03 and hi < pre_wr:
             verdict = "hurt"
         else:

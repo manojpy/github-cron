@@ -335,7 +335,9 @@ def strategy_vs_regime_attribution(rows: List[Row], min_sample: int = 30, recent
     result["recent_n"] = recent_n
     result["wr_drop"] = round(older_wr - recent_wr, 4)
 
-    rb = regime_breakdown(rows, min_sample=max(10, min_sample // 2))
+    # Regime stats come from the OLDER window only: the recent trades are the ones
+    # being explained, so they must not shape their own benchmark.
+    rb = regime_breakdown(older, min_sample=max(10, min_sample // 2))
     result["regime_breakdown"] = {
         "valid": rb.get("valid"),
         "median_adx": rb.get("median_adx"),
@@ -359,49 +361,74 @@ def strategy_vs_regime_attribution(rows: List[Row], min_sample: int = 30, recent
     regimes = rb.get("regimes") or {}
     recent_with_adx = [r for r in recent if r.get("adx_val") is not None]
     median_adx = rb.get("median_adx")
-    if recent_with_adx and median_adx is not None:
-        n_trend = sum(1 for r in recent_with_adx if r["adx_val"] >= median_adx)
-        n_range = len(recent_with_adx) - n_trend
-        dominant = "trending" if n_trend >= n_range else "ranging"
-        dom_share = max(n_trend, n_range) / len(recent_with_adx)
-        result["recent_dominant_regime"] = dominant
-        result["recent_dominant_share"] = round(dom_share, 3)
+    if not recent_with_adx or median_adx is None:
+        result["attribution"] = "insufficient_current_regime_evidence"
+        result["detail"] = "Recent outcomes lack ADX tags for regime attribution."
+        result["valid"] = True
+        result["evidence_state"] = sample_evidence_state(len(rows))
+        return result
 
-        hist_reg = regimes.get(dominant) or {}
-        if hist_reg.get("valid"):
-            hist_wr = hist_reg["wr"]
-            result["historical_regime_wr"] = round(hist_wr, 4)
-            result["historical_regime_n"] = hist_reg["n"]
-            if hist_reg["n"] < min_sample:
-                result["attribution"] = "insufficient_current_regime_evidence"
-                result["detail"] = (
-                    f"Recent market is {dominant} ({dom_share:.0%}) but historical "
-                    f"{dominant} sample is only n={hist_reg['n']} — do not change thresholds."
-                )
-            elif result["wr_drop"] > 0.08 and abs(hist_wr - older_wr) < 0.05:
-                result["attribution"] = "regime_mix_shift"
-                result["detail"] = (
-                    f"Overall WR dropped {result['wr_drop']:+.0%}, but historical "
-                    f"{dominant} edge remains {hist_wr:.0%} (n={hist_reg['n']}). "
-                    f"Likely regime mix shift, not strategy break."
-                )
-            elif result["wr_drop"] > 0.10 and hist_wr < older_wr - 0.05:
+    n_trend = sum(1 for r in recent_with_adx if r["adx_val"] >= median_adx)
+    n_range = len(recent_with_adx) - n_trend
+    shares = {
+        "trending": n_trend / len(recent_with_adx),
+        "ranging": n_range / len(recent_with_adx),
+    }
+    dominant = "trending" if n_trend >= n_range else "ranging"
+    dom_share = shares[dominant]
+    result["recent_dominant_regime"] = dominant
+    result["recent_dominant_share"] = round(dom_share, 3)
+
+    hist_reg = regimes.get(dominant) or {}
+    if not hist_reg.get("valid"):
+        result["attribution"] = "insufficient_current_regime_evidence"
+        result["detail"] = (
+            f"Recent market is {dominant} but that regime lacks valid historical stats."
+        )
+    else:
+        result["historical_regime_wr"] = round(hist_reg["wr"], 4)
+        result["historical_regime_n"] = hist_reg["n"]
+        usable = {k: regimes[k] for k in shares if (regimes.get(k) or {}).get("valid")}
+        missing_big = [k for k, sh in shares.items() if sh >= 0.10 and k not in usable]
+        if hist_reg["n"] < min_sample or missing_big:
+            result["attribution"] = "insufficient_current_regime_evidence"
+            result["detail"] = (
+                f"Recent market is {dominant} ({dom_share:.0%}) but the older-window "
+                f"regime sample is too thin (n={hist_reg['n']}) — do not change thresholds."
+            )
+        else:
+            # What WR would the OLD behaviour give under the CURRENT regime mix?
+            share_sum = sum(shares[k] for k in usable)
+            expected = sum(shares[k] * usable[k]["wr"] for k in usable) / share_sum
+            base = (
+                sum(usable[k]["n"] * usable[k]["wr"] for k in usable)
+                / sum(usable[k]["n"] for k in usable)
+            )
+            mix_effect = base - expected          # drop the regime mix alone explains
+            unexplained = expected - recent_wr    # drop beyond what the mix predicts
+            result["expected_recent_wr"] = round(expected, 4)
+            result["regime_mix_effect"] = round(mix_effect, 4)
+            result["unexplained_drop"] = round(unexplained, 4)
+            if result["wr_drop"] <= 0.08:
+                result["attribution"] = "no_significant_drop"
+                result["detail"] = "Performance within normal variation for current regime mix."
+            elif unexplained >= 0.05 and result["wr_drop"] > 0.10:
                 result["attribution"] = "possible_strategy_degradation"
                 result["detail"] = (
-                    f"Recent WR {recent_wr:.0%} and historical {dominant} WR {hist_wr:.0%} "
-                    f"both below older overall {older_wr:.0%} — edge may be decaying."
+                    f"Recent WR {recent_wr:.0%} is {unexplained:.0%} below the {expected:.0%} "
+                    f"that the current regime mix ({dominant} {dom_share:.0%}) predicts from "
+                    f"the older window — edge may be decaying."
+                )
+            elif mix_effect >= 0.03:
+                result["attribution"] = "regime_mix_shift"
+                result["detail"] = (
+                    f"Overall WR dropped {result['wr_drop']:+.0%}; the current regime mix "
+                    f"({dominant} {dom_share:.0%}) alone predicts {expected:.0%} "
+                    f"(recent {recent_wr:.0%}). Likely regime mix shift, not strategy break."
                 )
             else:
                 result["attribution"] = "no_significant_drop"
                 result["detail"] = "Performance within normal variation for current regime mix."
-        else:
-            result["attribution"] = "insufficient_current_regime_evidence"
-            result["detail"] = (
-                f"Recent market is {dominant} but that regime lacks valid historical stats."
-            )
-    else:
-        result["attribution"] = "insufficient_current_regime_evidence"
-        result["detail"] = "Recent outcomes lack ADX tags for regime attribution."
 
     result["valid"] = True
     result["evidence_state"] = sample_evidence_state(len(rows))
@@ -1253,20 +1280,24 @@ def interaction_miner(rows: List[Row], min_sample: int = 20) -> List[Dict[str, A
             n_only_v2 = len(only_v2)
             n_neither = len(neither)
 
-            # Outer gate unchanged: we need a valid "together" arm AND a
-            # valid "v1 alone" arm. Both are load-bearing; without either,
-            # any signal we detect would be a comparison against noise.
-            if n_both < min_sample or n_only_v1 < min_sample:
-                continue
-
+            # Outer gate: we need a valid "together" arm AND at least one
+            # valid single-vote arm (v1 alone or v2 alone). Which of the two
+            # votes sorts first alphabetically must not decide whether a pair
+            # is tested, so the gate is symmetric.
+            has_v1_sample = n_only_v1 >= min_sample
             has_v2_sample = n_only_v2 >= min_sample
             has_neither_sample = n_neither >= min_sample
+            if n_both < min_sample or not (has_v1_sample or has_v2_sample):
+                continue
 
             wins_both = sum(r["win"] for r in both)
             wins_only_v1 = sum(r["win"] for r in only_v1)
 
             wr_both = wins_both / n_both
-            wr_only_v1 = wins_only_v1 / n_only_v1
+            wr_only_v1 = (
+                wins_only_v1 / n_only_v1
+                if has_v1_sample else None
+            )
 
             # Only compute the v2-alone and neither rates when their sample
             # actually clears min_sample. Falling back to a fabricated 0.0
@@ -1281,12 +1312,13 @@ def interaction_miner(rows: List[Row], min_sample: int = 20) -> List[Dict[str, A
                 sum(r["win"] for r in neither) / n_neither
                 if has_neither_sample else None
             )
-
             # ── Synergy ─────────────────────────────────────────────────
             # Baseline = the strongest of whichever comparison arms have
-            # sufficient data. v1-alone always qualifies (outer gate), so
-            # valid_baselines is never empty.
-            _arms = [(wr_only_v1, wins_only_v1, n_only_v1)]
+            # sufficient data. The outer gate guarantees at least one of
+            # v1-alone / v2-alone qualifies, so this is never empty.
+            _arms = []
+            if wr_only_v1 is not None:
+                _arms.append((wr_only_v1, wins_only_v1, n_only_v1))
             if wr_only_v2 is not None:
                 _arms.append((wr_only_v2, sum(r["win"] for r in only_v2), n_only_v2))
             if wr_neither is not None:
@@ -1305,11 +1337,12 @@ def interaction_miner(rows: List[Row], min_sample: int = 20) -> List[Dict[str, A
                     "type": "synergy",
                     "delta": round(synergy, 4),
                     "wr_both": round(wr_both, 4),
-                    "wr_only_v1": round(wr_only_v1, 4),
                     "n_both": n_both,
                     "n_only_v1": n_only_v1,
                     "p_value": round(p, 6),
                 }
+                if wr_only_v1 is not None:
+                    entry["wr_only_v1"] = round(wr_only_v1, 4)
                 if wr_only_v2 is not None:
                     entry["wr_only_v2"] = round(wr_only_v2, 4)
                     entry["n_only_v2"] = n_only_v2
@@ -1319,9 +1352,9 @@ def interaction_miner(rows: List[Row], min_sample: int = 20) -> List[Dict[str, A
                 interactions.append(entry)
 
             # ── v2 poisons v1 ───────────────────────────────────────────
-            # Reference arm is v1-alone (guaranteed valid). Test: does
+            # Reference arm is v1-alone (needs its own sample). Test: does
             # adding v2 drag v1's win rate down?
-            poison_v1 = wr_only_v1 - wr_both
+            poison_v1 = (wr_only_v1 - wr_both) if wr_only_v1 is not None else 0.0
             if poison_v1 > 0.15 and n_both >= min_sample:
                 p = two_proportion_p_value(
                     wins_both, n_both, wins_only_v1, n_only_v1
@@ -1362,7 +1395,7 @@ def interaction_miner(rows: List[Row], min_sample: int = 20) -> List[Dict[str, A
                         "type": "poison",
                         "delta": round(-poison_v2, 4),
                         "wr_both": round(wr_both, 4),
-                        "wr_only_v1": round(wr_only_v1, 4),
+                        "wr_only_v1": round(wr_only_v1, 4) if wr_only_v1 is not None else None,
                         "wr_only_v2": round(wr_only_v2, 4),
                         "n_both": n_both,
                         "n_only_v1": n_only_v1,

@@ -610,6 +610,7 @@ class BrainCore:
             return None
         max_age_hr = float(getattr(cfg, "CALIBRATION_REFRESH_MAX_AGE_HOURS", 2.0))
         legacy_prev: Optional[Dict[str, Any]] = None
+        prev_payload: Optional[Dict[str, Any]] = None
         recovery_from_gap = False
 
         # ── Fresh curve: online fold only ──
@@ -620,6 +621,7 @@ class BrainCore:
             )
             if raw:
                 existing = json_loads(raw)
+                prev_payload = existing
                 if int(existing.get("schema_version") or 1) < engine.CALIBRATION_SCHEMA_VERSION:
                     # Schema-1 payload: its curves pooled live + shadow and cannot be
                     # split. The gate already fails open on it (extract_live_gate_curves);
@@ -734,6 +736,21 @@ class BrainCore:
                     f"real={n_real} shadow={n_shadow} | "
                     f"top alert_keys: {ak_counts.most_common(5)}"
                 )
+
+                # A rebuild that read far fewer rows than the stored curve was built
+                # from (a truncated archive checkout, a short stream) must not wipe a
+                # good curve: keep it. A genuinely empty book still gets the explicit
+                # empty payload below once the stored curve is no longer supported.
+                _prev_real = int(
+                    (((prev_payload or {}).get("completeness") or {}).get("rows") or {}).get("real") or 0
+                )
+                if (prev_payload or {}).get("curves") and _prev_real >= 2 * max(n_real, 1):
+                    logger_run.warning(
+                        f"Calibration refresh: rebuild read only {n_real} real rows but the "
+                        f"stored curve was built from {_prev_real}; keeping the stored curve "
+                        f"instead of replacing it with an empty payload"
+                    )
+                    return None
 
                 calib["status"] = "INSUFFICIENT_SAMPLES"
                 calib["reason"] = (
@@ -1502,7 +1519,7 @@ class BrainCore:
                 result["trade_zone"] = _zone
         return result
 
-    # ── Kill switch ──────────────────────────────────────────────────────
+    # ── Kill switch ──────────────�������───────────────────────────────────────
     async def clear_kill_switch(self) -> bool:
         """Manual reset after human review."""
         if self.sdb.degraded or not self.sdb._redis:
@@ -1648,6 +1665,8 @@ class BrainCore:
                     # Shadow stream entries carry it as a top-level field (the file
                     # archive does too); only some rows also embed it in `context`.
                     "rejection_reason": (row_context or {}).get("rejection_reason") or f.get("rejection_reason") or None,
+                    "cooldown_active": str(f.get("cooldown_active", "")).lower() in ("1", "true"),
+                    "recorded_active": str(f.get("recorded_active", "")).lower() in ("1", "true"),
                     # earliest moment the outcome was knowable (hit candle / horizon end); None on older rows
                     "closed_candle_ts": _to_opt_float(f, "closed_candle_ts"),
                 })
@@ -1804,30 +1823,56 @@ class BrainCore:
 
             last_consumed = watermark
             consumed: List[str] = []
+            was_alarm = det.s_neg > det.h
+            crossed_n: Optional[int] = None
+            crossed_s: float = 0.0
             for r in rows_sorted:
                 last_consumed = max(last_consumed, r.get("entry_ts", 0))
                 consumed.append(_rid(r))
                 # Deliberately binary: CUSUM detects edge DECAY. s_neg only
                 # accumulates on losses (x < mu), so bonus-weighting wins
                 # cannot change decay detection — keep raw win/loss here.
-                drifted = det.update(r["win"])
-                if drifted:
-                    drift_alerts.append({
-                        "type": "cusum_drift",
-                        "severity": "high",
-                        "alert": alert_key,
-                        "n": det.n,
-                        "s_neg": det.s_neg,
-                        "h": det.h,
-                        "message": (
-                            f"🚨 CUSUM EDGE DECAY on {alert_key}: "
-                            f"drift detected after {det.n} outcomes "
-                            f"(s_neg={det.s_neg:.2f} > h={det.h:.1f}). "
-                            "All config patches FROZEN for this alert. "
-                            "Manual review required."
-                        ),
-                    })
-                    break
+                # Every new outcome is consumed, even after the alarm fires:
+                # stopping at the first drifted row fed the detector one
+                # outcome per report cycle, so the alarm (and the patch freeze
+                # that follows it) outlived a real recovery by weeks.
+                if det.update(r["win"]) and crossed_n is None and not was_alarm:
+                    crossed_n, crossed_s = det.n, det.s_neg
+            if det.s_neg > det.h:
+                # Alarm active at the end of this cycle (new or continuing).
+                _n_at = crossed_n if crossed_n is not None else det.n
+                _s_at = crossed_s if crossed_n is not None else det.s_neg
+                drift_alerts.append({
+                    "type": "cusum_drift",
+                    "severity": "high",
+                    "alert": alert_key,
+                    "n": _n_at,
+                    "s_neg": _s_at,
+                    "h": det.h,
+                    "message": (
+                        f"🚨 CUSUM EDGE DECAY on {alert_key}: "
+                        f"drift detected after {_n_at} outcomes "
+                        f"(s_neg={_s_at:.2f} > h={det.h:.1f}). "
+                        "All config patches FROZEN for this alert while the alarm lasts. "
+                        "Manual review required."
+                    ),
+                })
+            elif crossed_n is not None or was_alarm:
+                # Not a "cusum_drift" item on purpose: that type freezes patches.
+                drift_alerts.append({
+                    "type": "cusum_recovered",
+                    "severity": "medium",
+                    "alert": alert_key,
+                    "n": det.n,
+                    "s_neg": det.s_neg,
+                    "h": det.h,
+                    "message": (
+                        f"✅ CUSUM alarm on {alert_key} is clear after {det.n} outcomes "
+                        f"(s_neg={det.s_neg:.2f} ≤ h={det.h:.1f}); patch freeze lifted."
+                        + (f" It crossed the limit at outcome {crossed_n} within this cycle."
+                           if crossed_n is not None else "")
+                    ),
+                })
             _st = det.to_dict()
             # Keep only ids still inside the analysis window, plus what was
             # consumed just now, so the list stays bounded.
@@ -1896,7 +1941,7 @@ class BrainCore:
             for d in drift_alerts
         )
 
-    # ── Recommendations ─────────────────────────────────────────────────────
+    # ── Recommendations ───────────────────────���─────────────────────────────
     async def generate_recommendations(self) -> Dict[str, Any]:
         """Build the full recommendation set: per-alert verdicts, a confluence
         threshold suggestion, shadow-mode insight, and a machine-readable

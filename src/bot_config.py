@@ -717,6 +717,7 @@ class BotConfig(BaseModel):
     ENABLE_ML_EV_SHADOW: bool = Field(default=False, description="If True, compute per-trade calibrated EV + qualification at dispatch and log it; never blocks. Requires a persisted ML calibration curve with acceptable ECE.")
     ML_EV_MIN_THRESHOLD: float = Field(default=0.0, ge=-1.0, le=2.0, description="Shadow-only EV floor used for the qualification verdict label (not a hard gate yet).")
     ENABLE_ML_EV_GATE: bool = Field(default=False, description="HARD gate: block dispatch when per-trade calibrated EV < ML_EV_MIN_THRESHOLD. Keep False until shadow mode has been observed for a full analysis window.")
+    BRAIN_PLAN_MAX_AGE_HOURS: float = Field(default=36.0, ge=1.0, le=168.0, description="A stored Brain plan older than this is refused at apply time (regenerate it from fresh data). The plan itself lives 7 days.")
     BRAIN_AUTO_ROLLBACK_HURT: bool = Field(default=True) 
     BRAIN_ROLLBACK_MIN_HOURS: float = Field(default=24.0, ge=1.0, le=720.0, description="Do not judge an applied plan until this many hours have passed.")
     BRAIN_ROLLBACK_MONITOR_DAYS: float = Field(default=14.0, ge=1.0, le=90.0, description="How long an applied plan stays under watch before it is marked cleared.")

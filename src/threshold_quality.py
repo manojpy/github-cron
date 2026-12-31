@@ -382,23 +382,33 @@ class KillSwitch:
         # Rolling cost-adjusted PnL (same convention as ev_and_kelly_for).
         total_cost = ((self.fee_pct * 2) + (self.slippage_pct * 2)) * 100
         window = [r for r in ordered if r["entry_ts"] >= cutoff]
+        # Equity is marked once per entry time (about 30 pairs fire on the same
+        # candle, so the order inside a candle must not change the peak/trough).
         equity = 1.0
-        for r in window:
-            equity *= (1.0 + row_net_pnl_pct(r, total_cost) / 100.0)
+        peak = 1.0
+        max_dd = 0.0
+        i = 0
+        while i < len(window):
+            ts_i = window[i]["entry_ts"]
+            while i < len(window) and window[i]["entry_ts"] == ts_i:
+                equity *= (1.0 + row_net_pnl_pct(window[i], total_cost) / 100.0)
+                i += 1
+            peak = max(peak, equity)
+            max_dd = max(max_dd, (peak - equity) / peak * 100.0)
         pnl = (equity - 1.0) * 100.0
         result.update(
             pnl_pct=round(pnl, 4),
-            drawdown_pct=round(-pnl, 4) if pnl < 0 else 0.0,
+            drawdown_pct=round(max_dd, 4),
             n_window=len(window),
         )
 
         reasons = []
         if streak >= self.max_consecutive_losses:
             reasons.append(f"{streak} consecutive losses (limit {self.max_consecutive_losses})")
-        if pnl <= -self.max_drawdown_pct:
+        if max_dd >= self.max_drawdown_pct:
             reasons.append(
-                f"{pnl:+.2f}% PnL over last {self.lookback_hours}h "
-                f"(limit -{self.max_drawdown_pct}%)"
+                f"{max_dd:.2f}% peak-to-trough drawdown over last {self.lookback_hours}h "
+                f"(limit {self.max_drawdown_pct}%; net {pnl:+.2f}%)"
             )
         if reasons:
             result["tripped"] = True
@@ -423,7 +433,7 @@ def fill_reconciliation(rows: List[Row], assumed_fee_pct: float = 0.0006, assume
     """
     measured = [r for r in rows if r.get("signal_price") and r.get("fill_price")]
 
-    # ── Tier 1: measured fills ─────────────────────────────────────
+    # ── Tier 1: measured fills ──────────────��──────────────────────
     if len(measured) >= min_sample:
         slips: List[float] = []
         per_pair: Dict[str, List[float]] = defaultdict(list)
@@ -753,14 +763,15 @@ def uncertainty_split(result: Dict[str, Any], ev_model_result: Dict[str, Any], z
         "flags": flags,
     }
 
-def apply_uncertainty_gate(result: Dict[str, Any], unc: Optional[Dict[str, Any]], mode: str, min_n: int, n_oos: int) -> None:
+def apply_uncertainty_gate(result: Dict[str, Any], unc: Optional[Dict[str, Any]], mode: str, min_n: int, n_oos: int, oos_validated: bool = True) -> None:
     """Lower the verdict one step when the edge does not survive its uncertainty.
-
     HIGH -> MEDIUM when the future edge is not positive; MEDIUM -> LOW only when
     net EV itself is not positive. Restrict-only (nothing is ever raised), acts
-    only with at least min_n out-of-sample trades behind the alert key.
+    only with at least min_n trades behind the alert key AND an out-of-sample
+    validation of its edge (same rule as the ensemble gate; `n_oos` is the
+    trade count, the validation is the separate `oos_validated` flag).
     'shadow' annotates, 'off' does nothing."""
-    if mode == "off" or not unc or n_oos < min_n:
+    if mode == "off" or not unc or n_oos < min_n or not oos_validated:
         return
     before = result.get("verdict")
     status = unc.get("fes_status")
@@ -1166,8 +1177,10 @@ def trade_quality_score(
         _unc = uncertainty_split(result, ev_model_result)
         if _unc:
             result["uncertainty"] = _unc
-            apply_uncertainty_gate(result, _unc, uncertainty_mode, int(uncertainty_min_n), int(n_oos))
-
+            apply_uncertainty_gate(
+                result, _unc, uncertainty_mode, int(uncertainty_min_n), int(n_oos),
+                oos_validated=bool(ev_model_result.get("oos_validated")),
+            )
     # Advisory size hint only — never used to place orders in this bot
     if getattr(cfg, "ENABLE_BRAIN_SIZE_HINT", False):
         if result.get("verdict") == "BLOCKED":

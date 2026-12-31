@@ -685,16 +685,18 @@ async def build_full_recommendations(self) -> Dict[str, Any]:
                 # the key entirely rather than fabricating a 0.0. Format
                 # the message defensively so a missing key doesn't crash
                 # the report.
-                _v2_alone_str = (
-                    f", {v2}={inter['wr_only_v2']:.0%}"
-                    if "wr_only_v2" in inter else ""
-                )
+                _alone_parts = [
+                    f"{name}={inter[key]:.0%}"
+                    for name, key in ((v1, "wr_only_v1"), (v2, "wr_only_v2"))
+                    if inter.get(key) is not None
+                ]
+                _alone_str = (" Alone: " + ", ".join(_alone_parts) + ".") if _alone_parts else ""
+
                 recommendations.append({
                     "type": "vote_interaction", "kind": "synergy", "severity": "low",
                     "message": (
                         f"🔗 Synergy: {v1}+{v2} = {inter['wr_both']:.0%} WR "
-                        f"(n={inter['n_both']}). Alone: {v1}={inter['wr_only_v1']:.0%}"
-                        f"{_v2_alone_str}."
+                        f"(n={inter['n_both']}).{_alone_str}"
                     ),
                     "delta_ev": abs(inter["delta"]),
                     # ── FDR: p_value stamped by the miner directly ──

@@ -116,7 +116,11 @@ def _passes_policy(r: Row, policy: Dict[str, Any], current: Dict[str, Any], is_r
 def _admits_shadow(r: Row, policy: Dict[str, Any], current: Dict[str, Any]) -> bool:
     """Would a previously BLOCKED opportunity be taken under the proposal?"""
     _rctx = r.get("context") or {}
-    if _rctx.get("cooldown_active") or _rctx.get("recorded_active"):
+    # The flags are top-level fields on newer rows; older rows only have them in `context`.
+    if (
+        _rctx.get("cooldown_active") or r.get("cooldown_active")
+        or _rctx.get("recorded_active") or r.get("recorded_active")
+    ):
         return False
     relax = set(policy.get("relax_gates") or [])
     whole_gate = "confluence_gate" in relax
@@ -433,8 +437,7 @@ def hash_config_state(weights: Dict[str, float], threshold: float, min_pct: floa
     fallback so any unexpected non-serializable straggler doesn't crash
     the entire report.
     """
-    if extra_fields is None:
-        extra_fields = {}
+    extra_fields = dict(extra_fields) if extra_fields else {}
 
     # ── FIX (Priority 7): Programmatically include ALL BotConfig fields
     _NON_BEHAVIORAL_FIELDS = frozenset({
@@ -486,9 +489,16 @@ def hash_config_state(weights: Dict[str, float], threshold: float, min_pct: floa
         "BRAIN_AUDIT_MIN_HISTORY_RATIO",
         "ENABLE_UNCONFIRMED_SIGNAL_NOTICE",
     })
+    # Tuning / evaluation knobs of the Brain's own learning machinery. They never
+    # change a signal or a stored outcome field, so changing one must not look
+    # like a new strategy version.
+    _NON_BEHAVIORAL_PREFIXES = (
+        "AUTOTUNE_", "AUTOPSY_", "HYPOTHESIS_", "CHALLENGER_",
+        "BRAIN_ANALYSIS_", "BRAIN_ROLLBACK_",
+    )
     try:
         for field_name in type(cfg).model_fields:
-            if field_name in _NON_BEHAVIORAL_FIELDS:
+            if field_name in _NON_BEHAVIORAL_FIELDS or field_name.startswith(_NON_BEHAVIORAL_PREFIXES):
                 continue
             if field_name in extra_fields:
                 continue  # Caller already provided it
@@ -824,12 +834,37 @@ def repair_shop_diagnosis(rows: List[Row], drift_alerts: List[Dict[str, Any]], c
         })
 
     # ── 5. Brier / calibration check ──
-    brier, _ = brier_score_and_calibration(rows)
-    if brier >= 0.20:
+    # A Brier score alone cannot show miscalibration: even a perfectly calibrated
+    # score bucket scores p(1-p), which is >= 0.20 for any win rate from 28% to 72%.
+    # Compare predicted and observed win rate on the out-of-sample buckets instead.
+    # Sampling noise alone makes small buckets differ, so the gap is judged against
+    # the noise expected from the bucket sizes (the train side holds about twice the
+    # holdout trades) and must also be large enough to matter.
+    brier, _cal_curve = brier_score_and_calibration(rows)
+    _oos_pts = [c for c in _cal_curve if c.get("is_oos")]
+    _oos_n = sum(c["n"] for c in _oos_pts)
+    cal_gap = 0.0
+    miscalibrated = False
+    if _oos_n >= 50 and len(_oos_pts) >= 3:
+        _stat = 0.0
+        _excess = 0.0
+        for c in _oos_pts:
+            _pbar = (c["predicted_p"] + c["observed_p"]) / 2.0
+            _noise = 1.5 * max(_pbar * (1.0 - _pbar), 0.01) / c["n"]
+            _gap2 = (c["predicted_p"] - c["observed_p"]) ** 2
+            _stat += _gap2 / _noise
+            _excess += c["n"] * (_gap2 - _noise)
+        cal_gap = (max(0.0, _excess) / _oos_n) ** 0.5
+        _k = len(_oos_pts)
+        miscalibrated = _stat > _k + 3.0 * (2.0 * _k) ** 0.5 and cal_gap >= 0.08
+    if miscalibrated:
         repairs.append({
             "severity": "medium",
             "category": "miscalibration",
-            "diagnosis": f"Brier score {brier:.3f} ≥ 0.20 — predicted probabilities are miscalibrated.",
+            "diagnosis": (
+                f"Predicted win rate per score bucket is off by {cal_gap:.0%} (RMS) on "
+                f"{_oos_n} out-of-sample trades (Brier {brier:.3f}) — predicted probabilities are miscalibrated."
+            ),
             "action": "Review confluence weight distribution. Consider running the weight optimizer with walk-forward validation.",
             "expected_impact": "Better calibrated scores → more reliable threshold gating.",
             "scope": {"kind": "global"},

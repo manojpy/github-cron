@@ -218,6 +218,8 @@ def _parse_jsonl_row(raw: dict, *, drop_stale_schema: bool = True, include_ellio
             **coerce_path_fields(raw),
             "adx_val": float(_adx_val) if _adx_val is not None and _adx_val != "" else None,
             "rejection_reason": _rejection_reason,
+            "cooldown_active": _coerce_bool(raw.get("cooldown_active"), default=False),
+            "recorded_active": _coerce_bool(raw.get("recorded_active"), default=False),
             # ── Provenance — lets downstream consumers audit vintage ──
 
             "schema_version": row_schema,

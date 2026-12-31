@@ -1347,6 +1347,18 @@ class BrainEngineV2(BrainCore):
                 ))
                 return False   
             plan = json_loads(raw)
+            _max_age_h = float(getattr(cfg, "BRAIN_PLAN_MAX_AGE_HOURS", 36.0))
+            _plan_age_h = (time.time() - float(plan.get("generated_at") or 0)) / 3600.0
+            if plan.get("generated_at") and _plan_age_h > _max_age_h:
+                logger_run.warning(
+                    f"Plan NOT applied: built {_plan_age_h:.1f}h ago (limit {_max_age_h:g}h)"
+                )
+                await telegram_queue.send(escape_markdown_v2(
+                    f"⛔ Plan not applied: it was built {_plan_age_h:.0f}h ago "
+                    f"(limit {_max_age_h:g}h). Generate a fresh report first with "
+                    "`BRAIN_REPORT_ON_DEMAND=true`."
+                ))
+                return False
             _layer_ok, _layer_why = boundary_allows_apply(str(getattr(cfg, "LAYER_BOUNDARY_MODE", "report")))
             if not _layer_ok:
                 logger_run.warning(f"Plan NOT applied: research/validation/policy boundary violated ({_layer_why})")
