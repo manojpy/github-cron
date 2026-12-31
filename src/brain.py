@@ -1519,7 +1519,7 @@ class BrainCore:
                 result["trade_zone"] = _zone
         return result
 
-    # ── Kill switch ──────────────�������───────────────────────────────────────
+    # ── Kill switch ─────────────────────────────────────────────────────
     async def clear_kill_switch(self) -> bool:
         """Manual reset after human review."""
         if self.sdb.degraded or not self.sdb._redis:
@@ -1941,7 +1941,7 @@ class BrainCore:
             for d in drift_alerts
         )
 
-    # ── Recommendations ───────────────────────���─────────────────────────────
+    # ── Recommendations ────────────────────────────────────────────────────
     async def generate_recommendations(self) -> Dict[str, Any]:
         """Build the full recommendation set: per-alert verdicts, a confluence
         threshold suggestion, shadow-mode insight, and a machine-readable

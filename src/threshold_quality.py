@@ -433,7 +433,7 @@ def fill_reconciliation(rows: List[Row], assumed_fee_pct: float = 0.0006, assume
     """
     measured = [r for r in rows if r.get("signal_price") and r.get("fill_price")]
 
-    # ── Tier 1: measured fills ──────────────��──────────────────────
+    # ── Tier 1: measured fills ────────────────────────────────────
     if len(measured) >= min_sample:
         slips: List[float] = []
         per_pair: Dict[str, List[float]] = defaultdict(list)
