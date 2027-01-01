@@ -1040,7 +1040,7 @@ def build_pair_msg_and_verdict(*, pair: str, direction: str, price: Any, ts: int
                 logger_pair.debug(f"[{pair}] evidence block skipped: {e}")
         # The S/R families are named by their own level line, so the header and the setup line
         # leave them out; an alert made only of S/R events has no setup line.
-        non_sr = [it for it, k in zip(s_items, s_keys) if k not in SR_FLIP_KEYS]
+        non_sr = [it for it, k in zip(s_items, s_keys) if k not in MTF_SR_KEYS]
         body = build_rich_pair_msg(
             pair=pair, direction=direction, price=price, ts=ts, score=score, total=total,
             setup_line=_combined_setup_line(non_sr) if non_sr else "", advice=advice,
