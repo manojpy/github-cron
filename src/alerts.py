@@ -5935,7 +5935,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                                                 if isinstance(ml_market_state_model, dict) else None
                                             ),
                                         }
-                                        # Shadow stays in context/logs only �� not in Telegram
+                                        # Shadow stays in context/logs only, not in Telegram
                                         # (already stored on context["ml_ev_shadow_by_alert"])
                                     # Hard gate (only when explicitly enabled)
                                     if (
