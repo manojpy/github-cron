@@ -78,7 +78,7 @@ class Zone:
     top: float
     bot: float
     res: bool                     # current role: True = resistance
-    born_ts: int
+    born_ts: int                  # close time of the candle that first saw the pivot
     touches: int = 1
     flipped: bool = False
     tags: Tuple[str, ...] = ()
@@ -195,7 +195,9 @@ def pivots_from_json(raw: str, tf: str) -> List[Pivot]:
 
 def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params) -> None:
     """Pine f_upsertZone: merge into the FIRST zone within the incoming pivot's ATR
-    tolerance, regardless of role; the zone keeps its current support/resistance role."""
+    tolerance, regardless of role; the zone keeps its current support/resistance role.
+    A new zone is born at the pivot's chart-visibility time (HTF: one full period after
+    confirmation), so event scans never read candles from before the zone existed."""
     half = v.atr * params.width_atr
     for z in zones:
         if abs(v.level - z.mid) <= v.atr * params.merge_atr:
@@ -206,8 +208,9 @@ def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params)
             if v.tf not in z.tags:
                 z.tags += (v.tf,)
             return
+
     zid = f"{v.tf}:{v.origin_ts}:{'R' if v.res else 'S'}"
-    zones.append(Zone(zid, v.level + half, v.level - half, v.res, v.conf_ts,
+    zones.append(Zone(zid, v.level + half, v.level - half, v.res, _visible_ts(v),
                       tags=(v.tf,), last_touch=bar, seeded=seeded))
     cap = params.per_side * 8
     if len(zones) > cap:
