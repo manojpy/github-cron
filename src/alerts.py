@@ -53,22 +53,23 @@ from alert_registry import (
     registry_problems as _registry_problems,
     resolve_alert_config_path as _registry_resolve_config_path,
     is_elliott_key,
-    SR_FLIP_KEYS,
+    MTF_SR_KEYS,
     RETEST_KEYS,
-) 
+)
 from fetcher import (
     PriceData, DataFetcher, SessionManager, compute_backoff, validate_indicator_values,
     CandleSnapshot, cross_check_15m_against_5m,
     confirm_candle_unchanged, verify_mark_price_agrees,
     detect_reversal_candle_pattern_with_context,
 )
+
 from state import RedisStateStore, TokenBucket, _rc, candidate_snapshot
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_lines, baseline_proof_ok
-from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto
+from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto, mtf_sr_filters_open
 import threshold_engine as engine
 from ema21_alerts import detect_signals as _detect_line_retests, enabled_lines as _enabled_retest_lines, Ema21Signal
 import day_limits
-import sr_flip
+import mtf_sr
 
 from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict,
@@ -409,85 +410,171 @@ def _retest_alert_text(s: "Ema21Signal") -> str:
             f"→ breakout {hm(s.ts)} through {_format_price(s.level)} ({qual})")
 
 # (mode, side) -> alert key
-_SRF_KEY_OF: Dict[Tuple[str, str], str] = {
-    (sr_flip.BOUNCE, sr_flip.BUY): "sr_flip_bounce_buy",
-    (sr_flip.BOUNCE, sr_flip.SELL): "sr_flip_bounce_sell",
-    (sr_flip.RETEST, sr_flip.BUY): "sr_flip_retest_buy",
-    (sr_flip.RETEST, sr_flip.SELL): "sr_flip_retest_sell",
-    (sr_flip.CROSS, sr_flip.BUY): "sr_flip_breakout_buy",
-    (sr_flip.CROSS, sr_flip.SELL): "sr_flip_breakdown_sell",
+_MTF_KEY_OF: Dict[Tuple[str, str], str] = {
+    (mtf_sr.BREAKOUT, mtf_sr.BUY): "mtf_sr_breakout_buy",
+    (mtf_sr.BREAKOUT, mtf_sr.SELL): "mtf_sr_breakdown_sell",
+    (mtf_sr.RETEST, mtf_sr.BUY): "mtf_sr_retest_buy",
+    (mtf_sr.RETEST, mtf_sr.SELL): "mtf_sr_retest_sell",
+    (mtf_sr.BOUNCE, mtf_sr.BUY): "mtf_sr_bounce_buy",
+    (mtf_sr.BOUNCE, mtf_sr.SELL): "mtf_sr_bounce_sell",
 }
+MTF_SR_MARKS_FIELD = "MTFSR_MARKS"
+MTF_SR_CLAIM_SEC = 16 * 86400      # outlives the 1500-candle 15m window the events are judged in
 
-def _srf_params() -> sr_flip.Params:
-    return sr_flip.Params(
-        swing_15m=int(cfg.SR_FLIP_SWING_15M), swing_1h=int(cfg.SR_FLIP_SWING_1H),
-        min_touches=int(cfg.SR_FLIP_MIN_TOUCHES), per_side=int(cfg.SR_FLIP_ZONES_PER_SIDE),
-        loopback=int(cfg.SR_FLIP_LOOPBACK), rearm_pct=float(cfg.SR_FLIP_REARM_PCT),
-        touch_pct=float(cfg.SR_FLIP_TOUCH_PCT), cross_max_1h=int(cfg.SR_FLIP_BREAKOUT_MAX_CANDLES_1H),
+# (before, after, atr15) of one pair's zones at one candle; cleared by the loader every run.
+MtfState = Tuple[List[mtf_sr.Zone], List[mtf_sr.Zone], np.ndarray]
+MTF_SR_STATE: Dict[Tuple[str, int], Optional[MtfState]] = {}
+
+def mtf_sr_params() -> mtf_sr.Params:
+    tfs = tuple(tf for tf, on in (
+        (mtf_sr.TF_15M, cfg.ENABLE_MTF_SR_TF_15M),
+        (mtf_sr.TF_1H, cfg.ENABLE_MTF_SR_TF_1H),
+        (mtf_sr.TF_4H, cfg.ENABLE_MTF_SR_TF_4H),
+    ) if on)
+    return mtf_sr.Params(
+        timeframes=tfs, left=int(cfg.MTF_SR_PIVOT_LEFT), right=int(cfg.MTF_SR_PIVOT_RIGHT),
+        atr_len=int(cfg.MTF_SR_ATR_LENGTH), width_atr=float(cfg.MTF_SR_ZONE_WIDTH_ATR),
+        merge_atr=float(cfg.MTF_SR_MERGE_DISTANCE_ATR), per_side=int(cfg.MTF_SR_MAX_ZONES_PER_SIDE),
+        min_touches=int(cfg.MTF_SR_MIN_TOUCHES), rearm_atr=float(cfg.MTF_SR_BOUNCE_REARM_ATR),
+        one_candle_1h=bool(cfg.MTF_SR_BREAKOUT_ONE_CANDLE_1H),
+        one_candle_4h=bool(cfg.MTF_SR_BREAKOUT_ONE_CANDLE_4H),
     )
 
-def _srf_mode_on(hit: sr_flip.Hit) -> bool:
-    if hit.mode == sr_flip.BOUNCE:
-        return bool(cfg.ENABLE_SR_FLIP_BOUNCE)
-    if hit.mode == sr_flip.RETEST:
-        return bool(cfg.ENABLE_SR_FLIP_RETEST)
-    return bool(cfg.ENABLE_SR_FLIP_BREAKOUT)
+def mtf_sr_zone_state(pair: str, data_15m: Any, i: int) -> Optional[MtfState]:
+    """The pair's zones around closed 15m candle `i`, or None when an enabled timeframe has no
+    pivots this run (fail closed for S/R events). Never raises."""
+    if i < 2:
+        return None
+    key = (pair, int(data_15m.ts[i]))
+    if key in MTF_SR_STATE:
+        return MTF_SR_STATE[key]
+    state: Optional[MtfState] = None
+    try:
+        params = mtf_sr_params()
+        cached = mtf_sr.HTF_PIVOTS.get(pair) or {}
+        higher = [tf for tf in params.timeframes if tf != mtf_sr.TF_15M]
+        if params.timeframes and all(tf in cached for tf in higher):
+            o_h, o_l = data_15m.high[:i + 1], data_15m.low[:i + 1]
+            o_c, o_t = data_15m.close[:i + 1], data_15m.ts[:i + 1].astype(np.int64)
+            piv = [v for tf in higher for v in cached[tf]]
+            if mtf_sr.TF_15M in params.timeframes:
+                piv += mtf_sr.pivots(o_h, o_l, o_c, o_t, mtf_sr.TF_15M, params)
+            before, after = mtf_sr.replay(piv, o_h, o_l, o_c, o_t, i, params)
+            state = (before, after, mtf_sr.atr_rma(o_h, o_l, o_c, params.atr_len))
+    except Exception as exc:
+        logger.warning(f"[{pair}] MTF S/R zones failed: {exc!r}")
+    MTF_SR_STATE[key] = state
+    return state
 
-def _srf_describe(hit: sr_flip.Hit) -> str:
-    buy = hit.side == sr_flip.BUY
-    if hit.mode == sr_flip.BOUNCE:
-        what = f"BOUNCE | {hit.tfs} {'Support' if buy else 'Resistance'}"
-    elif hit.mode == sr_flip.RETEST:
-        what = f"RETEST | {hit.tfs} {'Resistance→Support' if buy else 'Support→Resistance'}"
+def zone_block_reason(pair: str, data_15m: Any, i: int, side: str) -> Optional[str]:
+    """Why a new `side` alert must be held back because candle `i` reached into or right next to
+    an opposing zone without closing beyond it, else None. Also None when the switch is off or the zones are unavailable."""
+    if not cfg.ENABLE_MTF_SR_ZONE_BLOCK or data_15m is None:
+        return None
+    state = mtf_sr_zone_state(pair, data_15m, i)
+    if state is None:
+        return None
+    _, after, atr15 = state
+    atr = float(atr15[i])
+    buy = side == mtf_sr.BUY
+    high, low, close = float(data_15m.high[i]), float(data_15m.low[i]), float(data_15m.close[i])
+    zone = mtf_sr.opposing_zone(
+        after, high, low, close, buy,
+        float(cfg.MTF_SR_BLOCK_ATR) * atr if atr > 0 else 0.0)
+    if zone is None:
+        return None
+    return (f"{'high' if buy else 'low'} {_format_price(high if buy else low)} at {zone.tag} "
+            f"{'resistance' if buy else 'support'} {_format_price(zone.bot)} – {_format_price(zone.top)}")
+
+def _mtf_mode_on(mode: str) -> bool:
+    if mode == mtf_sr.BOUNCE:
+        return bool(cfg.ENABLE_MTF_SR_BOUNCE)
+    if mode == mtf_sr.RETEST:
+        return bool(cfg.ENABLE_MTF_SR_RETEST)
+    return bool(cfg.ENABLE_MTF_SR_BREAKOUT)
+
+def _mtf_describe(hit: mtf_sr.Hit, close: float) -> str:
+    buy = hit.side == mtf_sr.BUY
+    if hit.mode == mtf_sr.BOUNCE:
+        what = f"BOUNCE BUY | {hit.tfs} Support" if buy else f"BOUNCE SELL | {hit.tfs} Resistance"
+    elif hit.mode == mtf_sr.RETEST:
+        what = (f"RETEST BUY | {hit.tfs} Resistance→Support" if buy
+                else f"RETEST SELL | {hit.tfs} Support→Resistance")
     else:
-        what = f"BREAKOUT | {hit.tfs} Resistance" if buy else f"BREAKDOWN | {hit.tfs} Support"
-    return (f"📐 SRZONE {what} @ {_format_price(hit.lo)} – {_format_price(hit.hi)} "
-            f"(touches {hit.strength})")
+        what = f"BREAKOUT BUY | {hit.tfs} Resistance" if buy else f"BREAKDOWN SELL | {hit.tfs} Support"
+    return (f"📐 MTF S/R {what} {_format_price(hit.lo)} – {_format_price(hit.hi)} "
+            f"(touches {hit.touches}) | close {_format_price(close)} | candle "
+            f"{format_ist_time(hit.candle_ts, '%H:%M')} IST")
 
-def _srf_apply(context: Dict[str, Any], hits: List[sr_flip.Hit], raw: Dict[str, Optional[str]],
-               data_15m: Any, i15: int) -> None:
-    """Drop zones that already alerted and set the sr_flip_* flags and texts in `context`."""
-    params = _srf_params()
-    marks: Dict[str, sr_flip.Marks] = {}
-    live: List[sr_flip.Hit] = []
-    for side in (sr_flip.BUY, sr_flip.SELL):
-        side_hits = [h for h in hits if h.side == side]
-        if not side_hits:
-            continue
-        stored = raw.get(f"SRF_MARKS_{side.upper()}")
-        if stored is None:
-            # State not readable: a bounce or retest could be a repeat, so only breakouts go on.
-            live.extend(h for h in side_hits if h.mode == sr_flip.CROSS)
-            continue
-        marks[side] = sr_flip.parse_marks(stored)
-        live.extend(sr_flip.apply_marks(
-            side_hits, marks[side], data_15m.close, data_15m.ts, i15, params,
-            retest_on=bool(cfg.ENABLE_SR_FLIP_RETEST), bounce_on=bool(cfg.ENABLE_SR_FLIP_BOUNCE)))
-    live = [h for h in live if _srf_mode_on(h)]
+def _mtf_set_hits(context: Dict[str, Any], hits: List[mtf_sr.Hit]) -> None:
+    """The mtf_sr_* flags and message lines for `hits`."""
+    close = float(context.get("close_curr", 0.0))
     texts: Dict[str, List[str]] = {}
-    for h in sorted(live, key=lambda x: -x.strength):
-        texts.setdefault(_SRF_KEY_OF[(h.mode, h.side)], []).append(_srf_describe(h))
-    for key in texts:
-        context[key] = True
-    context["sr_flip_text"] = {k: "\n".join(v) for k, v in texts.items()}
-    context["sr_flip_hits"] = live
-    context["sr_flip_marks"] = marks
+    for h in sorted(hits, key=lambda x: abs((x.lo + x.hi) / 2.0 - close)):
+        texts.setdefault(_MTF_KEY_OF[(h.mode, h.side)], []).append(_mtf_describe(h, close))
+    for key in _MTF_KEY_OF.values():
+        context[key] = key in texts
+    context["mtf_sr_text"] = {k: "\n".join(v) for k, v in texts.items()}
+    context["mtf_sr_hits"] = hits
 
-def _srf_mark_changes(pair: str, context: Dict[str, Any], sent_keys: List[str], ts: int) -> List[StateChange]:
-    """State writes that remember which zones the sent alerts used. Committed with the
-    ACTIVE states, so only after delivery (or parked with the message in the DLQ)."""
-    out: List[StateChange] = []
-    hits: List[sr_flip.Hit] = context.get("sr_flip_hits") or []
-    for side, old in (context.get("sr_flip_marks") or {}).items():
-        used = [h for h in hits if h.side == side and h.mode != sr_flip.CROSS
-                and _SRF_KEY_OF[(h.mode, side)] in sent_keys]
-        if used:
-            new = sr_flip.add_marks(old, used, int(ts), _srf_params())
-            out.append((f"{pair}:SRF_MARKS_{side.upper()}", json_dumps(new), None))
-    return out
+def _mtf_apply(context: Dict[str, Any], state: MtfState, raw: Optional[str], data_15m: Any, i: int,
+               *, buy: bool, sell: bool) -> None:
+    """Find this candle's events and drop what already alerted. `raw` None = marks unreadable."""
+    marks = None if raw is None else mtf_sr.parse_marks(raw)
+    before, _, atr15 = state
+    hits = mtf_sr.events(
+        data_15m.close, data_15m.high, data_15m.low, data_15m.ts, atr15, i, before,
+        mtf_sr_params(), buy=buy, sell=sell, marks=marks)
+    _mtf_set_hits(context, [h for h in hits if _mtf_mode_on(h.mode)])
+    context["mtf_sr_marks"] = marks
+    context["mtf_sr_rearm_dist"] = float(cfg.MTF_SR_BOUNCE_REARM_ATR) * float(atr15[i])
+    context["mtf_sr_window_start"] = int(data_15m.ts[0])
 
-def sr_flip_message_line(context: Dict[str, Any], direction: str, keys: List[str]) -> Optional[str]:
-    texts = context.get("sr_flip_text") or {}
+async def _mtf_claim_events(sdb: RedisStateStore, pair: str, context: Dict[str, Any],
+                            alerts: List[Tuple[str, str, str]], ts: int
+                            ) -> Tuple[List[str], List[Tuple[str, str, str]]]:
+    """Claim each S/R event about to be sent (atomic SET NX), so no rerun or second process can
+    send it again. Returns (claimed names, alerts that still have something new to say). A claim
+    that cannot be made drops the S/R alert (fail closed)."""
+    hits: List[mtf_sr.Hit] = context.get("mtf_sr_hits") or []
+    keys = {k for _, _, k in alerts}
+    wanted = [h for h in hits if _MTF_KEY_OF[(h.mode, h.side)] in keys]
+    if not wanted:
+        return [], alerts
+    claims = await sdb.batch_check_recent_alerts(
+        pair, [h.event_id for h in wanted], ts, window_sec=MTF_SR_CLAIM_SEC) or {}
+    fresh = [h for h in wanted if claims.get(h.event_id)]
+    for h in fresh:
+        logger.info(
+            f"📐 MTF S/R event | {pair} | {h.mode} {h.side} | zone {h.zid} ({h.tfs}) "
+            f"{_format_price(h.lo)} – {_format_price(h.hi)} | bounce re-arm "
+            f"{float(cfg.MTF_SR_BOUNCE_REARM_ATR):g}×ATR15 = {context.get('mtf_sr_rearm_dist', float('nan')):.6g}")
+    if len(fresh) == len(wanted):
+        return [h.event_id for h in fresh], alerts
+    _mtf_set_hits(context, fresh)
+    out: List[Tuple[str, str, str]] = []
+    for title, extra, key in alerts:
+        if key in MTF_SR_KEYS:
+            if not context.get(key):
+                DEDUP_STATS["duplicate_suppressed"] += 1
+                continue
+            extra = context["mtf_sr_text"][key]
+        out.append((title, extra, key))
+    return [h.event_id for h in fresh], out
+
+def _mtf_mark_changes(pair: str, context: Dict[str, Any], sent_keys: List[str]) -> List[StateChange]:
+    """State write remembering which zones the sent alerts used. Committed with the ACTIVE states,
+    so only after delivery (or parked with the message in the DLQ). A breakout leaves no mark."""
+    marks = context.get("mtf_sr_marks")
+    used = [h for h in (context.get("mtf_sr_hits") or [])
+            if h.mode != mtf_sr.BREAKOUT and _MTF_KEY_OF[(h.mode, h.side)] in sent_keys]
+    if marks is None or not used:
+        return []
+    new = mtf_sr.add_marks(marks, used, int(context.get("mtf_sr_window_start", 0)))
+    return [(f"{pair}:{MTF_SR_MARKS_FIELD}", json_dumps(new), None)]
+
+def mtf_sr_message_line(context: Dict[str, Any], direction: str, keys: List[str]) -> Optional[str]:
+    texts = context.get("mtf_sr_text") or {}
     lines = [texts[k] for k in keys if k in texts and k.endswith(f"_{direction}")]
     return "\n".join(lines) or None
 
@@ -1100,12 +1187,12 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"gaussian_cross_sell","title":"〰️🔴 Gaussian Cross SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("gaussian_cross_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('gaussian_cross_reason') or 'Price lost Gaussian line'}","requires":["gaussian_cross"]},
     {"key":"pullback_confirm_buy","title":"↩️🟢 Pullback Trigger BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle high broken'}","requires":[]},
     {"key":"pullback_confirm_sell","title":"↩️🔴 Pullback Trigger SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pullback_confirm_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:f"{ctx.get('pullback_confirm_reason') or 'Trigger candle low broken'}","requires":[]},
-    {"key":"sr_flip_bounce_buy","title":"📐🟢 SR Zone Bounce BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_flip_bounce_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_flip_text") or {}).get("sr_flip_bounce_buy",""),"requires":[]},
-    {"key":"sr_flip_bounce_sell","title":"📐🔴 SR Zone Bounce SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_flip_bounce_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_flip_text") or {}).get("sr_flip_bounce_sell",""),"requires":[]},
-    {"key":"sr_flip_retest_buy","title":"📐🟢 SR Zone Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_flip_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_flip_text") or {}).get("sr_flip_retest_buy",""),"requires":[]},
-    {"key":"sr_flip_retest_sell","title":"📐🔴 SR Zone Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_flip_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_flip_text") or {}).get("sr_flip_retest_sell",""),"requires":[]},
-    {"key":"sr_flip_breakout_buy","title":"📐🟢 SR Zone Breakout BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_flip_breakout_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_flip_text") or {}).get("sr_flip_breakout_buy",""),"requires":[]},
-    {"key":"sr_flip_breakdown_sell","title":"📐🔴 SR Zone Breakdown SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("sr_flip_breakdown_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("sr_flip_text") or {}).get("sr_flip_breakdown_sell",""),"requires":[]},
+    {"key":"mtf_sr_bounce_buy","title":"📐🟢 MTF S/R Bounce BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_bounce_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_bounce_buy",""),"requires":[]},
+    {"key":"mtf_sr_bounce_sell","title":"📐🔴 MTF S/R Bounce SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_bounce_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_bounce_sell",""),"requires":[]},
+    {"key":"mtf_sr_retest_buy","title":"📐🟢 MTF S/R Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_retest_buy",""),"requires":[]},
+    {"key":"mtf_sr_retest_sell","title":"📐🔴 MTF S/R Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_retest_sell",""),"requires":[]},
+    {"key":"mtf_sr_breakout_buy","title":"📐🟢 MTF S/R Breakout BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_breakout_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_breakout_buy",""),"requires":[]},
+    {"key":"mtf_sr_breakdown_sell","title":"📐🔴 MTF S/R Breakdown SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_breakdown_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_breakdown_sell",""),"requires":[]},
     {"key":"ema21_retest_buy","title":"📈🟢 21 EMA Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_buy",""),"requires":[]},
     {"key":"ema21_retest_sell","title":"📈🔴 21 EMA Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_sell",""),"requires":[]},
     {"key":"vwap_retest_buy","title":"〰️🟢 VWAP Crossover BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_buy",""),"requires":[]},
@@ -1268,7 +1355,7 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
     # ── S/R zones: flag is true on the event candle only ──
-    for ok_key in sorted(SR_FLIP_KEYS):
+    for ok_key in sorted(MTF_SR_KEYS):
         rk = ALERT_KEYS.get(ok_key)
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
@@ -1815,7 +1902,7 @@ async def send_shadow_alert_notice(
     max_rows = int(getattr(cfg, "SHADOW_ALERT_NOTICE_MAX", 10))
     shown = uniq[:max_rows] if max_rows > 0 else uniq
 
-    lines = ["👁 Shadowed alerts (not sent as trade alerts)"]
+    lines = ["��� Shadowed alerts (not sent as trade alerts)"]
     for e in shown:
         side = "SELL" if _is_sell(e) else "BUY"
         icon = "🔴" if side == "SELL" else "🟢"
@@ -4137,27 +4224,26 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             except Exception as _rt_exc:
                 logger_pair.warning(f"[{pair_name}] line retest evaluation failed: {_rt_exc!r}")
 
-        # ── PhenLabs S/R zones: raw events now, already-alerted zones removed below ──
-        srf_hits: List[sr_flip.Hit] = []
-        if cfg.ENABLE_SR_FLIP_ALERTS:
-            srf_osc = bool(cfg.SR_FLIP_REQUIRE_OSC_GROUP)
-            _srf_buy = bool(cfg.ENABLE_SR_FLIP_BUY and is_green and (
-                buy_common_relaxed_wick if srf_osc else buy_no_osc_wick))
-            _srf_sell = bool(cfg.ENABLE_SR_FLIP_SELL and is_red and (
-                sell_common_relaxed_wick if srf_osc else sell_no_osc_wick))
-            if _srf_buy or _srf_sell:
-                try:
-                    _srf_1h = sr_flip.ZONES_1H.get(pair_name)
-                    if _srf_1h is None:
-                        logger_pair.warning(f"[{pair_name}] SR zones: 1H unavailable")
-                    srf_hits = await asyncio.to_thread(
-                        sr_flip.scan, data_15m.open, data_15m.high, data_15m.low, data_15m.close,
-                        data_15m.ts, i15, _srf_params(), buy=_srf_buy, sell=_srf_sell,
-                        zones_1h=_srf_1h)
-                except Exception as _srf_exc:
-                    logger_pair.warning(f"[{pair_name}] SR zone evaluation failed: {_srf_exc!r}")
+        # ── MTF S/R zones: the candle filters here, the events once the marks are read ──
+        # Gaussian 45m, Ichimoku cloud and CPR are this candle's gate verdicts; candle = green with a
+        # strong bullish reversal pattern OR an upper wick strictly under 20% (mirrored for SELL).
+        mtf_buy = mtf_sell = False
+        if cfg.ENABLE_MTF_SR_ALERTS:
+            _mtf_open_buy, _mtf_open_sell = mtf_sr_filters_open(pair_name, i15)
+            mtf_buy = bool(_mtf_open_buy and is_green and (
+                (reversal_bullish and reversal_prior_leg_direction == -1)
+                or buy_wick_ratio < Constants.MIN_WICK_RATIO - 1e-9))
+            mtf_sell = bool(_mtf_open_sell and is_red and (
+                (reversal_bearish and reversal_prior_leg_direction == 1)
+                or sell_wick_ratio < Constants.MIN_WICK_RATIO - 1e-9))
+        mtf_state: Optional[MtfState] = None
+        if mtf_buy or mtf_sell or cfg.ENABLE_MTF_SR_ZONE_BLOCK:
+            mtf_state = await asyncio.to_thread(mtf_sr_zone_state, pair_name, data_15m, i15)
+            if mtf_state is None:
+                logger_pair.warning(f"[{pair_name}] MTF S/R zones unavailable: no S/R events, no zone block")
         pullback_confirm_buy, pullback_confirm_sell = False, False
         pullback_confirm_reason = None
+
         if cfg.ENABLE_PULLBACK_CONFIRM_ALERT:
             pullback_confirm_buy = bool(buy_common_relaxed_wick and gr.pbt_confirm_buy)
             pullback_confirm_sell = bool(sell_common_relaxed_wick and gr.pbt_confirm_sell)
@@ -4534,8 +4620,21 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 for _side in ("buy", "sell"):
                     for _fam, _flag in _pbf_flags[_side]:
                         context[_flag] = False
+
             fib_reversal_buy = bool(context.get("fib_reversal_buy"))
             fib_reversal_sell = bool(context.get("fib_reversal_sell"))
+        # ── Opposing zone: nothing new for a side whose candle closed inside / right next to it ──
+        # Heads-ups and research rows are removed here; alerts are held back in the loop below.
+        zone_blocked: Dict[str, str] = {}
+        for _zs in ("buy", "sell"):
+            _zr = zone_block_reason(pair_name, data_15m, i15, _zs)
+            if not _zr:
+                continue
+            zone_blocked[_zs] = _zr
+            context[f"pbt_trigger_{_zs}"] = context[f"hid_scan_{_zs}"] = context[f"rev_trigger_{_zs}"] = None
+            context[f"pullback_state_{_zs}"] = "none"
+            for _zk in ("pbt_confirm_blocked", "hid_confirm_blocked"):
+                (context.get(_zk) or {}).pop(_zs, None)
         for _pbs, _pbb in (context.get("pbt_confirm_blocked") or {}).items():
             context.setdefault("pbt_blocked_wick_hits" if _pbb["why"] == "wick" else "pbt_blocked_gate_hits", []).append((
                 f"↩️{'🟢' if _pbs == 'buy' else '🔴'} Pullback Trigger {_pbs.upper()}",
@@ -4586,10 +4685,13 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 alert_keys_to_check.append(key)
 
         all_redis_alert_keys = list(ALERT_KEYS.values())
-        if srf_hits:
-            sr_raw: Dict[str, Optional[str]] = {"SRF_MARKS_BUY": None, "SRF_MARKS_SELL": None}
+        if mtf_state is not None and (mtf_buy or mtf_sell):
+            sr_raw: Dict[str, Optional[str]] = {MTF_SR_MARKS_FIELD: None}
             previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys, raw_sink=sr_raw)
-            _srf_apply(context, srf_hits, sr_raw, data_15m, i15)
+            try:
+                _mtf_apply(context, mtf_state, sr_raw[MTF_SR_MARKS_FIELD], data_15m, i15, buy=mtf_buy, sell=mtf_sell)
+            except Exception as _mtf_exc:
+                logger_pair.warning(f"[{pair_name}] MTF S/R evaluation failed: {_mtf_exc!r}")
         else:
             previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys)
 
@@ -4652,7 +4754,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 momentum_cross_exception = (alert_key == "momentum_cross_buy" and momentum_cross_buy)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_buy" and gaussian_cross_buy)
                 retest_exception = ((alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
-                                    or bool(alert_key in SR_FLIP_KEYS and context.get(alert_key)))
+                                    or bool(alert_key in MTF_SR_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_buy" and pullback_confirm_buy)
                 hidden_div_exception = (alert_key == "hidden_div_buy" and hidden_div_buy)
                 fib_reversal_exception = ((alert_key == "fib_reversal_buy" and fib_reversal_buy)
@@ -4673,7 +4775,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 momentum_cross_exception = (alert_key == "momentum_cross_sell" and momentum_cross_sell)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_sell" and gaussian_cross_sell)
                 retest_exception = ((alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
-                                    or bool(alert_key in SR_FLIP_KEYS and context.get(alert_key)))
+                                    or bool(alert_key in MTF_SR_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_sell" and pullback_confirm_sell)
                 hidden_div_exception = (alert_key == "hidden_div_sell" and hidden_div_sell)
                 fib_reversal_exception = ((alert_key == "fib_reversal_sell" and fib_reversal_sell)
@@ -4744,7 +4846,8 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                         trigger = False
                     _pbf_old = context.get(f"pbf_raw_{alert_key}") if alert_key in _PBF_KEYS else None
                     if (_pbf_old is not None and not trigger and not previous_states.get(key, False)
-                            and not _brain_disabled):
+                            and not _brain_disabled
+                            and not zone_blocked.get("buy" if alert_key in BUY_ALERT_KEYS else "sell")):
                         # Pullback-first: the old same-candle rule would have sent this now. It is not sent;
                         # it is shadow-tracked as pb_first_wait so the two rules can be compared.
                         try:
@@ -4757,7 +4860,13 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
 
             # S/R zone events are de-duplicated by their own marks, and a second zone may
             # qualify on the very next candle, so the ACTIVE state must not hold them back.
-            if trigger and (alert_key in SR_FLIP_KEYS or alert_key in RETEST_KEYS or alert_key.startswith("gaussian_cross_")
+            if trigger and alert_key not in MTF_SR_KEYS:
+                _zb_side = "buy" if alert_key in BUY_ALERT_KEYS else "sell"
+                if _zb_side in zone_blocked:
+                    # Not sent, not recorded, not shadowed.
+                    logger_pair.info(f"[{pair_name}] ⛔ {alert_key} held back: {zone_blocked[_zb_side]}")
+                    continue
+            if trigger and (alert_key in MTF_SR_KEYS or alert_key in RETEST_KEYS or alert_key.startswith("gaussian_cross_")
                     or not previous_states.get(key, False)):
                 extra = ""
                 try:
@@ -6315,10 +6424,19 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             DEDUP_STATS["claims_taken"] += len(deduped_alerts)
             alerts_to_send = deduped_alerts
 
+        # S/R events also claim their own identity (zone + candle, or zone + break for a retest).
+        mtf_claims: List[str] = []
+        if alerts_to_send and not cfg.DRY_RUN_MODE:
+            mtf_claims, alerts_to_send = await _mtf_claim_events(sdb, pair_name, context, alerts_to_send, ts_curr)
+            if not alerts_to_send and coalesced_dedup_key:
+                await sdb.release_recent_alert(pair_name, coalesced_dedup_key)
+
         async def _release_dedup_claims() -> None:
             """Releases whichever kind of claim was taken in step 4 above."""
             DEDUP_STATS["released"] += 1
             sdb.book_release(pair_name)      # an alert that is not sent must not keep its directional-book slot
+            for event_id in mtf_claims:
+                await sdb.release_recent_alert(pair_name, event_id)
             if coalesced_dedup_key:
                 await sdb.release_recent_alert(pair_name, coalesced_dedup_key)
             else:
@@ -6331,7 +6449,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                 (f"{pair_name}:{ALERT_KEYS[alert_key]}", "ACTIVE", None)
             )
         new_alert_activations.extend(
-            _srf_mark_changes(pair_name, context, [k for _, _, k in alerts_to_send], ts_curr))
+            _mtf_mark_changes(pair_name, context, [k for _, _, k in alerts_to_send]))
 
         # One recorded trade per pair at a time. The alert is still sent; it is only
         # labelled and, when a trade is already open, not recorded for the Brain.
@@ -6423,7 +6541,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     pullback_message_line(context, direction, keys),
                     exhaustion_message_line(context, direction, keys),
                     divergence_message_line(context, direction, keys),
-                    sr_flip_message_line(context, direction, keys),
+                    mtf_sr_message_line(context, direction, keys),
                     setup_message_line(alert_setup_by_key, keys),
                 ),
                 decision_sink=advisor_seen,
@@ -6558,6 +6676,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             else:
                 for _, _, alert_key in alerts_to_send:
                     dedup_keys.append(alert_key)
+            dedup_keys.extend(mtf_claims)
 
             async def _record_cap_shadow(reason: str, _alerts: List[Tuple[str, str, str]] = list(alerts_to_send), _adv: Dict[str, Any] = dict(advisor_seen)) -> None:
                 await _record_counterfactual_block(
@@ -6686,7 +6805,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                     pullback_message_line(context, direction, keys),
                     exhaustion_message_line(context, direction, keys),
                     divergence_message_line(context, direction, keys),
-                    sr_flip_message_line(context, direction, keys),
+                    mtf_sr_message_line(context, direction, keys),
                     setup_message_line(alert_setup_by_key, keys),
                 ),
                 decision_sink=advisor_seen,
@@ -6736,6 +6855,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             f"alert suppressed, dedup key KEPT to prevent duplicates"
                         )
                         DEDUP_STATS["kept_repaint"] += 1
+                        for event_id in mtf_claims:
+                            await sdb.release_recent_alert(pair_name, event_id)
                         await _refund_alert_budget(len(alerts_to_send))
                         budget_refunded = True
                         confirmation_blocked = True   # NEW
@@ -6756,6 +6877,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                             f"dedup key KEPT to prevent duplicates"
                         )
                         DEDUP_STATS["kept_mark_disagree"] += 1
+                        for event_id in mtf_claims:
+                            await sdb.release_recent_alert(pair_name, event_id)
                         await _refund_alert_budget(len(alerts_to_send))
                         budget_refunded = True
                         confirmation_blocked = True   # NEW
@@ -6813,8 +6936,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                                 _owed = []
                         if await queue_failed_alert(
                             sdb, pair_name, msg, ts_curr,
-                            [coalesced_dedup_key] if coalesced_dedup_key
-                            else [ak for _, _, ak in alerts_to_send],
+                            ([coalesced_dedup_key] if coalesced_dedup_key
+                             else [ak for _, _, ak in alerts_to_send]) + mtf_claims,
                             "single_path", logger_pair,
                             state_changes=list(new_alert_activations), outcomes=_owed,
                         ):

@@ -31,7 +31,7 @@ __all__ = [
     "get_spec", "keys_for", "redis_key_of", "direction_of", "registry_problems",
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
     "is_own_book_key", "is_retired_key", "RETIRED_KEY_PREFIXES",
-    "RETEST_KEYS", "is_stage_research_row", "SR_FLIP_KEYS",
+    "RETEST_KEYS", "is_stage_research_row", "MTF_SR_KEYS",
 ]
 BUY = "buy"
 SELL = "sell"
@@ -61,7 +61,7 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("pullback_confirm_", "Pullback Trigger"),
     ("hidden_div_", "Hidden Divergence"),
     ("elliott_", "Elliott Wave"),
-    ("sr_flip_", "SR Zone"),
+    ("mtf_sr_", "MTF S/R"),
     ("ema21_retest_", "21 EMA Retest"),
     ("vwap_retest_", "VWAP Retest"),
     ("flow_retest_", "Dynamic Flow Retest"),
@@ -184,12 +184,12 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("hidden_div_buy", BUY, "Hidden Divergence", "ENABLE_HIDDEN_DIV_ALERT"),
     ("hidden_div_sell", SELL, "Hidden Divergence", "ENABLE_HIDDEN_DIV_ALERT"),
 
-    ("sr_flip_bounce_buy", BUY, "SR Zone", "ENABLE_SR_FLIP_BOUNCE"),
-    ("sr_flip_bounce_sell", SELL, "SR Zone", "ENABLE_SR_FLIP_BOUNCE"),
-    ("sr_flip_retest_buy", BUY, "SR Zone", "ENABLE_SR_FLIP_RETEST"),
-    ("sr_flip_retest_sell", SELL, "SR Zone", "ENABLE_SR_FLIP_RETEST"),
-    ("sr_flip_breakout_buy", BUY, "SR Zone", "ENABLE_SR_FLIP_BREAKOUT"),
-    ("sr_flip_breakdown_sell", SELL, "SR Zone", "ENABLE_SR_FLIP_BREAKOUT"),
+    ("mtf_sr_bounce_buy", BUY, "MTF S/R", "ENABLE_MTF_SR_BOUNCE"),
+    ("mtf_sr_bounce_sell", SELL, "MTF S/R", "ENABLE_MTF_SR_BOUNCE"),
+    ("mtf_sr_retest_buy", BUY, "MTF S/R", "ENABLE_MTF_SR_RETEST"),
+    ("mtf_sr_retest_sell", SELL, "MTF S/R", "ENABLE_MTF_SR_RETEST"),
+    ("mtf_sr_breakout_buy", BUY, "MTF S/R", "ENABLE_MTF_SR_BREAKOUT"),
+    ("mtf_sr_breakdown_sell", SELL, "MTF S/R", "ENABLE_MTF_SR_BREAKOUT"),
 
 ]
 
@@ -240,7 +240,7 @@ ELLIOTT_KEYS: Dict[str, str] = {k: sp.redis_key for k, sp in ELLIOTT_REGISTRY.it
 
 # Alerts that have been removed from the bot. Rows they wrote earlier can still be in Redis or in
 # the archives: they are kept out of learning, and HTF S/R outcomes are kept out of the totals.
-RETIRED_KEY_PREFIXES = ("htf_sr_", "choch_", "ob_reversal_", "equilibrium_cross_", "sr_channel_", "sr_dynamic_")
+RETIRED_KEY_PREFIXES = ("htf_sr_", "choch_", "ob_reversal_", "equilibrium_cross_", "sr_channel_", "sr_dynamic_", "sr_flip_")
 
 # The four line-retest alerts (ema21_alerts.py detects them, alerts._eval_alerts evaluates them) are
 # ordinary REGISTRY rows above. This set names them for the placeholder-row check below.
@@ -248,10 +248,10 @@ RETEST_KEYS = frozenset({
     "ema21_retest_buy", "ema21_retest_sell", "vwap_retest_buy", "vwap_retest_sell",
     "flow_retest_buy", "flow_retest_sell", "cirrus_retest_buy", "cirrus_retest_sell",
 })
-# PhenLabs S/R zone alerts (sr_flip.py detects, alerts._eval_alerts evaluates).
-SR_FLIP_KEYS = frozenset({
-    "sr_flip_bounce_buy", "sr_flip_bounce_sell", "sr_flip_retest_buy",
-    "sr_flip_retest_sell", "sr_flip_breakout_buy", "sr_flip_breakdown_sell",
+# MTF S/R zone alerts (mtf_sr.py detects, alerts._eval_alerts evaluates).
+MTF_SR_KEYS = frozenset({
+    "mtf_sr_bounce_buy", "mtf_sr_bounce_sell", "mtf_sr_retest_buy",
+    "mtf_sr_retest_sell", "mtf_sr_breakout_buy", "mtf_sr_breakdown_sell",
 })
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})

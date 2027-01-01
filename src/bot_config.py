@@ -105,24 +105,30 @@ class BotConfig(BaseModel):
     VWAP_CROSS_SKIP_FIRST_CANDLE: bool = Field(default=False, description="No VWAP crossover / crossunder on the first 15m candle of the UTC day (05:30 IST), where the previous value belongs to yesterday's VWAP")
     ENABLE_SINGLE_ACTIVE_TRADE: bool = Field(default=True, description="One recorded trade per pair at a time. While a recorded trade for a pair is still open (its stop or target not yet hit, and its outcome horizon not yet reached), further alerts for that pair are still sent but are labelled 'Ignored' and NOT recorded for the Brain. A same-candle batch of several alert keys records only one trade (the strongest edge), with the other keys kept in its context.")
     ENABLE_TRADE_CLOSE_NOTICE: bool = Field(default=True, description="When a Recorded or Shadowed trade touches its target or stop, send one 'Trade updates' Telegram message after the run's alerts, and start the pair's re-entry cooldown.")
-    # PhenLabs Support & Resistance Flip Zones (sr_flip.py): 15m and 1H zones, 15m entries
-    ENABLE_SR_FLIP_ALERTS: bool = Field(default=False, description="Master switch for the PhenLabs S/R zone alerts")
-    ENABLE_SR_FLIP_BUY: bool = Field(default=True, description="SR Zone: allow BUY alerts")
-    ENABLE_SR_FLIP_SELL: bool = Field(default=True, description="SR Zone: allow SELL alerts")
-    ENABLE_SR_FLIP_BOUNCE: bool = Field(default=True, description="SR Zone: bounce off an intact zone (sr_flip_bounce_*)")
-    ENABLE_SR_FLIP_RETEST: bool = Field(default=True, description="SR Zone: break and retest (sr_flip_retest_*)")
-    ENABLE_SR_FLIP_BREAKOUT: bool = Field(default=True, description="SR Zone: close through a zone (sr_flip_breakout_buy, sr_flip_breakdown_sell)")
-    SR_FLIP_SWING_15M: int = Field(default=5, ge=2, le=30, description="SR Zone: swing length of the 15m zones (script input)")
-    SR_FLIP_SWING_1H: int = Field(default=3, ge=2, le=30, description="SR Zone: swing length of the 1H zones (script input)")
-    SR_FLIP_MIN_TOUCHES: int = Field(default=2, ge=1, le=6, description="SR Zone: minimum touches to show a zone (script input)")
-    SR_FLIP_ZONES_PER_SIDE: int = Field(default=3, ge=1, le=8, description="SR Zone: zones above / below price (script input)")
-    SR_FLIP_LOOPBACK: int = Field(default=290, ge=20, le=400, description="SR Zone: 15m candles after a break in which it can be retested; also how long a repeat mark lives")
-    SR_FLIP_BREAKOUT_MAX_CANDLES_1H: int = Field(default=8, ge=2, le=32, description="SR Zone: 15m closes a 1H zone breakout may take from below to above the zone (8 = two 1H candles; 2 = the same one-or-two-candle rule as 15m, which tall 1H zones almost never meet)")
-    SR_FLIP_REARM_PCT: float = Field(default=0.5, ge=0.0, le=10.0, description="SR Zone: after a bounce or retest alert, price must close this % away from the zone before the next one")
-    SR_FLIP_TOUCH_PCT: float = Field(default=0.0, ge=0.0, le=1.0, description="SR Zone: how far (%) short of the zone edge a wick may stop and still count as a touch")
+    # Auto Multi-Timeframe S/R zones (mtf_sr.py): pivots of the enabled timeframes, 15m entries
+    ENABLE_MTF_SR_ALERTS: bool = Field(default=False, description="Master switch for the MTF S/R zone alerts")
+    ENABLE_MTF_SR_BUY: bool = Field(default=True, description="MTF S/R: allow BUY alerts")
+    ENABLE_MTF_SR_SELL: bool = Field(default=True, description="MTF S/R: allow SELL alerts")
+    ENABLE_MTF_SR_BREAKOUT: bool = Field(default=True, description="MTF S/R: breakout through a whole zone (mtf_sr_breakout_buy, mtf_sr_breakdown_sell)")
+    ENABLE_MTF_SR_RETEST: bool = Field(default=True, description="MTF S/R: retest of a broken zone (mtf_sr_retest_*)")
+    ENABLE_MTF_SR_BOUNCE: bool = Field(default=True, description="MTF S/R: bounce off a support / resistance zone (mtf_sr_bounce_*)")
+    ENABLE_MTF_SR_TF_15M: bool = Field(default=False, description="MTF S/R: zones from 15m pivots")
+    ENABLE_MTF_SR_TF_1H: bool = Field(default=True, description="MTF S/R: zones from 1H pivots")
+    ENABLE_MTF_SR_TF_4H: bool = Field(default=False, description="MTF S/R: zones from 4H pivots")
+    MTF_SR_BREAKOUT_ONE_CANDLE_1H: bool = Field(default=True, description="MTF S/R: a 1H zone breakout must cross the whole zone in one 15m candle. False = two candles allowed (below, inside, above). 15m zones are always one candle; a merged zone allows two only if each of its timeframes does")
+    MTF_SR_BREAKOUT_ONE_CANDLE_4H: bool = Field(default=True, description="MTF S/R: as above, for 4H zones")
+    MTF_SR_PIVOT_LEFT: int = Field(default=8, ge=2, le=50, description="MTF S/R: pivot left bars (script input)")
+    MTF_SR_PIVOT_RIGHT: int = Field(default=8, ge=2, le=50, description="MTF S/R: pivot right bars (script input)")
+    MTF_SR_ATR_LENGTH: int = Field(default=14, ge=5, le=100, description="MTF S/R: ATR length (script input)")
+    MTF_SR_ZONE_WIDTH_ATR: float = Field(default=0.25, ge=0.05, le=2.0, description="MTF S/R: zone half-width in ATR of the pivot's timeframe (script input)")
+    MTF_SR_MERGE_DISTANCE_ATR: float = Field(default=1.5, ge=0.2, le=4.0, description="MTF S/R: pivots this close (ATR of the incoming pivot) merge into one zone (script input)")
+    MTF_SR_MAX_ZONES_PER_SIDE: int = Field(default=3, ge=1, le=10, description="MTF S/R: nearest zones per side that can raise an alert (script input)")
+    MTF_SR_MIN_TOUCHES: int = Field(default=1, ge=1, le=10, description="MTF S/R: minimum touches of a zone to raise an alert (script input)")
+    MTF_SR_BOUNCE_REARM_ATR: float = Field(default=0.5, ge=0.0, le=5.0, description="MTF S/R: before another bounce on a zone, a 15m close this many ATR(15m) away from its outer edge")
+    ENABLE_MTF_SR_ZONE_BLOCK: bool = Field(default=False, description="Hold back every OTHER alert, heads-up and research row for a BUY whose candle closes inside or right under a resistance zone, or a SELL inside or right over a support zone (zones of the enabled MTF S/R timeframes). Nothing is sent, recorded or shadowed")
+    MTF_SR_BLOCK_ATR: float = Field(default=0.25, ge=0.0, le=5.0, description="Zone block: how close to the opposing zone counts, in ATR(15m)")
     # Oscillator group (PPO gate / RSI guard / Momentum, any 1 of 3) as a condition of these families.
     # False = the family fires without it; every other common condition still applies.
-    SR_FLIP_REQUIRE_OSC_GROUP: bool = Field(default=False, description="SR Zone alerts: also require the oscillator group")
     FIB_REVERSAL_REQUIRE_OSC_GROUP: bool = Field(default=False, description="Fib Pivot Reversal (alerts and heads-ups): also require the oscillator group")
     ELLIOTT_REQUIRE_OSC_GROUP: bool = Field(default=False, description="All Elliott Wave alerts and heads-ups: also require the oscillator group")
     STRONG_REVERSAL_REQUIRE_OSC_GROUP: bool = Field(default=False, description="True = the Strong Reversal alerts require the oscillator group (PPO gate / RSI guard / Momentum, any 1 of 3); False = they do not")
@@ -663,7 +669,7 @@ class BotConfig(BaseModel):
     ENABLE_FILL_RECONCILIATION: bool = Field(default=False) 
     ENABLE_HIERARCHICAL_COMBINATION_ANALYSIS: bool = Field(default=True, description="Adds a pair+direction+alert_key+regime breakdown to the brain report, using empirical-Bayes shrinkage toward each combo's alert+direction+regime parent so small leaf combinations don't overfit. Purely diagnostic — never changes live gating on its own")
     FAMILY_POOLING_MIN_SAMPLE: int = Field(default=25, ge=10, le=500, description="Minimum de-clustered outcomes a family+direction(+regime) pool needs before it can stand in for an alert key that has no EV model of its own")
-    HIERARCHICAL_MIN_LEAF_SAMPLE: int = Field(default=15, ge=1, le=1000, description="Minimum raw sample size for a pair+direction+alert+regime leaf to be reported at all in hierarchical_combination_analysis — shrinkage still pulls it toward its parent above this floor, this just filters out leaves too thin to report on")
+    HIERARCHICAL_MIN_LEAF_SAMPLE: int = Field(default=15, ge=1, le=1000, description="Minimum raw sample size for a pair+direction+alert+regime leaf to be reported at all in hierarchical_combination_analysis �� shrinkage still pulls it toward its parent above this floor, this just filters out leaves too thin to report on")
     HIERARCHICAL_SHRINKAGE_K: float = Field(default=20.0, ge=1.0, le=500.0, description="Equivalent-sample-size prior strength for hierarchical_combination_analysis's empirical-Bayes shrinkage — higher pulls leaf estimates harder toward their parent bucket regardless of the leaf's own sample size")
     ENABLE_ALERT_FAMILY_ANALYSIS: bool = Field(default=True, description="Treat alert families as separate learning entities with hierarchical family→pair→regime stats. Purely diagnostic.")
     ALERT_FAMILY_MIN_SAMPLE: int = Field(default=20, ge=5, le=1000, description="Minimum sample size for an alert-family bucket to be reported.")
@@ -1044,6 +1050,9 @@ class BotConfig(BaseModel):
                 f"GAUSSIAN_45M_MIN_BARS ({self.GAUSSIAN_45M_MIN_BARS}) must be <= "
                 f"GAUSSIAN_45M_MAX_BARS ({self.GAUSSIAN_45M_MAX_BARS})"
             )
+        if (self.ENABLE_MTF_SR_ALERTS or self.ENABLE_MTF_SR_ZONE_BLOCK) and not (
+                self.ENABLE_MTF_SR_TF_15M or self.ENABLE_MTF_SR_TF_1H or self.ENABLE_MTF_SR_TF_4H):
+            errors.append("MTF S/R is on but all of ENABLE_MTF_SR_TF_15M / _1H / _4H are off")
         if not self.ENABLE_WIN_RATE_FILTER and (self.ENABLE_BRAIN or self.ENABLE_SINGLE_ACTIVE_TRADE or self.ENABLE_CALIBRATION_GATE):
             warnings.append(
                 "ENABLE_WIN_RATE_FILTER is False: this also stops Recorded outcomes, outcome resolution, "

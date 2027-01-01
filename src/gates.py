@@ -46,12 +46,22 @@ def _first_gate_failure(snap: Dict[str, Any], side: str) -> str:
         return "gaussian45"
     return "relaxed_common"
 
+def mtf_sr_filters_open(pair: str, i: int) -> Tuple[bool, bool]:
+    """(buy, sell): do the MTF S/R common filters (45m Gaussian, Ichimoku cloud, CPR) pass on 15m
+    candle `i`? No oscillator or cloud-group requirement. False when the family or the side is off
+    or this run has no gate snapshot for the candle."""
+    snap = LEGACY_COMMON_SNAPSHOT.get(pair)
+    if not cfg.ENABLE_MTF_SR_ALERTS or snap is None or snap.get("i15") != i:
+        return False, False
+    buy = bool(cfg.ENABLE_MTF_SR_BUY and snap["cpr_ok"] and snap["ichimoku_ok_buy"] and snap["gaussian45_ok_buy"])
+    sell = bool(cfg.ENABLE_MTF_SR_SELL and snap["cpr_ok"] and snap["ichimoku_ok_sell"] and snap["gaussian45_ok_sell"])
+    return buy, sell
+
 def osc_free_open(buy_no_osc: bool, sell_no_osc: bool) -> Tuple[bool, bool]:
     """(buy, sell): is the relaxed gate WITHOUT the oscillator group open for a family that is
     both enabled and configured not to require that group? Keeps such a pair in evaluation."""
     any_free = bool(
-        (cfg.ENABLE_SR_FLIP_ALERTS and not cfg.SR_FLIP_REQUIRE_OSC_GROUP)
-        or (cfg.ENABLE_FIB_REVERSAL_ALERT and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP)
+        (cfg.ENABLE_FIB_REVERSAL_ALERT and not cfg.FIB_REVERSAL_REQUIRE_OSC_GROUP)
         or (cfg.ENABLE_STRONG_REVERSAL_ALERT and not cfg.STRONG_REVERSAL_REQUIRE_OSC_GROUP)
         or (cfg.ENABLE_HIDDEN_DIV_ALERT and not cfg.HIDDEN_DIV_REQUIRE_OSC_GROUP)
         or (cfg.REVERSAL_TRIGGER_MODE != "off" and not cfg.EARLY_REVERSAL_REQUIRE_OSC_GROUP)
@@ -1481,11 +1491,12 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
              or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
              or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
              or cfg.ENABLE_HIDDEN_DIV_ALERT
-             or cfg.ENABLE_SR_FLIP_ALERTS
              or cfg.ENABLE_TRENDLINE_ALERTS)
             and (buy_trend_common_relaxed or sell_trend_common_relaxed or early_trend_buy or early_trend_sell)
         )
+        _mtf_buy, _mtf_sell = mtf_sr_filters_open(pair_name, i15)
         if (not buy_common and not sell_common and not reversal_candidate
+                and not (_mtf_buy and is_green) and not (_mtf_sell and is_red)
                 and not any(osc_free_open(buy_relaxed_no_osc, sell_relaxed_no_osc))):
             await _blanket_reset_pair(sdb, pair_name, logger_pair)
             reasons = []

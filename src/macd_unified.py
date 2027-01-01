@@ -36,8 +36,8 @@ from state import (
     _blanket_reset_pair, _clear_all_redis_states, _redis_key_inventory, build_products_map_from_cfg,
     RedisKeyPrefix, RedisStateStore, RedisLock, _rc, format_outcome_totals,
 )
-from gates import GateResult, compute_confluence_score, osc_free_open, _eval_gate, _resolve_pair_outcomes
-import sr_flip
+from gates import GateResult, compute_confluence_score, osc_free_open, mtf_sr_filters_open, _eval_gate, _resolve_pair_outcomes
+import mtf_sr
 import threshold_engine as engine
 from brain_engine import BrainEngine
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, record_kill_switch_shadow
@@ -52,6 +52,7 @@ from alerts import (
     send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch, send_hidden_div_headsup,
     send_blocked_confirm_notices,
     send_shadow_alert_notice,
+    MTF_SR_STATE, mtf_sr_params,
 )
 from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_own_book_key
 from elliott_alerts import run_elliott_scan
@@ -131,60 +132,76 @@ def get_trigger_timestamp() -> int:
     
     return int(datetime.now(timezone.utc).timestamp())
 
-async def _load_sr_flip_1h(fetcher: DataFetcher, state_db: RedisStateStore, symbols: List[str],
-                           reference_time: int) -> None:
-    """Fill sr_flip.ZONES_1H for this run. The 1H zones of a pair are built once per 1H candle
-    from HISTORY_1H candles and cached; other runs only read them. A pair without them gets no
-    1H zone events this run (its 15m zones still work). Never raises."""
-    sr_flip.ZONES_1H.clear()
+async def _load_mtf_sr(fetcher: DataFetcher, state_db: RedisStateStore, symbols: List[str],
+                       reference_time: int) -> None:
+    """Fill mtf_sr.HTF_PIVOTS for this run. The 1H / 4H pivots of a pair are built once per 1H / 4H
+    candle and cached; other runs only read them. One batched read and one batched write. A pair
+    missing an enabled timeframe raises no S/R events and no zone block this run. Never raises."""
+    mtf_sr.HTF_PIVOTS.clear()
+    MTF_SR_STATE.clear()
     try:
-        swing = int(cfg.SR_FLIP_SWING_1H)
-        signal_open = reference_time // sr_flip.BAR_SEC * sr_flip.BAR_SEC - sr_flip.BAR_SEC
-        # Zones as they stood when the signal candle opened.
-        anchor = signal_open // sr_flip.H1_SEC * sr_flip.H1_SEC
-        keys = {s: f"srflip1h:{swing}:{s}:{anchor}" for s in symbols}
-        cached = await state_db.batch_get_metadata(list(keys.values()))
-        misses: List[str] = []
-        for symbol, key in keys.items():
+        params = mtf_sr_params()
+        higher = [tf for tf in params.timeframes if tf != mtf_sr.TF_15M]
+        if not higher:
+            return
+        signal_open = reference_time // mtf_sr.BAR_SEC * mtf_sr.BAR_SEC - mtf_sr.BAR_SEC
+        version = f"v{mtf_sr.CACHE_SCHEMA}:{params.left}:{params.right}:{params.atr_len}"
+        keys: Dict[Tuple[str, str], Tuple[str, int]] = {}
+        for tf in higher:
+            # HTF candles closed when the signal candle opened: nothing forming can get in.
+            anchor = signal_open // mtf_sr.TF_SEC[tf] * mtf_sr.TF_SEC[tf]
+            for symbol in symbols:
+                keys[(symbol, tf)] = (f"mtfsr:{version}:{symbol}:{tf}:{anchor}", anchor)
+        cached = await state_db.batch_get_metadata([k for k, _ in keys.values()])
+        misses: List[Tuple[str, str]] = []
+        for (symbol, tf), (key, _) in keys.items():
+            raw = cached.get(key)
             try:
-                raw = cached.get(key)
-                if not raw:
-                    misses.append(symbol)
+                if raw:
+                    mtf_sr.HTF_PIVOTS.setdefault(symbol, {})[tf] = mtf_sr.pivots_from_json(raw, tf)
                     continue
-                sr_flip.ZONES_1H[symbol] = sr_flip.zones_from_json(raw)
-            except Exception:
-                misses.append(symbol)
+            except (ValueError, KeyError, TypeError):
+                pass
+            misses.append((symbol, tf))
 
-        async def build(symbol: str) -> Optional[str]:
+        async def build(symbol: str, tf: str) -> Optional[str]:
             try:
-                response = await fetcher.fetch_candles(symbol, "60", sr_flip.HISTORY_1H, anchor)
+                sec, anchor = mtf_sr.TF_SEC[tf], keys[(symbol, tf)][1]
+                response = await fetcher.fetch_candles(
+                    symbol, mtf_sr.HTF_RESOLUTION[tf], mtf_sr.HTF_HISTORY[tf], anchor)
                 if not isinstance(response, dict):
                     return None
-                data = parse_candles_to_numpy(response, label=f"{symbol} 1h")
+                data = parse_candles_to_numpy(response, label=f"{symbol} {tf}")
                 if data is None:
                     return None
-                run = sr_flip.contiguous_tail(data.ts, sr_flip.H1_SEC, anchor - sr_flip.H1_SEC)
-                if run is None:
+                run = mtf_sr.contiguous_tail(data.ts, sec, anchor - sec)
+                if run is None or len(data.ts[run]) < mtf_sr.MIN_HTF_BARS:
                     return None
-                zones = await asyncio.to_thread(
-                    sr_flip.build, data.open[run], data.high[run], data.low[run], data.close[run],
-                    data.ts[run], swing, sr_flip.H1_SEC)
-                sr_flip.ZONES_1H[symbol] = zones
-                return sr_flip.zones_to_json(zones)
-            except Exception as e:
-                logger_main.warning(f"SR 1H history failed for {symbol}: {e!r}")
+                found = await asyncio.to_thread(
+                    mtf_sr.pivots, data.high[run], data.low[run], data.close[run], data.ts[run], tf, params)
+                mtf_sr.HTF_PIVOTS.setdefault(symbol, {})[tf] = found
+                return mtf_sr.pivots_to_json(found)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"[{symbol}] MTF S/R {tf} history failed: {exc!r}")
                 return None
 
-        built = await asyncio.gather(*(build(s) for s in misses))
-        fresh = {keys[s]: raw for s, raw in zip(misses, built) if raw}
+        built = await asyncio.gather(*[build(s, tf) for s, tf in misses])
+        fresh = {keys[m][0]: value for m, value in zip(misses, built) if value}
         if fresh:
-            await state_db.batch_set_metadata(fresh, ttl=2 * sr_flip.H1_SEC)
-        missing = [s for s in symbols if s not in sr_flip.ZONES_1H]
-        logger_main.info(
-            f"📐 SR 1H zones: cached={len(symbols) - len(misses)} built={len(fresh)} "
-            f"unavailable={len(missing)}" + (f" ({', '.join(missing)})" if missing else ""))
-    except Exception as e:
-        logger_main.warning(f"SR 1H load failed, no 1H zone events for the rest: {e!r}")
+            # The anchor in the key decides what is current; the TTL only cleans up.
+            await state_db.batch_set_metadata(fresh, ttl=2 * mtf_sr.TF_SEC[mtf_sr.TF_4H])
+        parts = []
+        for tf in higher:
+            asked = sum(1 for _, t in misses if t == tf)
+            ok = sum(1 for (_, t), v in zip(misses, built) if t == tf and v)
+            parts.append(f"{tf} cached {len(symbols) - asked}, built {ok}, unavailable {asked - ok}")
+        logger.info("📐 MTF S/R pivots: " + " | ".join(parts))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(f"MTF S/R: higher-timeframe pivots unavailable this run: {exc!r}")
 
 async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: PriceData,
     data_daily: Optional[Dict[str, np.ndarray]], sdb: RedisStateStore, telegram_queue: TelegramQueue, correlation_id: str,
@@ -252,7 +269,6 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
          or cfg.EMA21_RETEST_ENABLED or cfg.VWAP_RETEST_ENABLED
          or cfg.DYNAMIC_FLOW_RETEST_ENABLED or cfg.CIRRUS_RETEST_ENABLED
          or cfg.ENABLE_HIDDEN_DIV_ALERT
-         or cfg.ENABLE_SR_FLIP_ALERTS
          or cfg.ENABLE_TRENDLINE_ALERTS)
         and (gr.buy_trend_common_relaxed or gr.sell_trend_common_relaxed
              or gr.early_trend_buy or gr.early_trend_sell)
@@ -262,8 +278,11 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
     )
     # Families configured without the oscillator group keep the pair in evaluation on their own.
     osc_free_buy, osc_free_sell = osc_free_open(gr.buy_relaxed_no_osc, gr.sell_relaxed_no_osc)
-    gate_passed = gr.buy_common or gr.sell_common or reversal_eligible or osc_free_buy or osc_free_sell
-    buy_side = gr.buy_common or gr.buy_trend_common or gr.buy_trend_common_relaxed or osc_free_buy
+    mtf_buy, mtf_sell = mtf_sr_filters_open(pair_name, gr.i15)
+    mtf_buy, mtf_sell = mtf_buy and gr.is_green, mtf_sell and gr.is_red
+    gate_passed = (gr.buy_common or gr.sell_common or reversal_eligible or osc_free_buy or osc_free_sell
+                   or mtf_buy or mtf_sell)
+    buy_side = gr.buy_common or gr.buy_trend_common or gr.buy_trend_common_relaxed or osc_free_buy or mtf_buy
     # EARLY_REVERSAL_MODE: pair is only here because of the early path (no normal gate is open).
     # Both early sides true is ambiguous (cannot happen for a green/red candle): no early handling then.
     _early_pair_only = bool(
@@ -874,11 +893,12 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         fetcher.fetch_all_candles_truly_parallel(pair_requests, reference_time)
     )
     sr_1h_task = None
-    if cfg.ENABLE_SR_FLIP_ALERTS and valid_tasks:
+    if (cfg.ENABLE_MTF_SR_ALERTS or cfg.ENABLE_MTF_SR_ZONE_BLOCK) and valid_tasks:
         sr_1h_task = asyncio.ensure_future(
-            _load_sr_flip_1h(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
+            _load_mtf_sr(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
     else:
-        sr_flip.ZONES_1H.clear()
+        mtf_sr.HTF_PIVOTS.clear()
+        MTF_SR_STATE.clear()
     if fetch_daily and daily_symbols:
         day_key = get_utc_date_key(reference_time)
         seconds_into_utc_day = reference_time % 86400

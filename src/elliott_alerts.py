@@ -67,7 +67,7 @@ from alerts import (
     DIVIDER, _fmt_score, _format_bias_header, _format_price, _record_status_line,
     escape_markdown_v2, format_cloud_votes, queue_failed_alert, divergence_block_reason,
     divergence_contexts, divergence_message_line, divergence_trade_fields, merge_into_confluence,
-    send_stage_message, append_to_pair_block, queue_stage_reversal_trigger, headsup_ichimoku_from_series,
+    send_stage_message, append_to_pair_block, queue_stage_reversal_trigger, headsup_ichimoku_from_series, zone_block_reason,
 )
 from bot_config import cfg, format_ist_time, json_dumps, json_loads, logger
 from brain_helpers import EVIDENCE_CARDS_KEY, evidence_block_lines, evidence_card_lookup
@@ -798,6 +798,8 @@ async def _pbf_headsups(scanned, params, parsed_cache, sdb, log) -> None:
                 _ix = int(np.searchsorted(pd_15m.ts, int(n["ts"]))) if pd_15m is not None else -1
                 if pd_15m is not None and candle_spike_veto(pair, pd_15m, _ix, str(n["direction"]))[0]:
                     continue
+                if zone_block_reason(pair, pd_15m, _ix, str(n["direction"])):
+                    continue
                 price = float(pd_15m.close[_ix]) if pd_15m is not None else float(n["level"])
                 _ichi = (headsup_ichimoku_from_series(pd_15m.high, pd_15m.low, pd_15m.close, _ix, str(n["direction"]) == "buy")
                          if pd_15m is not None else None)
@@ -888,6 +890,25 @@ def _spike_guard_filter(
                  f"{n_ev} exhaustion event(s) — not sent, not recorded, not shadowed")
     return kept_c, kept_ev
 
+def _zone_block_filter(all_c: List[Tuple[str, WaveSetup, bool]], events: List[Tuple[str, WaveEvent]],
+                       parsed_cache: Dict[str, Tuple[Any, Any, Any]], last_idx: Dict[str, int],
+                       log: logging.Logger) -> Tuple[List[Tuple[str, WaveSetup, bool]], List[Tuple[str, WaveEvent]]]:
+    """Drop setups and events whose side closed inside / right next to an opposing zone."""
+    seen: Dict[Tuple[str, str], Optional[str]] = {}
+
+    def blocked(pair: str, side: str) -> bool:
+        if (pair, side) not in seen:
+            pd_15m = (parsed_cache.get(pair) or (None, None, None))[0]
+            seen[(pair, side)] = (zone_block_reason(pair, pd_15m, last_idx[pair], side)
+                                  if pair in last_idx else None)
+            if seen[(pair, side)]:
+                log.info(f"[{pair}] ⛔ Elliott {side.upper()} held back: {seen[(pair, side)]}")
+        return bool(seen[(pair, side)])
+
+    return ([t for t in all_c if not blocked(t[0], t[1].direction)],
+            [t for t in events if not blocked(t[0], t[1].direction)])
+
+
 async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stats,
                bias_context=None) -> Dict[str, int]:
     if cfg.DRY_RUN_MODE:
@@ -942,6 +963,8 @@ async def _run(parsed_cache, pairs, reference_time, sdb, tg, log, suppress, stat
 
     # ── Global 15m candle-spike guard (setups AND exhaustion events) ──
     all_c, events = _spike_guard_filter(all_c, events, parsed_cache, last_idx, log)
+    # ── Opposing MTF S/R zone: not sent, not recorded, not shadowed ──
+    all_c, events = _zone_block_filter(all_c, events, parsed_cache, last_idx, log)
     stats["candidates"] = len(all_c)
     stats["eligible"] = sum(1 for _, s, _p in all_c if s.status == "eligible")
     stats["gated"] = sum(1 for _, s, _p in all_c if str(s.reason).startswith("legacy_gate:"))

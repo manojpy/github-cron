@@ -46,8 +46,8 @@ LAYER_OF: Dict[str, str] = {
     "intelligence": RESEARCH, "autotune": RESEARCH,
     # Elliott Wave engine: pure computation on candles, proposes nothing live
     "elliott_wave": RESEARCH,
-    # PhenLabs S/R flip zones: pure computation on candles
-    "sr_flip": RESEARCH,
+    # MTF S/R zones: pure computation on candles
+    "mtf_sr": RESEARCH,
     # ── validation ──
     "threshold_validation": VALIDATION, "repair_ledger": VALIDATION, "brain_audit": VALIDATION,
 
@@ -73,7 +73,7 @@ PURE = frozenset({
     "feature_store", "hypothesis_gen", "plan_replay", "rulemine", "autopsy", "threshold_stats",
     "threshold_analysis", "threshold_models", "threshold_quality", "threshold_repair",
     "threshold_validation", "intelligence", "autotune", "elliott_wave",
-    "sr_flip",
+    "mtf_sr",
 })
 # State-store methods that change what the bot does.
 
