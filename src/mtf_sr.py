@@ -212,23 +212,30 @@ def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params)
     if len(zones) > cap:
         del zones[:len(zones) - cap]
 
+def _visible_ts(v: Pivot) -> int:
+    """When the script first sees this pivot on a historical chart bar. The HTF security call
+    evaluates [ph[1], pl[1], atr[1], time[1]] and ta.change(htfTime) fires on the chart candle
+    that CLOSES the next HTF period, so an HTF pivot lands one full HTF period after the candle
+    that confirmed it. Chart-TF pivots appear on their confirming candle itself."""
+    return v.conf_ts + (0 if v.tf == TF_15M else TF_SEC[v.tf])
+
 
 def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
            i: int, params: Params) -> Tuple[List[Zone], List[Zone]]:
     """Zone list after candle i-1 and after candle i. `piv` = pivots of every enabled timeframe."""
-    order = sorted(piv, key=lambda v: (v.conf_ts, TF_SEC[v.tf], not v.res))
+    order = sorted(piv, key=lambda v: (_visible_ts(v), TF_SEC[v.tf], not v.res))
     hh, ll, cc, tt = h[:i + 1].tolist(), l[:i + 1].tolist(), c[:i + 1].tolist(), ts[:i + 1].tolist()
     zones: List[Zone] = []
     before: List[Zone] = []
     n, p = len(order), 0
-    while p < n and order[p].conf_ts <= tt[0]:
+    while p < n and _visible_ts(order[p]) <= tt[0]:
         _upsert(zones, order[p], 0, False, params)
         p += 1
     for k in range(i + 1):
         if k == i:
             before = [replace(z) for z in zones]
         close_ts = tt[k] + BAR_SEC
-        while p < n and order[p].conf_ts <= close_ts:
+        while p < n and _visible_ts(order[p]) <= close_ts:
             _upsert(zones, order[p], k, True, params)
             p += 1
         high, low, close = hh[k], ll[k], cc[k]
