@@ -5,8 +5,10 @@ Original file was assembled from several standalone test modules
 test_resolution_archive_ordering, test_survival_and_brain_filter_msgs,
 test_new_gates) plus extra DLQ-replay and one-trade-per-pair cases.
 """
-from __future__ import annotations
 
+from __future__ import annotations
+import math
+from typing import Dict, List
 import asyncio
 import json
 import logging
@@ -18,6 +20,7 @@ import alerts as A
 import feedback
 import outcome_storage
 import state
+import mtf_sr
 from alert_advisor import AVOID, TAKE, WATCH, advise_pair
 from alerts import AlertPayload, dispatch_combined_alerts
 from gates import candle_spike_pct, candle_spike_veto
@@ -2381,11 +2384,21 @@ def test_mtf_sr_replay_ignores_the_forming_candle_and_flips_on_closes():
     c2[31:], h2[31:], l2[31:] = 50.0, 51.0, 49.0                         # candles after i
     b2, a2 = mtf_sr.replay(piv, h2, l2, c2, ts, 30, params)
     assert (b2, a2) == (before, after)
-    # a pivot confirmed exactly at this candle's close is not there "before" it
-    late = [mtf_sr.Pivot(31 * 900, 900, "1H", True, 130.0, 4.0)]
+    # a chart-TF pivot confirmed exactly at this candle's close is not there "before" it
+    late = [mtf_sr.Pivot(31 * 900, 900, "15m", True, 130.0, 4.0)]
     before, after = mtf_sr.replay(late, h, l, c, ts, 30, params)
     assert before == [] and len(after) == 1
-
+    # HTF pivots carry the Pine [1] security lag: a 1H pivot confirmed at this close
+    # only becomes visible when the NEXT 1H candle closes (4 x 15m candles later).
+    late_1h = [mtf_sr.Pivot(31 * 900, 900, "1H", True, 130.0, 4.0)]
+    before, after = mtf_sr.replay(late_1h, h, l, c, ts, 30, params)
+    assert before == [] and after == []
+    _, after = mtf_sr.replay(late_1h, h, l, c, ts, 34, params)
+    assert len(after) == 1
+    # a 1H pivot whose next period closes ON this candle is there "after", not "before"
+    due_1h = [mtf_sr.Pivot(27 * 900, 900, "1H", True, 130.0, 4.0)]
+    before, after = mtf_sr.replay(due_1h, h, l, c, ts, 30, params)
+    assert before == [] and len(after) == 1
 
 def test_mtf_sr_drawn_is_nearest_three_per_side_spaced():
     import mtf_sr
@@ -2579,3 +2592,366 @@ def test_pivot_nonpositive_levels_still_zeroed(monkeypatch):
     piv = calculate_pivot_levels_numpy(*_pivot_inputs(h=110.0, l=10.0, c=100.0))
     assert piv["S2"] == 0.0 and piv["S3"] == 0.0
     assert piv["P"] > 0.0 and piv["R1"] > 0.0 and piv["S1"] > 0.0
+
+
+"""Parity tests: mtf_sr vs "Auto Multi-Timeframe S/R Zones [Pineify]" (Pine v6).
+
+The reference here is a bar-by-bar transcription of the script's zone engine as it runs on
+HISTORICAL chart bars (what a TradingView reload shows). Two behaviours are deliberate,
+documented deviations of the bot (module docstring) and are pinned so they cannot drift:
+
+  1. same-role merge - the script merges a pivot into the FIRST zone within merge x ATR
+     regardless of role; the bot merges only into a zone of the same role.
+  2. pre-window seed - pivots confirmed before the 15m window in hand are upserted before
+     the first candle and take their role from the first close outside them.
+
+Everything else must match, including the HTF security lag: the script requests
+[ph[1], pl[1], atr[1], time[1]] with gaps_off / lookahead_off and gates ingestion on
+ta.change(htfTime), so on historical bars an HTF pivot confirmed on HTF bar j is ingested on
+the chart candle that CLOSES HTF bar j+1. The breakout / retest / bounce events, marks and
+the opposing-zone block are bot extensions with no Pine counterpart and are out of scope.
+
+Pivot plateau ties (>= left, > right) follow the convention documented in _pivot_indices;
+TradingView does not officially specify plateau selection, so it is pinned, not "fixed".
+"""
+# --------------------------------------------------------------------------- Pine reference
+def pine_atr(h, l, c, n):
+    """ta.atr = ta.rma(ta.tr(true), n): SMA seed, then Wilder recursion."""
+    out = [float("nan")] * len(c)
+    tr = [h[0] - l[0]] + [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+                          for i in range(1, len(c))]
+    if len(c) < n:
+        return out
+    v = sum(tr[:n]) / n
+    out[n - 1] = v
+    for i in range(n, len(c)):
+        v = (v * (n - 1) + tr[i]) / n
+        out[i] = v
+    return out
+
+
+def pine_pivots(x, left, right):
+    """Confirmed pivot centres, oldest first (documented tie rule: >= left, > right)."""
+    return [p for p in range(left, len(x) - right)
+            if x[p] >= max(x[p - left:p]) and x[p] > max(x[p + 1:p + right + 1])]
+
+
+def pine_upsert(zones, level, atr, res, tf, bar, params, same_role):
+    """f_upsertZone. same_role=False is the literal script; True is the bot's documented rule."""
+    if not (atr == atr and atr > 0):
+        return
+    half, tol = atr * params.width_atr, atr * params.merge_atr
+    for z in zones:
+        if same_role and z["res"] != res:
+            continue
+        mid = (z["top"] + z["bot"]) * 0.5
+        if abs(level - mid) <= tol:
+            nm = (mid * z["touches"] + level) / (z["touches"] + 1)
+            z["top"], z["bot"] = nm + half, nm - half
+            z["touches"] += 1
+            z["last"] = bar
+            if tf not in z["tag"]:
+                z["tag"] = z["tag"] + "+" + tf
+            break
+    else:
+        zones.append(dict(top=level + half, bot=level - half, touches=1, res=res,
+                          flipped=False, tag=tf, last=bar))
+    cap = params.per_side * 8
+    while len(zones) > cap:
+        zones.pop(0)
+
+
+class PineSim:
+    """The script's per-bar engine on historical bars: ingestion -> touches -> flips."""
+
+    def __init__(self, h, l, c, ts, params, same_role=True):
+        self.p, self.same_role = params, same_role
+        n = len(c)
+        self.sched: List[List] = [[] for _ in range(n)]
+        a15 = pine_atr(h, l, c, params.atr_len)
+
+        def add(k, level, atr, res, tf):
+            if atr == atr and atr > 0:
+                self.sched[k].append((level, atr, res, tf))
+
+        if mtf_sr.TF_15M in params.timeframes:
+            for res, series in ((True, h), (False, [-v for v in l])):
+                for p in pine_pivots(series, params.left, params.right):
+                    add(p + params.right, h[p] if res else l[p], a15[p + params.right],
+                        res, mtf_sr.TF_15M)
+        self.htf: Dict[str, tuple] = {}
+        for tf, sec in ((mtf_sr.TF_1H, 3600), (mtf_sr.TF_4H, 14400)):
+            if tf not in params.timeframes:
+                continue
+            H, L, C, T, i = [], [], [], [], 0
+            m = sec // mtf_sr.BAR_SEC
+            while i + m <= n and ts[i] % sec == 0:
+                H.append(max(h[i:i + m])); L.append(min(l[i:i + m]))
+                C.append(c[i + m - 1]); T.append(ts[i]); i += m
+            self.htf[tf] = (H, L, C, T)
+            aH = pine_atr(H, L, C, params.atr_len)
+            for res, series in ((True, H), (False, [-v for v in L])):
+                for p in pine_pivots(series, params.left, params.right):
+                    K = p + params.right
+                    if not (aH[K] == aH[K] and aH[K] > 0):
+                        continue
+                    # [1] offset + ta.change gate: visible on the candle closing HTF bar K+1.
+                    target = T[K] + 2 * sec - mtf_sr.BAR_SEC
+                    k15 = int(np.searchsorted(ts, target))
+                    if k15 < n and ts[k15] == target:
+                        add(k15, H[p] if res else L[p], aH[K], res, tf)
+        rank = {mtf_sr.TF_15M: 0, mtf_sr.TF_1H: 1, mtf_sr.TF_4H: 2}
+        for k in range(n):
+            self.sched[k].sort(key=lambda e: (rank[e[3]], not e[2]))
+        self.zones: List[dict] = []
+        self.c: List[float] = []
+
+    def step(self, k, hh, ll, cc):
+        for level, atr, res, tf in self.sched[k]:
+            pine_upsert(self.zones, level, atr, res, tf, k, self.p, self.same_role)
+        prev = self.c[-1] if self.c else None
+        for z in self.zones:
+            if hh >= z["bot"] and ll <= z["top"] and k > z["last"] + self.p.right:
+                z["touches"] += 1
+                z["last"] = k
+            if z["res"] and cc > z["top"] and prev is not None and prev <= z["top"]:
+                z["res"], z["flipped"] = False, True
+            elif (not z["res"]) and cc < z["bot"] and prev is not None and prev >= z["bot"]:
+                z["res"], z["flipped"] = True, True
+        self.c.append(cc)
+        return [dict(z) for z in self.zones]
+
+
+def pine_drawn(zones, close, atr15, params):
+    """f_drawSelectedSide(true) then (false): nearest-first, strict-< gap skip, ties -> oldest."""
+    gap = atr15 * mtf_sr.GAP_ATR if (atr15 == atr15 and atr15 > 0) else close * 0.003
+    out = []
+    for want_res in (True, False):
+        cand = [z for z in zones
+                if z["res"] == want_res and z["touches"] >= params.min_touches
+                and ((z["top"] >= close) if want_res else (z["bot"] <= close))]
+        used = [False] * len(cand)
+        mids: List[float] = []
+        picked: List[dict] = []
+        while len(picked) < params.per_side:
+            best, bd = -1, 1e20
+            for j, z in enumerate(cand):
+                if not used[j]:
+                    d = abs((z["top"] + z["bot"]) * 0.5 - close)
+                    if d < bd:
+                        bd, best = d, j
+            if best == -1:
+                break
+            used[best] = True
+            z = cand[best]
+            mid = (z["top"] + z["bot"]) * 0.5
+            if any(abs(mid - m) < gap for m in mids):
+                continue
+            mids.append(mid)
+            picked.append(z)
+        out += picked
+    return out
+
+
+# --------------------------------------------------------------------------------- helpers
+def make_walk(n=600, seed=7, start=1735689600):
+    """Seeded 15m random walk starting on a 4H boundary (2025-01-01 00:00 UTC)."""
+    rng = np.random.default_rng(seed)
+    ts = start + np.arange(n) * mtf_sr.BAR_SEC
+    close = 100 + np.cumsum(rng.normal(0, 0.35, n))
+    op = np.r_[close[0], close[:-1]]
+    hi = np.maximum(op, close) + rng.uniform(0.02, 0.4, n)
+    lo = np.minimum(op, close) - rng.uniform(0.02, 0.4, n)
+    return hi, lo, close, ts
+
+
+def all_pivots(h, l, c, ts, params, sim):
+    piv = (mtf_sr.pivots(h, l, c, ts, mtf_sr.TF_15M, params)
+           if mtf_sr.TF_15M in params.timeframes else [])
+    for tf, (H, L, C, T) in sim.htf.items():
+        piv += mtf_sr.pivots(np.array(H), np.array(L), np.array(C), np.array(T), tf, params)
+    return piv
+
+
+def assert_zones_equal(bot, pine, where=""):
+    assert len(bot) == len(pine), f"{where}: zone count {len(bot)} != {len(pine)}"
+    for a, b in zip(bot, pine):
+        assert math.isclose(a.top, b["top"], rel_tol=1e-12, abs_tol=1e-9), f"{where}: top"
+        assert math.isclose(a.bot, b["bot"], rel_tol=1e-12, abs_tol=1e-9), f"{where}: bot"
+        assert (a.touches, a.res, a.flipped, a.last_touch, a.tag) == (
+            b["touches"], b["res"], b["flipped"], b["last"], b["tag"]), f"{where}: fields"
+
+
+# ----------------------------------------------------------------------------------- tests
+def test_atr_rma_matches_pine():
+    h, l, c, _ = make_walk(n=300, seed=3)
+    got = mtf_sr.atr_rma(h, l, c, 14)
+    want = pine_atr(h, l, c, 14)
+    for i in range(len(c)):
+        if math.isnan(want[i]):
+            assert math.isnan(got[i])
+        else:
+            assert math.isclose(got[i], want[i], rel_tol=1e-12, abs_tol=1e-12)
+
+
+def test_pivot_plateau_tie_rule_is_pinned():
+    # Two equal highs inside the window: the LATER one is the pivot (documented convention).
+    x = np.array([1.0, 2.0, 5.0, 3.0, 5.0, 2.0, 1.0])
+    assert mtf_sr._pivot_indices(x, 2, 2) == [4]
+    assert pine_pivots(x.tolist(), 2, 2) == [4]
+
+
+def test_chart_pivot_ingested_on_confirming_candle():
+    h, l, c, ts = make_walk(n=200, seed=5)
+    params = mtf_sr.Params(timeframes=(mtf_sr.TF_15M,))
+    sim = PineSim(h, l, c, ts, params)
+    piv = mtf_sr.pivots(h, l, c, ts, mtf_sr.TF_15M, params)
+    v = piv[0]
+    k = int(np.searchsorted(ts, v.conf_ts - mtf_sr.BAR_SEC))
+    _, after = mtf_sr.replay(piv, h, l, c, ts, k, params)
+    assert any(z.tag == mtf_sr.TF_15M for z in after)
+    _, before = mtf_sr.replay(piv, h, l, c, ts, k - 1, params)
+    assert not before
+
+
+def test_htf_pivot_visible_one_full_period_after_confirmation():
+    """The [ph[1], pl[1], atr[1], time[1]] + ta.change(htfTime) historical-bar lag."""
+    h, l, c, ts = make_walk(n=400, seed=7)
+    for tf, sec in ((mtf_sr.TF_1H, 3600), (mtf_sr.TF_4H, 14400)):
+        params = mtf_sr.Params(timeframes=(tf,))
+        sim = PineSim(h, l, c, ts, params)
+        H, L, C, T = sim.htf[tf]
+        piv = mtf_sr.pivots(np.array(H), np.array(L), np.array(C), np.array(T), tf, params)
+        assert piv, f"no {tf} pivots in fixture"
+        v = piv[0]
+        conf = int(np.searchsorted(ts, v.conf_ts - mtf_sr.BAR_SEC))
+        vis = int(np.searchsorted(ts, v.conf_ts + sec - mtf_sr.BAR_SEC))
+        _, at_conf = mtf_sr.replay(piv, h, l, c, ts, conf, params)
+        assert not any(z.tag == tf for z in at_conf), f"{tf}: visible too early"
+        before, after = mtf_sr.replay(piv, h, l, c, ts, vis, params)
+        assert not any(z.tag == tf for z in before), f"{tf}: leaked into 'before'"
+        assert any(z.tag == tf for z in after), f"{tf}: missing at visibility candle"
+
+
+def test_merge_math_weighted_mid_width_reset_and_tag():
+    params = mtf_sr.Params()
+    zones: List[mtf_sr.Zone] = []
+    p1 = mtf_sr.Pivot(conf_ts=1000, origin_ts=0, tf=mtf_sr.TF_15M, res=True, level=100.0, atr=2.0)
+    mtf_sr._upsert(zones, p1, 5, True, params)
+    z = zones[0]
+    assert (z.top, z.bot, z.touches, z.last_touch) == (100.5, 99.5, 1, 5)
+    p2 = mtf_sr.Pivot(conf_ts=2000, origin_ts=0, tf=mtf_sr.TF_1H, res=True, level=101.0, atr=4.0)
+    mtf_sr._upsert(zones, p2, 9, True, params)
+    # newMid = (100*1 + 101)/2 = 100.5, half-width reset to 4*0.25 = 1.0
+    assert (z.top, z.bot, z.touches, z.last_touch) == (101.5, 99.5, 2, 9)
+    assert z.tag == "15m+1H"
+    p3 = mtf_sr.Pivot(conf_ts=3000, origin_ts=0, tf=mtf_sr.TF_1H, res=True, level=102.0, atr=2.0)
+    mtf_sr._upsert(zones, p3, 12, True, params)
+    # newMid = (100.5*2 + 102)/3 = 101.0; tag not duplicated
+    assert (z.top, z.bot, z.touches) == (101.5, 100.5, 3)
+    assert z.tag == "15m+1H"
+
+
+def test_same_role_merge_is_the_documented_deviation():
+    params = mtf_sr.Params()
+    zones: List[mtf_sr.Zone] = []
+    mtf_sr._upsert(zones, mtf_sr.Pivot(1000, 0, mtf_sr.TF_15M, True, 100.0, 2.0), 0, True, params)
+    mtf_sr._upsert(zones, mtf_sr.Pivot(2000, 0, mtf_sr.TF_15M, False, 100.5, 2.0), 1, True, params)
+    assert len(zones) == 2, "bot keeps opposite roles apart (documented deviation)"
+    pine: List[dict] = []
+    pine_upsert(pine, 100.0, 2.0, True, "15m", 0, params, same_role=False)
+    pine_upsert(pine, 100.5, 2.0, False, "15m", 1, params, same_role=False)
+    assert len(pine) == 1 and pine[0]["res"] is True, "script merges into the first zone, role kept"
+
+
+def test_zone_cap_evicts_oldest_first():
+    params = mtf_sr.Params(per_side=1)          # cap = 8 total, not per side
+    zones: List[mtf_sr.Zone] = []
+    for i in range(10):
+        mtf_sr._upsert(zones, mtf_sr.Pivot(i * 1000, i, mtf_sr.TF_15M, True, 100.0 + i * 50, 1.0),
+                       i, True, params)
+    assert len(zones) == 8
+    assert zones[0].born_ts == 2000             # the two oldest were shifted out
+
+
+def test_touch_cooldown_and_flip_rules():
+    # One 15m resistance pivot, then a flat run, then a cross above / back below.
+    left = right = 2
+    params = mtf_sr.Params(timeframes=(mtf_sr.TF_15M,), left=left, right=right, atr_len=5)
+    hi = [10, 11, 15, 11, 10] + [10.0] * 6 + [14.0, 16.5, 16.0, 12.0, 9.0, 10.0]
+    lo = [v - 0.6 for v in hi]
+    cl = [v - 0.3 for v in hi]
+    ts = 1735689600 + np.arange(len(hi)) * mtf_sr.BAR_SEC
+    h, l, c = np.array(hi), np.array(lo), np.array(cl)
+    sim = PineSim(h, l, c, ts, params)
+    piv = mtf_sr.pivots(h, l, c, ts, mtf_sr.TF_15M, params)
+    assert len(piv) >= 1 and piv[0].res
+    for k in range(len(hi)):
+        want = sim.step(k, h[k], l[k], c[k])
+        _, after = mtf_sr.replay(piv, h, l, c, ts, k, params)
+        assert_zones_equal(after, want, where=f"bar {k}")
+    _, after = mtf_sr.replay(piv, h, l, c, ts, len(hi) - 1, params)
+    z = after[0]
+    assert z.flipped and z.res, "crossed above (flip to support) then below (flip back)"
+    # touches: creation bar 4 (cooldown), bar 10 touch (10 > 4+2), bar 11 no (cooldown),
+    # bar 13 touch (13 > 10+2)... verified against the reference above; pin the count:
+    assert z.touches == sim.zones[0]["touches"]
+
+
+def test_pre_window_seeding_is_the_documented_bootstrap():
+    h, l, c, ts = make_walk(n=120, seed=9)
+    params = mtf_sr.Params(timeframes=(mtf_sr.TF_1H,))
+    old = mtf_sr.Pivot(conf_ts=int(ts[0]) - 7200, origin_ts=int(ts[0]) - 86400,
+                       tf=mtf_sr.TF_1H, res=True, level=float(c[0]) + 0.05, atr=1.0)
+    before, after = mtf_sr.replay([old], h, l, c, ts, 0, params)
+    assert len(before) == 1 and not before[0].seeded   # seeded before candle 0, role undecided
+    assert len(after) == 1 and not after[0].seeded
+    # first close outside the band decides the role
+    lvl, half = old.level, old.atr * params.width_atr
+    k = next(i for i in range(len(c)) if c[i] > lvl + half or c[i] < lvl - half)
+    _, after = mtf_sr.replay([old], h, l, c, ts, k, params)
+    assert after[0].seeded and after[0].res == bool(c[k] < lvl - half)
+
+
+def test_drawn_selection_matches_pine():
+    rng = np.random.default_rng(11)
+    params = mtf_sr.Params()
+    for trial in range(400):
+        close = float(rng.uniform(90, 110))
+        atr = float(rng.choice([0.0, rng.uniform(0.1, 2.0)]))
+        zs, bz = [], []
+        for i in range(int(rng.integers(0, 25))):
+            mid = close + float(rng.uniform(-8, 8))
+            half = float(rng.uniform(0.05, 1.0))
+            res = bool(rng.random() < 0.5)
+            t = int(rng.integers(1, 6))
+            zs.append(dict(top=mid + half, bot=mid - half, res=res, touches=t,
+                           flipped=False, tag="15m", last=0))
+            bz.append(mtf_sr.Zone(str(i), mid + half, mid - half, res, 0, touches=t))
+        if trial % 7 == 0:      # exact distance ties across the close
+            zs += [dict(top=close + 3, bot=close + 2, res=True, touches=1, flipped=False, tag="15m", last=0),
+                   dict(top=close - 2, bot=close - 3, res=True, touches=1, flipped=False, tag="1H", last=0)]
+            bz += [mtf_sr.Zone("a", close + 3, close + 2, True, 0), mtf_sr.Zone("b", close - 2, close - 3, True, 0)]
+        got = mtf_sr.drawn(bz, close, atr, params)
+        want = pine_drawn(zs, close, atr, params)
+        gk = [(round(z.top, 9), round(z.bot, 9), z.res, z.touches) for z in got]
+        wk = [(round(z["top"], 9), round(z["bot"], 9), z["res"], z["touches"]) for z in want]
+        assert gk == wk, f"trial {trial}"
+
+
+@pytest.mark.parametrize("seed,n,tfs,left,right,per_side", [
+    (7, 500, (mtf_sr.TF_15M, mtf_sr.TF_1H, mtf_sr.TF_4H), 8, 8, 3),
+    (11, 500, (mtf_sr.TF_1H, mtf_sr.TF_4H), 8, 8, 3),
+    (23, 400, (mtf_sr.TF_15M, mtf_sr.TF_1H, mtf_sr.TF_4H), 3, 3, 5),
+])
+def test_replay_matches_pine_reference_bar_by_bar(seed, n, tfs, left, right, per_side):
+    h, l, c, ts = make_walk(n=n, seed=seed)
+    params = mtf_sr.Params(timeframes=tfs, left=left, right=right, per_side=per_side)
+    sim = PineSim(h, l, c, ts, params, same_role=True)   # documented bot mode
+    piv = all_pivots(h, l, c, ts, params, sim)
+    for k in range(n):
+        want = sim.step(k, h[k], l[k], c[k])
+        _, after = mtf_sr.replay(piv, h, l, c, ts, k, params)
+        assert_zones_equal(after, want, where=f"seed {seed} bar {k}")
+
+
