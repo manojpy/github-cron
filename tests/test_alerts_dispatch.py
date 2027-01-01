@@ -2283,6 +2283,32 @@ def _mtf_events(closes, zone, lows=None, highs=None, params=None, marks=None):
                          buy=True, sell=True, marks={} if marks is None else marks)
     return [(x.mode, x.side) for x in hits]
 
+def test_mtf_sr_events_scan_every_zone_not_just_the_drawn_selection():
+    import mtf_sr
+    params = mtf_sr.Params()
+    a = _mtf_zone(99.0, 101.0, True)                                        # mid 100.0
+    b = mtf_sr.Zone("1H:2:R", 101.8, 99.8, True, born_ts=0, tags=("1H",))    # mid 100.8
+    c = np.array([95.0, 96.0, 103.0])
+    ts = np.arange(3, dtype=np.int64) * 900 + 900
+    # drawn() at prev close 96 keeps only the nearer zone (0.8 < 1.1 x ATR gap)
+    assert [z.zid for z in mtf_sr.drawn([a, b], 96.0, 1.0, params)] == [a.zid]
+    hits = mtf_sr.events(c, c + 0.1, c - 0.1, ts, np.ones(3), 2, [a, b], params,
+                         buy=True, sell=True, marks={})
+    assert {(x.mode, x.side, x.zid) for x in hits} == {
+        ("breakout", "buy", a.zid), ("breakout", "buy", b.zid)}
+
+
+def test_mtf_sr_events_fire_beyond_the_per_side_display_cap():
+    import mtf_sr
+    params = mtf_sr.Params()                                                # per_side = 3
+    zones = [mtf_sr.Zone(f"1H:{k}:R", 101.0 + 10 * k, 99.0 + 10 * k, True, born_ts=0, tags=("1H",))
+             for k in range(4)]                                             # mids 100/110/120/130
+    c = np.array([95.0, 96.0, 135.0])
+    ts = np.arange(3, dtype=np.int64) * 900 + 900
+    assert len(mtf_sr.drawn(zones, 96.0, 1.0, params)) == 3                 # display keeps nearest 3
+    hits = mtf_sr.events(c, c + 0.1, c - 0.1, ts, np.ones(3), 2, zones, params,
+                         buy=True, sell=True, marks={})
+    assert len(hits) == 4 and all(x.mode == "breakout" and x.side == "buy" for x in hits)
 
 def test_mtf_sr_pivot_appears_only_after_eight_closed_right_candles():
     import mtf_sr
@@ -2302,8 +2328,7 @@ def test_mtf_sr_pivot_appears_only_after_eight_closed_right_candles():
     assert atr[13] == pytest.approx(1.0) and np.isnan(atr[12])
     assert atr[20] == pytest.approx((1.0 * 13 + 11.0) / 14)
 
-
-def test_mtf_sr_zone_width_touch_weighted_merge_and_no_cross_role_merge():
+def test_mtf_sr_zone_width_touch_weighted_merge_includes_cross_role():
     import mtf_sr
     params = mtf_sr.Params()
     zones = []
@@ -2314,8 +2339,9 @@ def test_mtf_sr_zone_width_touch_weighted_merge_and_no_cross_role_merge():
     add(106.0, True, "4H")                                       # 6.0 = 1.5 x ATR: still merges
     assert len(zones) == 1 and zones[0].mid == 103.0 and zones[0].touches == 2
     assert zones[0].tags == ("1H", "4H")
-    add(103.0, False)                                            # a pivot low: never into resistance
-    assert len(zones) == 2 and zones[0].res and not zones[1].res
+    add(103.0, False)                                            # Pine: a pivot low merges into the
+    assert len(zones) == 1 and zones[0].res                      # first zone too; role stays resistance
+    assert zones[0].mid == 103.0 and zones[0].touches == 3
     for k in range(40):
         add(1000.0 + 50 * k, True, conf=200 + k)
     assert len(zones) == params.per_side * 8
@@ -2597,13 +2623,14 @@ def test_pivot_nonpositive_levels_still_zeroed(monkeypatch):
 """Parity tests: mtf_sr vs "Auto Multi-Timeframe S/R Zones [Pineify]" (Pine v6).
 
 The reference here is a bar-by-bar transcription of the script's zone engine as it runs on
-HISTORICAL chart bars (what a TradingView reload shows). Two behaviours are deliberate,
-documented deviations of the bot (module docstring) and are pinned so they cannot drift:
+HISTORICAL chart bars (what a TradingView reload shows). One behaviour is a deliberate,
+documented deviation of the bot (module docstring) and is pinned so it cannot drift:
 
-  1. same-role merge - the script merges a pivot into the FIRST zone within merge x ATR
-     regardless of role; the bot merges only into a zone of the same role.
-  2. pre-window seed - pivots confirmed before the 15m window in hand are upserted before
+  1. pre-window seed - pivots confirmed before the 15m window in hand are upserted before
      the first candle and take their role from the first close outside them.
+
+Merging is literal Pine: a pivot merges into the FIRST zone within merge x ATR regardless
+of role, and the zone keeps its current role.
 
 Everything else must match, including the HTF security lag: the script requests
 [ph[1], pl[1], atr[1], time[1]] with gaps_off / lookahead_off and gates ingestion on
@@ -2663,8 +2690,7 @@ def pine_upsert(zones, level, atr, res, tf, bar, params, same_role):
 
 class PineSim:
     """The script's per-bar engine on historical bars: ingestion -> touches -> flips."""
-
-    def __init__(self, h, l, c, ts, params, same_role=True):
+    def __init__(self, h, l, c, ts, params, same_role=False):
         self.p, self.same_role = params, same_role
         n = len(c)
         self.sched: List[List] = [[] for _ in range(n)]
@@ -2850,18 +2876,19 @@ def test_merge_math_weighted_mid_width_reset_and_tag():
     assert (z.top, z.bot, z.touches) == (101.5, 100.5, 3)
     assert z.tag == "15m+1H"
 
-
-def test_same_role_merge_is_the_documented_deviation():
+def test_cross_role_merge_matches_pine():
     params = mtf_sr.Params()
     zones: List[mtf_sr.Zone] = []
     mtf_sr._upsert(zones, mtf_sr.Pivot(1000, 0, mtf_sr.TF_15M, True, 100.0, 2.0), 0, True, params)
     mtf_sr._upsert(zones, mtf_sr.Pivot(2000, 0, mtf_sr.TF_15M, False, 100.5, 2.0), 1, True, params)
-    assert len(zones) == 2, "bot keeps opposite roles apart (documented deviation)"
     pine: List[dict] = []
     pine_upsert(pine, 100.0, 2.0, True, "15m", 0, params, same_role=False)
     pine_upsert(pine, 100.5, 2.0, False, "15m", 1, params, same_role=False)
-    assert len(pine) == 1 and pine[0]["res"] is True, "script merges into the first zone, role kept"
-
+    assert len(zones) == len(pine) == 1, "a support pivot merges into the first zone (Pine)"
+    z = zones[0]
+    assert z.res is True and z.touches == 2 and z.last_touch == 1
+    assert math.isclose(z.mid, (pine[0]["top"] + pine[0]["bot"]) * 0.5, rel_tol=1e-12)
+    assert z.tag == pine[0]["tag"]
 
 def test_zone_cap_evicts_oldest_first():
     params = mtf_sr.Params(per_side=1)          # cap = 8 total, not per side
@@ -2946,7 +2973,7 @@ def test_drawn_selection_matches_pine():
 def test_replay_matches_pine_reference_bar_by_bar(seed, n, tfs, left, right, per_side):
     h, l, c, ts = make_walk(n=n, seed=seed)
     params = mtf_sr.Params(timeframes=tfs, left=left, right=right, per_side=per_side)
-    sim = PineSim(h, l, c, ts, params, same_role=True)   # documented bot mode
+    sim = PineSim(h, l, c, ts, params, same_role=False)   # literal Pine merge
     piv = all_pivots(h, l, c, ts, params, sim)
     for k in range(n):
         want = sim.step(k, h[k], l[k], c[k])
