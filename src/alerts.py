@@ -1901,8 +1901,7 @@ async def send_shadow_alert_notice(
 
     max_rows = int(getattr(cfg, "SHADOW_ALERT_NOTICE_MAX", 10))
     shown = uniq[:max_rows] if max_rows > 0 else uniq
-
-    lines = ["��� Shadowed alerts (not sent as trade alerts)"]
+    lines = ["👁 Shadowed alerts (not sent as trade alerts)"]
     for e in shown:
         side = "SELL" if _is_sell(e) else "BUY"
         icon = "🔴" if side == "SELL" else "🟢"
@@ -5936,7 +5935,7 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
                                                 if isinstance(ml_market_state_model, dict) else None
                                             ),
                                         }
-                                        # Shadow stays in context/logs only — not in Telegram
+                                        # Shadow stays in context/logs only �� not in Telegram
                                         # (already stored on context["ml_ev_shadow_by_alert"])
                                     # Hard gate (only when explicitly enabled)
                                     if (
