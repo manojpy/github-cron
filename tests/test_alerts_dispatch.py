@@ -2804,7 +2804,6 @@ def test_pivot_plateau_tie_rule_is_pinned():
 def test_chart_pivot_ingested_on_confirming_candle():
     h, l, c, ts = make_walk(n=200, seed=5)
     params = mtf_sr.Params(timeframes=(mtf_sr.TF_15M,))
-    sim = PineSim(h, l, c, ts, params)
     piv = mtf_sr.pivots(h, l, c, ts, mtf_sr.TF_15M, params)
     v = piv[0]
     k = int(np.searchsorted(ts, v.conf_ts - mtf_sr.BAR_SEC))
