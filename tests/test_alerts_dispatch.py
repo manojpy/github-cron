@@ -2310,6 +2310,46 @@ def test_mtf_sr_events_fire_beyond_the_per_side_display_cap():
                          buy=True, sell=True, marks={})
     assert len(hits) == 4 and all(x.mode == "breakout" and x.side == "buy" for x in hits)
 
+def test_mtf_sr_events_never_see_breaks_before_htf_visibility():
+    """A 1H pivot confirmed at 11:00 is only visible at 12:00. A break before 12:00
+    must not become a live break: the dip at bar 49 is a BOUNCE, not a RETEST of a
+    break that happened before the zone existed."""
+    import mtf_sr
+    params = mtf_sr.Params()
+    n = 60
+    conf_ts, vis_ts = 39600, 43200                     # 11:00 confirmed, 12:00 visible
+    c = np.full(n, 100.0)
+    c[43] = 112.0                                      # early "break" (prev 100 <= bot)
+    c[44:48] = 110.5                                   # back inside, never below bot
+    c[48:] = 112.0                                     # real flip cross at 48
+    l = c - 0.1
+    l[49] = 110.0                                      # retest-shaped dip on candle 49
+    h = c + 0.1
+    ts = np.arange(n, dtype=np.int64) * 900
+    piv = [mtf_sr.Pivot(conf_ts, 0, "1H", True, 110.0, 4.0)]   # zone 109..111
+    before, after = mtf_sr.replay(piv, h, l, c, ts, 49, params)
+    z = after[0]
+    assert z.born_ts == vis_ts                         # born at visibility, not confirmation
+    assert mtf_sr._first_index(ts, z.born_ts) == 47    # scan starts at the ingesting candle
+    assert not z.res and z.flipped                     # flipped at 48, after visibility
+    hits = mtf_sr.events(c, h, l, ts, np.ones(n), 49, before, params,
+                         buy=True, sell=True, marks={})
+    assert [(x.mode, x.side) for x in hits] == [("bounce", "buy")]
+    assert all(x.break_ts >= vis_ts for x in hits if x.mode == "retest")
+
+
+@pytest.mark.parametrize("tf,lag", [("15m", 0), ("1H", 3600), ("4H", 14400)])
+def test_mtf_sr_zone_born_ts_is_visibility_not_confirmation(tf, lag):
+    import mtf_sr
+    n = 80
+    c = np.full(n, 100.0)
+    h, l = c + 0.5, c - 0.5
+    ts = np.arange(n, dtype=np.int64) * 900
+    conf = 43200                                       # 12:00, aligned for 1H and 4H
+    piv = [mtf_sr.Pivot(conf, 0, tf, True, 110.0, 4.0)]
+    _, after = mtf_sr.replay(piv, h, l, c, ts, 79, mtf_sr.Params())
+    assert after[0].born_ts == conf + lag
+
 def test_mtf_sr_pivot_appears_only_after_eight_closed_right_candles():
     import mtf_sr
     h = np.full(40, 100.0)
