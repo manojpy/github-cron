@@ -7,10 +7,11 @@ supplies each pair's 1H / 4H pivots (HTF_PIVOTS), built once per 1H / 4H candle.
 
 Zones. As in the script, the confirmed pivots of all enabled timeframes go into ONE zone list, in
 the order they became known, and the closed 15m candles drive touches and support / resistance
-flips. A pivot exists only after its right-hand candles have closed. One correction to the script:
-a pivot merges only into a zone of the same role (the script could merge a support pivot into a
-resistance zone). Pivots older than the 15m candles in hand are merged before the first of them; the
-role of such a zone is set by the first close found outside it.
+flips. A pivot exists only after its right-hand candles have closed. As in the script, a pivot
+merges into the FIRST zone within its ATR tolerance regardless of role, and that zone keeps its
+current role (a support pivot can merge into a resistance zone). Pivots older than the 15m candles
+in hand are merged before the first of them; the role of such a zone is set by the first close
+found outside it.
 
 Events on the last closed 15m candle (BUY; SELL mirrors), judged on the zones as they stood when
 that candle opened:
@@ -192,12 +193,12 @@ def pivots_from_json(raw: str, tf: str) -> List[Pivot]:
         out.append(v)
     return out
 
-
 def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params) -> None:
-    """The script's f_upsertZone, merging only into a zone of the same role."""
+    """Pine f_upsertZone: merge into the FIRST zone within the incoming pivot's ATR
+    tolerance, regardless of role; the zone keeps its current support/resistance role."""
     half = v.atr * params.width_atr
     for z in zones:
-        if z.res == v.res and abs(v.level - z.mid) <= v.atr * params.merge_atr:
+        if abs(v.level - z.mid) <= v.atr * params.merge_atr:
             mid = (z.mid * z.touches + v.level) / (z.touches + 1)
             z.top, z.bot = mid + half, mid - half
             z.touches += 1
@@ -357,7 +358,10 @@ def events(c: np.ndarray, h: np.ndarray, l: np.ndarray, ts: np.ndarray, atr15: n
         return []
     now, prev = float(c[i]), float(c[i - 1])
     out: List[Hit] = []
-    for z in drawn(before, prev, float(atr15[i - 1]), params):
+    # Pine's alertconditions loop over ALL zones; drawing (nearest per_side, min gap,
+    # min_touches) is display-only. Events likewise scan every zone. MTF_SR_MIN_TOUCHES
+    # and the per-side display cap therefore do not gate events.
+    for z in before:
         start = _first_index(ts[:i], z.born_ts)
         live_side, live_at = _live_break(c, ts, start, i, z, params)
         for side, want in ((BUY, buy), (SELL, sell)):
