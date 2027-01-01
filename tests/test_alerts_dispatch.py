@@ -2262,98 +2262,248 @@ def test_ppo_level_cross_edge_semantics():
 
 
 
-# ── SR Zone (PhenLabs flip zones, 15m and 1H) ─────────────────────────────
+# ── MTF S/R zones (Pineify "Auto Multi-Timeframe S/R", 15m / 1H / 4H) ─────
 
-def _srf_zones(*zones, atr=2.0):
-    import sr_flip
-    return sr_flip.ZoneSet([sr_flip.Zone(top, bot, role, born_ts=0, touches=touches)
-                            for bot, top, role, touches in zones], atr)
+def _mtf_zone(bot, top, res, tags=("1H",), touches=1):
+    import mtf_sr
+    return mtf_sr.Zone(f"1H:{int(bot)}:{'R' if res else 'S'}", float(top), float(bot), res, born_ts=0,
+                       touches=touches, tags=tags)
 
 
-def _srf_events(closes, lows=None, highs=None, zones=None):
-    import sr_flip
+def _mtf_events(closes, zone, lows=None, highs=None, params=None, marks=None):
+    import mtf_sr
     c = np.array(closes, float)
     l = np.array(lows if lows is not None else c - 0.1, float)
     h = np.array(highs if highs is not None else c + 0.1, float)
     ts = np.arange(len(c), dtype=np.int64) * 900 + 900
-    hits = sr_flip.events(c, h, l, ts, len(c) - 1, zones or _srf_zones((99.0, 101.0, -1, 2)),
-                          "15m", sr_flip.Params(), buy=True, sell=True)
-    return sorted((x.mode, x.side) for x in hits)
+    hits = mtf_sr.events(c, h, l, ts, np.full(len(c), 1.0), len(c) - 1, [zone], params or mtf_sr.Params(),
+                         buy=True, sell=True, marks={} if marks is None else marks)
+    return [(x.mode, x.side) for x in hits]
 
 
-def test_sr_flip_breakout_needs_the_buffer_and_price_from_the_other_side():
-    assert _srf_events([95, 96, 101.5]) == [("cross", "buy")]
-    assert _srf_events([95, 96, 101.1]) == []                       # inside 0.1 ATR of the edge
-    assert _srf_events([95, 100, 101.5]) == [("cross", "buy")]      # one close in between
-    assert _srf_events([95, 100, 100, 101.5]) == []                 # two closes in between
-    assert _srf_events([105, 104, 98.5]) == [("cross", "sell")]
+def test_mtf_sr_pivot_appears_only_after_eight_closed_right_candles():
+    import mtf_sr
+    h = np.full(40, 100.0)
+    h[20] = 110.0
+    l = np.full(40, 99.0)
+    c = np.full(40, 99.5)
+    ts = np.arange(40, dtype=np.int64) * 3600
+    seen = lambda n: [v for v in mtf_sr.pivots(h[:n], l[:n], c[:n], ts[:n], "1H", mtf_sr.Params())
+                      if v.level == 110.0]
+    assert seen(28) == []                                        # only seven candles after it
+    (v,) = seen(29)
+    assert v.res and v.origin_ts == 20 * 3600 and v.conf_ts == 29 * 3600
+    atr = mtf_sr.atr_rma(h, l, c, 14)
+    assert v.atr == pytest.approx(atr[28])
+    # Pine ta.atr: simple average of the first 14 true ranges, then Wilder smoothing.
+    assert atr[13] == pytest.approx(1.0) and np.isnan(atr[12])
+    assert atr[20] == pytest.approx((1.0 * 13 + 11.0) / 14)
 
 
-def test_sr_flip_retest_after_a_break_and_voided_by_a_close_past_the_middle():
-    assert _srf_events([95, 102, 104, 102], lows=[95, 101, 103, 100.9]) == [
-        ("bounce", "buy"), ("retest", "buy")]
-    assert _srf_events([95, 102, 99.5, 102], lows=[95, 101, 99, 100.9]) == []
+def test_mtf_sr_zone_width_touch_weighted_merge_and_no_cross_role_merge():
+    import mtf_sr
+    params = mtf_sr.Params()
+    zones = []
+    add = lambda level, res, tf="1H", conf=100: mtf_sr._upsert(
+        zones, mtf_sr.Pivot(conf, conf, tf, res, level, 4.0), 0, True, params)
+    add(100.0, True)
+    assert (zones[0].bot, zones[0].top) == (99.0, 101.0)         # +/- 0.25 x ATR
+    add(106.0, True, "4H")                                       # 6.0 = 1.5 x ATR: still merges
+    assert len(zones) == 1 and zones[0].mid == 103.0 and zones[0].touches == 2
+    assert zones[0].tags == ("1H", "4H")
+    add(103.0, False)                                            # a pivot low: never into resistance
+    assert len(zones) == 2 and zones[0].res and not zones[1].res
+    for k in range(40):
+        add(1000.0 + 50 * k, True, conf=200 + k)
+    assert len(zones) == params.per_side * 8
 
 
-def test_sr_flip_bounce_needs_a_touch_from_outside():
-    assert _srf_events([105, 104, 103], lows=[105, 104, 100.5]) == [("bounce", "buy")]
-    assert _srf_events([105, 104, 103], lows=[105, 104, 102.5]) == []
+def test_mtf_sr_breakout_is_one_candle_unless_the_timeframe_allows_two():
+    import mtf_sr
+    r = _mtf_zone(99, 101, True)
+    assert _mtf_events([95, 96, 101.5], r) == [("breakout", "buy")]
+    assert _mtf_events([95, 99.0, 101.5], r) == [("breakout", "buy")]     # previous close on the edge
+    assert _mtf_events([95, 99.5, 101.5], r) == []                        # crept through
+    assert _mtf_events([95, 96, 101.0], r) == []                          # close on the far edge
+    two = mtf_sr.Params(one_candle_1h=False)
+    assert _mtf_events([95, 100, 101.5], r, params=two) == [("breakout", "buy")]
+    assert _mtf_events([95, 100, 100, 101.5], r, params=two) == []        # three candles
+    for tags in (("15m",), ("15m", "1H"), ("1H", "4H")):                  # 15m strict; 4H still strict
+        assert _mtf_events([95, 100, 101.5], _mtf_zone(99, 101, True, tags=tags), params=two) == []
+    assert _mtf_events([105, 104, 98.5], _mtf_zone(99, 101, False)) == [("breakout", "sell")]
 
 
-def test_sr_flip_only_drawn_zones_raise_events():
-    import sr_flip
-    assert _srf_events([95, 96, 101.5], zones=_srf_zones((99.0, 101.0, -1, 1))) == []   # one touch
-    zs = _srf_zones(*[(100.0 + 3 * k, 101.0 + 3 * k, -1, 2) for k in range(5)])
-    assert len(sr_flip.drawn(zs, 90.0, sr_flip.Params())) == 3
+def test_mtf_sr_retest_once_per_break_and_bounce_needs_rearm():
+    s = _mtf_zone(99, 101, False)                                         # already flipped to support
+    closes, lows = [95, 102, 103, 102], [95, 101.5, 102.5, 100.9]
+    assert _mtf_events(closes, s, lows) == [("retest", "buy")]
+    done = {f"{s.zid}|buy": [0, 1800, 99.0, 101.0]}                                    # that break was retested
+    assert _mtf_events(closes, s, lows, marks=done) == [("bounce", "buy")]
+    # an alert on the previous candle, price never 0.5 ATR away since: silent
+    # the zone was renamed since (its founding pivot left the history): still the same break
+    assert _mtf_events(closes, s, lows, marks={"1H:1:R|buy": done[f"{s.zid}|buy"]}) == [("bounce", "buy")]
+    near = {f"{s.zid}|buy": [2700, 1800, 99.0, 101.0]}
+    assert _mtf_events([95, 102, 101.2, 101.2], s, [95, 101.5, 100.9, 100.9], marks=near) == []
+    assert _mtf_events([95, 102, 101.2, 101.6, 101.2], s, [95, 101.5, 100.9, 101.2, 100.9],
+                       marks=near) == [("bounce", "buy")]
+    assert _mtf_events(closes, s, lows, marks=None) != []
+    import mtf_sr
+    c = np.array(closes, float)
+    ts = np.arange(len(c), dtype=np.int64) * 900 + 900
+    assert mtf_sr.events(c, c + 0.1, np.array(lows, float), ts, np.ones(4), 3, [s], mtf_sr.Params(),
+                         buy=True, sell=True, marks=None) == []           # unreadable marks
 
 
-def test_sr_flip_build_counts_touches_and_flips_a_zone():
-    import sr_flip
-    # A flat market with two swing highs at 110, a break above, a move away and a retest.
-    n = 120
+def test_mtf_sr_close_guard_uses_the_far_edge_of_this_and_previous_candle():
+    s = _mtf_zone(99, 101, False)
+    base = ([105, 104, 103, 102], [105, 104, 103, 100.0])
+    assert _mtf_events(base[0], s, base[1]) == [("bounce", "buy")]        # wick below the edge is fine
+    assert _mtf_events([105, 104, 103, 102], s, [105, 104, 103, 97.0]) == [("bounce", "buy")]
+    assert _mtf_events([105, 104, 99.0, 102], s, [105, 104, 99.0, 99.0]) == [("bounce", "buy")]
+    assert _mtf_events([105, 104, 98.9, 102], s, [105, 104, 98.9, 99.0]) == []
+    r = _mtf_zone(99, 101, True)
+    assert _mtf_events([95, 96, 97, 98], r, highs=[95, 96, 97, 100]) == [("bounce", "sell")]
+    assert _mtf_events([95, 96, 101.1, 98], r, highs=[95, 96, 101.2, 100]) == []
+
+
+def test_mtf_sr_replay_ignores_the_forming_candle_and_flips_on_closes():
+    import mtf_sr
+    params = mtf_sr.Params()
+    n = 60
     c = np.full(n, 100.0)
-    h = c + 0.5
-    l = c - 0.5
-    for k in (30, 50):
-        h[k] = 110.0
-    c[60:66] = 114.0
-    h[60:66] = 114.5
-    l[60:66] = 113.5
-    c[66], h[66], l[66] = 112.0, 114.0, 109.8
-    c[67:] = 112.0
-    h[67:] = 112.5
-    l[67:] = 111.5
-    o = c.copy()
+    c[30:] = 112.0
+    h, l = c + 0.5, c - 0.5
     ts = np.arange(n, dtype=np.int64) * 900
-    zs = sr_flip.build(o, h, l, c, ts, 5, 900)
-    top = [z for z in zs.zones if z.bot < 110 <= z.top]
-    assert top and top[0].role == 1 and top[0].flips == 1 and top[0].touches >= 3
-    again = sr_flip.zones_from_json(sr_flip.zones_to_json(zs))
-    assert [(z.top, z.bot, z.touches) for z in again.zones] == [(z.top, z.bot, z.touches) for z in zs.zones]
+    piv = [mtf_sr.Pivot(10 * 900, 900, "1H", True, 110.0, 4.0)]
+    before, after = mtf_sr.replay(piv, h, l, c, ts, 30, params)
+    assert before[0].res and not after[0].res and after[0].flipped
+    h2, l2, c2 = h.copy(), l.copy(), c.copy()
+    c2[31:], h2[31:], l2[31:] = 50.0, 51.0, 49.0                         # candles after i
+    b2, a2 = mtf_sr.replay(piv, h2, l2, c2, ts, 30, params)
+    assert (b2, a2) == (before, after)
+    # a pivot confirmed exactly at this candle's close is not there "before" it
+    late = [mtf_sr.Pivot(31 * 900, 900, "1H", True, 130.0, 4.0)]
+    before, after = mtf_sr.replay(late, h, l, c, ts, 30, params)
+    assert before == [] and len(after) == 1
 
 
-def test_sr_flip_marks_block_repeats_until_price_moves_away():
-    import sr_flip
-    ts = np.arange(6, dtype=np.int64) * 900
-    close = np.array([103, 103, 103, 103, 103, 103], float)
-    hit = sr_flip.Hit("bounce", "buy", 99.0, 101.0, 3600, 2, "15m")
-    marks = sr_flip.add_marks({}, [hit], int(ts[1]), sr_flip.Params())
-    run = lambda c: sr_flip.apply_marks([hit], marks, c, ts, 5, sr_flip.Params(),
-                                        retest_on=True, bounce_on=True)
-    assert run(close) == [hit]                  # price already closed 0.5% above the zone
-    assert run(np.full(6, 101.2)) == []
-    assert sr_flip.parse_marks("junk") == {"b": [], "r": []}
+def test_mtf_sr_drawn_is_nearest_three_per_side_spaced():
+    import mtf_sr
+    zones = [_mtf_zone(100 + 10 * k, 101 + 10 * k, True) for k in range(5)]
+    zones.append(_mtf_zone(100.2, 101.2, True))                          # inside the minimum gap
+    got = mtf_sr.drawn(zones, 90.0, 1.0, mtf_sr.Params())
+    assert [z.bot for z in got] == [100.0, 110.0, 120.0]
 
 
-def test_sr_flip_keys_are_registered_and_defined_and_old_keys_retired():
+def test_mtf_sr_cache_payload_round_trip_and_rejects_other_schema():
+    import mtf_sr
+    piv = [mtf_sr.Pivot(7200, 3600, "4H", False, 1.25, 0.5)]
+    assert mtf_sr.pivots_from_json(mtf_sr.pivots_to_json(piv), "4H") == piv
+    with pytest.raises(ValueError):
+        mtf_sr.pivots_from_json('{"v": 0, "p": []}', "4H")
+    with pytest.raises(ValueError):
+        mtf_sr.pivots_from_json('{"v": 1, "p": [[1, 1, 1, NaN, 1.0]]}', "4H")
+
+
+def _mtf_block_setup(monkeypatch, close):
+    """One 1H resistance 109..111 (ATR 4) and a flat 15m series ending at `close`."""
+    import mtf_sr
+    monkeypatch.setattr(cfg, "ENABLE_MTF_SR_ZONE_BLOCK", True)
+    monkeypatch.setattr(cfg, "ENABLE_MTF_SR_TF_1H", True)
+    monkeypatch.setattr(cfg, "ENABLE_MTF_SR_TF_4H", False)
+    monkeypatch.setattr(cfg, "ENABLE_MTF_SR_TF_15M", False)
+    monkeypatch.setattr(cfg, "MTF_SR_BLOCK_ATR", 0.25)
+    c = np.full(60, 100.0)
+    c[-1] = close
+    data = NS(open=c, high=c + 0.5, low=c - 0.5, close=c, ts=np.arange(60, dtype=np.int64) * 900)
+    mtf_sr.HTF_PIVOTS.clear()
+    A.MTF_SR_STATE.clear()
+    mtf_sr.HTF_PIVOTS["X"] = {"1H": [mtf_sr.Pivot(900, 0, "1H", True, 110.0, 4.0)]}
+    return data
+
+
+def test_mtf_sr_zone_block_inside_or_next_to_an_opposing_zone(monkeypatch):
+    import mtf_sr
+    for close, blocked in ((100.0, False), (108.9, True), (110.0, True), (111.5, False)):
+        data = _mtf_block_setup(monkeypatch, close)
+        assert bool(A.zone_block_reason("X", data, 59, "buy")) is blocked, close
+        if close < 111.0:
+            assert A.zone_block_reason("X", data, 59, "sell") is None
+    data = _mtf_block_setup(monkeypatch, 100.0)
+    data.high = data.high.copy()
+    data.high[-1] = 109.5                                               # wick into it, close far below
+    assert "high" in A.zone_block_reason("X", data, 59, "buy")
+    data = _mtf_block_setup(monkeypatch, 110.0)
+    monkeypatch.setattr(cfg, "ENABLE_MTF_SR_TF_4H", True)                # 4H pivots missing
+    assert A.zone_block_reason("X", data, 59, "buy") is None
+    monkeypatch.setattr(cfg, "ENABLE_MTF_SR_ZONE_BLOCK", False)
+    assert A.zone_block_reason("X", data, 59, "buy") is None
+    mtf_sr.HTF_PIVOTS.clear()
+    A.MTF_SR_STATE.clear()
+
+
+def test_mtf_sr_zone_block_drops_elliott_setups_of_that_side(monkeypatch):
+    import elliott_alerts
+    import mtf_sr
+    data = _mtf_block_setup(monkeypatch, 110.0)
+    setups = [("X", NS(direction="buy"), True), ("X", NS(direction="sell"), False)]
+    events = [("X", NS(direction="buy"))]
+    kept, ev = elliott_alerts._zone_block_filter(setups, events, {"X": (data, None, None)}, {"X": 59}, LOG)
+    assert [s.direction for _, s, _p in kept] == ["sell"] and ev == []
+    mtf_sr.HTF_PIVOTS.clear()
+    A.MTF_SR_STATE.clear()
+
+
+def test_mtf_sr_event_claim_blocks_a_second_send():
+    import mtf_sr
+    taken = set()
+
+    class Sdb:
+        async def batch_check_recent_alerts(self, pair, names, ts, window_sec=None):
+            out = {n: n not in taken for n in names}
+            taken.update(names)
+            return out
+
+    hit = mtf_sr.Hit("retest", "buy", "1H:1:R", 99.0, 101.0, 1, "1H", True, 2700, 1800)
+    alerts = [("t", "x", "mtf_sr_retest_buy"), ("other", "y", "ppo_up")]
+
+    async def run():
+        ctx = {"close_curr": 102.0}
+        A._mtf_set_hits(ctx, [hit])
+        return await A._mtf_claim_events(Sdb(), "X", ctx, list(alerts), 2700), ctx
+
+    (claims, out), _ = asyncio.run(run())
+    assert claims == [hit.event_id] and out == alerts
+    (claims, out), ctx = asyncio.run(run())
+    assert claims == [] and out == [alerts[1]] and not ctx["mtf_sr_retest_buy"]
+    ctx = {"close_curr": 102.0, "mtf_sr_marks": {}}
+    A._mtf_set_hits(ctx, [hit])
+    assert A._mtf_mark_changes("X", ctx, ["ppo_up"]) == []
+    (change,) = A._mtf_mark_changes("X", ctx, ["mtf_sr_retest_buy"])
+    assert change[0] == "X:MTFSR_MARKS" and mtf_sr.parse_marks(change[1]) == {"1H:1:R|buy": [2700, 1800, hit.lo, hit.hi]}
+
+
+def test_mtf_sr_filters_need_gaussian_ichimoku_and_cpr_only(monkeypatch):
+    from gates import LEGACY_COMMON_SNAPSHOT, mtf_sr_filters_open
+    monkeypatch.setattr(cfg, "ENABLE_MTF_SR_ALERTS", True)
+    snap = {"i15": 5, "cpr_ok": True, "ichimoku_ok_buy": True, "gaussian45_ok_buy": True,
+            "ichimoku_ok_sell": False, "gaussian45_ok_sell": True}
+    monkeypatch.setitem(LEGACY_COMMON_SNAPSHOT, "X", snap)
+    assert mtf_sr_filters_open("X", 5) == (True, False)
+    assert mtf_sr_filters_open("X", 6) == (False, False)
+    for key in ("cpr_ok", "ichimoku_ok_buy", "gaussian45_ok_buy"):
+        monkeypatch.setitem(LEGACY_COMMON_SNAPSHOT, "X", {**snap, key: False})
+        assert mtf_sr_filters_open("X", 5)[0] is False, key
+
+
+def test_mtf_sr_keys_are_registered_and_sr_flip_is_retired():
     import alert_registry
-    import alerts
-    keys = {d["key"] for d in alerts.ALERT_DEFINITIONS} if isinstance(alerts.ALERT_DEFINITIONS[0], dict) \
-        else {d.key for d in alerts.ALERT_DEFINITIONS}
-    assert alert_registry.SR_FLIP_KEYS <= keys
-    assert alert_registry.SR_FLIP_KEYS <= set(alert_registry.ALERT_KEYS)
+    keys = {d.key for d in A.ALERT_DEFINITIONS}
+    assert alert_registry.MTF_SR_KEYS <= keys
+    assert alert_registry.MTF_SR_KEYS <= set(alert_registry.ALERT_KEYS)
+    assert alert_registry.is_retired_key("sr_flip_bounce_buy")
     assert alert_registry.is_retired_key("sr_channel_bounce_buy")
-    assert alert_registry.is_retired_key("sr_dynamic_retest_sell")
+    assert not alert_registry.is_retired_key("mtf_sr_bounce_buy")
 
 
 # ======================================================================
