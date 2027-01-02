@@ -3874,14 +3874,18 @@ async def _log_watch_suppressed(sdb: RedisStateStore, pair: str, context: Dict[s
 # (pair, claim name, text, side, candle ts); sent by flush_pullback_watch().
 _MTF_TRIGGER_QUEUE: List[Tuple[str, str, str, str, int]] = []
 MTF_TRIGGER_LOG_FIELD = "mtfsr_trig"
-# Heads-up triggers: one message per pair, zone, side and type per day. This claim name carries
-# no candle, so the window IS a rate limit. The trigger log's retention and read filter use the
-# same span, so a log entry never outlives the claim it stands for.
+# Heads-up triggers: one message per pair, zone, side and type per UTC day, resetting at 00:00 UTC.
+# The day is part of the claim name and filters the trigger log; this span only cleans the keys up.
 MTF_TRIGGER_CLAIM_SEC = 24 * 3600
 _MTF_TRIGGER_NAMES = {mtf_sr.BREAKOUT: "BREAKOUT", mtf_sr.RETEST: "RETEST", mtf_sr.BOUNCE: "BOUNCE"}
 
-def _mtf_trigger_claim(mode: str, side: str, zid: str) -> str:
-    return f"mtfsr:trigger:{mode}:{side}:{zid}"
+def _mtf_trigger_day(candle_ts: int) -> int:
+    """UTC day of the message: a 15m candle is reported when it closes, so the one closing at
+    00:00 UTC already counts for the new day."""
+    return (candle_ts + mtf_sr.BAR_SEC) // 86400
+
+def _mtf_trigger_claim(mode: str, side: str, zid: str, day: int) -> str:
+    return f"mtfsr:trigger:{mode}:{side}:{zid}:{day}"
 
 def _mtf_trigger_text(pair: str, x: mtf_sr.Hit, close: float) -> str:
     buy = x.side == mtf_sr.BUY
@@ -3903,8 +3907,8 @@ async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
                                logger_pair: logging.Logger) -> int:
     """Queue this candle's zone triggers for one pair. A side needs its Common Relaxed gate on the
     same candle. Silent while a Recorded trade is open on the pair, and for a direction whose
-    target was already hit today. One message per pair, zone, side and type per
-    MTF_TRIGGER_CLAIM_SEC (1 day). Never raises."""
+    target was already hit today. One message per pair, zone, side and type per UTC day.
+    Never raises."""
     if not cfg.ENABLE_MTF_SR_ZONE_TRIGGERS or cfg.DRY_RUN_MODE or not sdb or sdb.degraded:
         return 0
     try:
@@ -3936,8 +3940,9 @@ async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
             return 0
         done = {s: await _mtf_target_done(sdb, pair, s, ts) for s in {x.side for x in hits}}
         log_key = f"{MTF_TRIGGER_LOG_FIELD}:{pair}"
+        day = _mtf_trigger_day(ts)
         log = [v for v in mtf_sr.parse_trigger_log(await sdb.get_metadata(log_key))
-               if v[5] >= ts - MTF_TRIGGER_CLAIM_SEC]
+               if _mtf_trigger_day(v[5]) == day]
         queued = 0
         for x in hits:
             if done[x.side]:
@@ -3945,7 +3950,7 @@ async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
             renamed = False
             for old in mtf_sr.renamed_zids(log, x):
                 # the old name is taken = that message went out; free = it never did
-                name = _mtf_trigger_claim(x.mode, x.side, old)
+                name = _mtf_trigger_claim(x.mode, x.side, old, day)
                 claim = await sdb.claim_recent_alert(
                     pair, name, ts, window_sec=MTF_TRIGGER_CLAIM_SEC)
                 if claim is True:
@@ -3954,7 +3959,7 @@ async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
                     renamed = True
             if renamed:
                 continue
-            name = _mtf_trigger_claim(x.mode, x.side, x.zid)
+            name = _mtf_trigger_claim(x.mode, x.side, x.zid, day)
             if await sdb.claim_recent_alert(
                     pair, name, ts, window_sec=MTF_TRIGGER_CLAIM_SEC) is not True:
                 continue
