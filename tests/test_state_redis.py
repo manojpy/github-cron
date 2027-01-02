@@ -1,20 +1,12 @@
 from __future__ import annotations
-
-import asyncio
 import json
-import sys
-import time
-import types
 import redis_audit as ra
+import asyncio
+import redis_audit
 import state
 from alerts import ALERT_KEYS
-from alert_registry import (
-    REGISTRY,
-    BUY_ALERT_KEYS,
-    SELL_ALERT_KEYS,
-    alert_family_of,
-    registry_problems,
-)
+from threshold_engine import alert_family_of
+import time
 from archive_reader import load_archived_outcomes
 from outcome_storage import OUTCOME_SCHEMA_VERSION
 
@@ -272,6 +264,7 @@ def test_render_includes_heal_section_and_empty_case():
 
 
 def test_cli_heal_end_to_end(monkeypatch, capsys):
+    import sys, types
     fake = _HealRedis({"metadata:config_override": 3 * DAY, "metadata:dynamic_weights": 2 * DAY})
     fake.ping = lambda: True
     fake.scan_iter = lambda match="*", count=500: iter(list(fake.ttls))
@@ -288,6 +281,7 @@ def test_cli_heal_end_to_end(monkeypatch, capsys):
 
 
 def test_cli_without_heal_flag_writes_nothing(monkeypatch):
+    import sys, types
     fake = _HealRedis({"metadata:config_override": 3 * DAY})
     fake.ping = lambda: True
     fake.scan_iter = lambda match="*", count=500: iter(list(fake.ttls))
@@ -375,6 +369,7 @@ def test_render_includes_leak_heal_section():
     assert "nothing to heal" in ra.render(rep) and "DRY RUN" in ra.render(rep)
 
 def test_cli_heal_ttl_leaks_end_to_end(monkeypatch, capsys):
+    import sys, types
     fake = _HealRedis({
         "brain_threshold_history:BCHUSD": -1,
         "pair_state:BTCUSD": -1,          # not allow-listed → must stay -1
@@ -420,12 +415,15 @@ class _Store:
         class _R:
             async def set(_s, key, value, ex=None):
                 self.calls.append((key, ex))
-        orig = state._rc
-        state._rc = lambda _r: _R()
+
+        import state as _state
+        orig = _state._rc
+        _state._rc = lambda _r: _R()
         try:
             return await op()
         finally:
-            state._rc = orig
+            _state._rc = orig
+
     _redis = object()
 
 
@@ -449,9 +447,19 @@ def test_explicit_ttl_wins():
 
 
 def test_durable_sets_match_audit():
-    assert set(state.DURABLE_METADATA_KEYS) == set(ra.DURABLE_METADATA)
+    assert set(state.DURABLE_METADATA_KEYS) == set(redis_audit.DURABLE_METADATA)
+
 
 def test_alert_registry_is_self_consistent():
+    from alert_registry import (
+        REGISTRY,
+        ALERT_KEYS,
+        BUY_ALERT_KEYS,
+        SELL_ALERT_KEYS,
+        alert_family_of,
+        registry_problems,
+    )
+
     assert REGISTRY
     assert not registry_problems()
 
@@ -468,6 +476,8 @@ def test_alert_registry_is_self_consistent():
         assert alert_family_of(key) == spec.family
 
 def test_unknown_alert_key_does_not_inherit_family():
+    from alert_registry import alert_family_of
+
     assert alert_family_of("vwap_future") == "Other"
     assert alert_family_of("ppo_unknown") == "Other"
     assert alert_family_of("rsi_unknown") == "Other"
