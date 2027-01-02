@@ -2368,7 +2368,7 @@ def test_mtf_sr_zone_width_touch_weighted_merge_includes_cross_role():
     params = mtf_sr.Params()
     zones = []
     add = lambda level, res, tf="1H", conf=100: mtf_sr._upsert(
-        zones, mtf_sr.Pivot(conf, conf, tf, res, level, 4.0), 0, True, params)
+        zones, mtf_sr.Pivot(conf, conf, tf, res, level, 4.0), 0, params)
     add(100.0, True)
     assert (zones[0].bot, zones[0].top) == (99.0, 101.0)         # +/- 0.25 x ATR
     add(106.0, True, "4H")                                       # 6.0 = 1.5 x ATR: still merges
@@ -2884,16 +2884,16 @@ def test_merge_math_weighted_mid_width_reset_and_tag():
     params = mtf_sr.Params()
     zones: List[mtf_sr.Zone] = []
     p1 = mtf_sr.Pivot(conf_ts=1000, origin_ts=0, tf=mtf_sr.TF_15M, res=True, level=100.0, atr=2.0)
-    mtf_sr._upsert(zones, p1, 5, True, params)
+    mtf_sr._upsert(zones, p1, 5, params)
     z = zones[0]
     assert (z.top, z.bot, z.touches, z.last_touch) == (100.5, 99.5, 1, 5)
     p2 = mtf_sr.Pivot(conf_ts=2000, origin_ts=0, tf=mtf_sr.TF_1H, res=True, level=101.0, atr=4.0)
-    mtf_sr._upsert(zones, p2, 9, True, params)
+    mtf_sr._upsert(zones, p2, 9, params)
     # newMid = (100*1 + 101)/2 = 100.5, half-width reset to 4*0.25 = 1.0
     assert (z.top, z.bot, z.touches, z.last_touch) == (101.5, 99.5, 2, 9)
     assert z.tag == "15m+1H"
     p3 = mtf_sr.Pivot(conf_ts=3000, origin_ts=0, tf=mtf_sr.TF_1H, res=True, level=102.0, atr=2.0)
-    mtf_sr._upsert(zones, p3, 12, True, params)
+    mtf_sr._upsert(zones, p3, 12, params)
     # newMid = (100.5*2 + 102)/3 = 101.0; tag not duplicated
     assert (z.top, z.bot, z.touches) == (101.5, 100.5, 3)
     assert z.tag == "15m+1H"
@@ -2901,8 +2901,8 @@ def test_merge_math_weighted_mid_width_reset_and_tag():
 def test_cross_role_merge_matches_pine():
     params = mtf_sr.Params()
     zones: List[mtf_sr.Zone] = []
-    mtf_sr._upsert(zones, mtf_sr.Pivot(1000, 0, mtf_sr.TF_15M, True, 100.0, 2.0), 0, True, params)
-    mtf_sr._upsert(zones, mtf_sr.Pivot(2000, 0, mtf_sr.TF_15M, False, 100.5, 2.0), 1, True, params)
+    mtf_sr._upsert(zones, mtf_sr.Pivot(1000, 0, mtf_sr.TF_15M, True, 100.0, 2.0), 0, params)
+    mtf_sr._upsert(zones, mtf_sr.Pivot(2000, 0, mtf_sr.TF_15M, False, 100.5, 2.0), 1, params)
     pine: List[dict] = []
     pine_upsert(pine, 100.0, 2.0, True, "15m", 0, params, same_role=False)
     pine_upsert(pine, 100.5, 2.0, False, "15m", 1, params, same_role=False)
@@ -2917,7 +2917,7 @@ def test_zone_cap_evicts_oldest_first():
     zones: List[mtf_sr.Zone] = []
     for i in range(10):
         mtf_sr._upsert(zones, mtf_sr.Pivot(i * 1000, i, mtf_sr.TF_15M, True, 100.0 + i * 50, 1.0),
-                       i, True, params)
+                       i, params)
     assert len(zones) == 8
     assert zones[0].born_ts == 2000             # the two oldest were shifted out
 
@@ -2946,19 +2946,45 @@ def test_touch_cooldown_and_flip_rules():
     assert z.touches == sim.zones[0]["touches"]
 
 
-def test_pre_window_seeding_is_the_documented_bootstrap():
+def test_pivots_already_known_on_the_first_candle_are_never_used():
     h, l, c, ts = make_walk(n=120, seed=9)
     params = mtf_sr.Params(timeframes=(mtf_sr.TF_1H,))
-    old = mtf_sr.Pivot(conf_ts=int(ts[0]) - 7200, origin_ts=int(ts[0]) - 86400,
-                       tf=mtf_sr.TF_1H, res=True, level=float(c[0]) + 0.05, atr=1.0)
-    before, after = mtf_sr.replay([old], h, l, c, ts, 0, params)
-    assert len(before) == 1 and not before[0].seeded   # seeded before candle 0, role undecided
-    assert len(after) == 1 and not after[0].seeded
-    # first close outside the band decides the role
-    lvl, half = old.level, old.atr * params.width_atr
-    k = next(i for i in range(len(c)) if c[i] > lvl + half or c[i] < lvl - half)
-    _, after = mtf_sr.replay([old], h, l, c, ts, k, params)
-    assert after[0].seeded and after[0].res == bool(c[k] < lvl - half)
+
+    def pivot(conf_ts):
+        return mtf_sr.Pivot(conf_ts=conf_ts, origin_ts=conf_ts - 28800, tf=mtf_sr.TF_1H,
+                            res=True, level=float(c[0]) + 0.05, atr=1.0)
+
+    # visible (one 15m candle after confirmation) before or on the first chart candle
+    for conf_ts in (int(ts[0]) - 7200, int(ts[0])):
+        assert mtf_sr.replay([pivot(conf_ts)], h, l, c, ts, 50, params)[1] == []
+    assert len(mtf_sr.replay([pivot(int(ts[0]) + 900)], h, l, c, ts, 50, params)[1]) == 1
+
+
+def test_mtf_sr_longer_chart_adds_zones_and_keeps_the_bot_index():
+    h, l, c, ts = make_walk(n=600, seed=9)
+    o = np.r_[c[0], c[:-1]]
+    older = (o[:450], h[:450], l[:450], c[:450], ts[:450])          # overlaps the live candles
+    recent = (o[400:], h[400:], l[400:], c[400:], ts[400:])
+    bars, off = mtf_sr.chart_window(older, recent, 500)
+    assert off == 300 and np.array_equal(bars[4], ts[100:])
+    assert mtf_sr.chart_window(None, recent, 500)[1] == 0
+    assert mtf_sr.chart_window(older, recent, 100)[1] == 0
+
+    params = mtf_sr.Params(timeframes=(mtf_sr.TF_15M,))
+    piv = mtf_sr.pivots(bars[1], bars[2], bars[3], bars[4], mtf_sr.TF_15M, params)
+    i = len(bars[4]) - 1
+    _, zones = mtf_sr.replay(piv, bars[1], bars[2], bars[3], bars[4], i, params)
+    moved = mtf_sr.rebase(zones, off)
+    for z, y in zip(zones, moved):
+        assert [g[0] for g in y.geometry] == [g[0] - off for g in z.geometry]
+        assert mtf_sr._geometry_at(y, i - off) == mtf_sr._geometry_at(z, i)
+
+
+def test_mtf_sr_htf_history_covers_the_chart():
+    assert mtf_sr.htf_limit(mtf_sr.TF_1H, 5000) == 1500
+    assert mtf_sr.htf_limit(mtf_sr.TF_4H, 5000) == 1000
+    assert mtf_sr.htf_limit(mtf_sr.TF_1H, 20000) == 5250
+    assert mtf_sr.htf_limit(mtf_sr.TF_4H, 20000) == 1500
 
 
 def test_drawn_selection_matches_pine():
