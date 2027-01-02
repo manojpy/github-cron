@@ -562,8 +562,9 @@ def _mtf_apply(context: Dict[str, Any], state: MtfState, raw: Optional[str], dat
     marks = None if raw is None else mtf_sr.parse_marks(raw)
     before, _, atr15 = state
     hits = mtf_sr.events(
-        data_15m.close, data_15m.high, data_15m.low, data_15m.ts, atr15, i, before,
+        data_15m.open, data_15m.close, data_15m.high, data_15m.low, data_15m.ts, atr15, i, before,
         mtf_sr_params(), buy=buy, sell=sell, marks=marks)
+
     _mtf_set_hits(context, [h for h in hits if _mtf_mode_on(h.mode)])
     context["mtf_sr_marks"] = marks
     context["mtf_sr_rearm_dist"] = float(cfg.MTF_SR_BOUNCE_REARM_ATR) * float(atr15[i])

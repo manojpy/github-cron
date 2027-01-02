@@ -28,7 +28,7 @@ Candle colour, shape and trend filters are applied by the caller.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -71,7 +71,6 @@ class Pivot:
     level: float
     atr: float                    # ATR of its timeframe on the confirming candle
 
-
 @dataclass
 class Zone:
     zid: str
@@ -84,6 +83,10 @@ class Zone:
     tags: Tuple[str, ...] = ()
     last_touch: int = 0           # 15m bar index
     seeded: bool = True           # False until a pre-window zone has had its role set
+    geometry: List[Tuple[int, float, float, Tuple[str, ...]]] = field(
+        default_factory=list
+    )                             # (effective 15m bar, top, bot, timeframe tags)
+
 
     @property
     def mid(self) -> float:
@@ -193,12 +196,52 @@ def pivots_from_json(raw: str, tf: str) -> List[Pivot]:
         out.append(v)
     return out
 
+def _record_geometry(z: Zone, bar: int) -> None:
+    """Record the zone geometry effective from this 15m bar.
+
+    Multiple pivots can merge into the same zone on one 15m bar. In that case,
+    retain only the final geometry for that bar.
+    """
+    snapshot = (
+        int(bar),
+        float(z.top),
+        float(z.bot),
+        tuple(z.tags),
+    )
+    if z.geometry and z.geometry[-1][0] == int(bar):
+        z.geometry[-1] = snapshot
+    else:
+        z.geometry.append(snapshot)
+
+def _geometry_at(z: Zone, bar: int) -> Optional[Tuple[float, float, Tuple[str, ...]]]:
+    """The zone boundaries and timeframe tags effective on `bar`.
+
+    None when the zone did not exist yet on `bar`: as in the script, a zone can
+    only be touched, flipped or broken once its pivot has arrived, so candles
+    before the first recorded geometry must not be judged on the zone's bounds.
+    A zone with no history at all (test fixtures) reports its current bounds.
+    """
+    if not z.geometry:
+        return float(z.top), float(z.bot), tuple(z.tags)
+    lo, hi = 0, len(z.geometry)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if z.geometry[mid][0] <= bar:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == 0:
+        return None
+    _, top, bot, tags = z.geometry[lo - 1]
+    return top, bot, tags
+
 def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params) -> None:
     """Pine f_upsertZone: merge into the FIRST zone within the incoming pivot's ATR
     tolerance, regardless of role; the zone keeps its current support/resistance role.
     A new zone is born at the pivot's chart-visibility time (see _visible_ts), so event scans
     never read candles from before the zone existed."""
     half = v.atr * params.width_atr
+
     for z in zones:
         if abs(v.level - z.mid) <= v.atr * params.merge_atr:
             mid = (z.mid * z.touches + v.level) / (z.touches + 1)
@@ -207,11 +250,13 @@ def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params)
             z.last_touch = bar
             if v.tf not in z.tags:
                 z.tags += (v.tf,)
+            _record_geometry(z, bar)
             return
-
+    
     zid = f"{v.tf}:{v.origin_ts}:{'R' if v.res else 'S'}"
-    zones.append(Zone(zid, v.level + half, v.level - half, v.res, _visible_ts(v),
-                      tags=(v.tf,), last_touch=bar, seeded=seeded))
+    z = Zone(zid, v.level + half, v.level - half, v.res, _visible_ts(v), tags=(v.tf,), last_touch=bar, seeded=seeded)
+    _record_geometry(z, bar)
+    zones.append(z)
     cap = params.per_side * 8
     if len(zones) > cap:
         del zones[:len(zones) - cap]
@@ -246,7 +291,7 @@ def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np
         p += 1
     for k in range(i + 1):
         if k == i:
-            before = [replace(z) for z in zones]
+            before = [replace(z, geometry=list(z.geometry)) for z in zones]
         close_ts = tt[k] + BAR_SEC
         while p < n and _visible_ts(order[p]) <= close_ts:
             _upsert(zones, order[p], k, True, params)
@@ -294,61 +339,141 @@ def _two_candles_ok(z: Zone, params: Params) -> bool:
     allowed = {TF_15M: False, TF_1H: not params.one_candle_1h, TF_4H: not params.one_candle_4h}
     return all(allowed.get(t, False) for t in z.tags)
 
-
-def _broke(c: np.ndarray, k: int, z: Zone, buy: bool, params: Params) -> bool:
-    """Did candle k break through the whole zone in this direction?"""
+def _broke(o: np.ndarray, c: np.ndarray, k: int, z: Zone, buy: bool, params: Params) -> bool:
+    """Did candle k break through the whole zone in this direction?
+    Historical boundaries are used for each candle in a two-candle breakout
+    sequence. A candle from before the zone existed (no geometry yet) vetoes
+    the break: as in the script, a zone cannot be broken before its pivot
+    arrived.
+    """
     if k < 1:
         return False
-    now, prev = float(c[k]), float(c[k - 1])
-    if buy:
-        if not now > z.top:
-            return False
-        if prev <= z.bot:
-            return True
-        return bool(_two_candles_ok(z, params) and prev <= z.top and k >= 2 and c[k - 2] <= z.bot)
-    if not now < z.bot:
-        return False
-    if prev >= z.top:
-        return True
-    return bool(_two_candles_ok(z, params) and prev >= z.bot and k >= 2 and c[k - 2] >= z.top)
 
+    # Geometry effective on the breakout candle. None = zone not born yet.
+    geom_now = _geometry_at(z, k)
+    if geom_now is None:
+        return False
+    top_now, bot_now, tags_now = geom_now
+    now = float(c[k])
+    prev = float(c[k - 1])
+
+    if buy:
+        if not now > top_now:
+            return False
+
+        # One-candle path, judged on this bar's effective geometry.
+        if prev <= bot_now:
+            return True
+
+        if not _two_candles_ok(replace(z, tags=tags_now), params) or k < 2:
+            return False
+
+        # Geometry effective on the first and intermediate candles.
+        geom_first = _geometry_at(z, k - 2)
+        geom_middle = _geometry_at(z, k - 1)
+        if geom_first is None or geom_middle is None:
+            return False
+        _, bot_first, _ = geom_first
+        top_middle, bot_middle, _ = geom_middle
+        first_close = float(c[k - 2])
+        middle_open = float(o[k - 1])
+        middle_close = float(c[k - 1])
+        current_open = float(o[k])
+
+        return bool(
+            first_close <= bot_first
+            and middle_open < bot_middle
+            and bot_middle < middle_close <= top_middle
+            and bot_now < current_open <= top_now
+        )
+
+    if not now < bot_now:
+        return False
+
+    # One-candle path, judged on this bar's effective geometry.
+    if prev >= top_now:
+        return True
+
+    if not _two_candles_ok(replace(z, tags=tags_now), params) or k < 2:
+        return False
+
+    # Geometry effective on the first and intermediate candles.
+    geom_first = _geometry_at(z, k - 2)
+    geom_middle = _geometry_at(z, k - 1)
+    if geom_first is None or geom_middle is None:
+        return False
+    top_first, _, _ = geom_first
+    top_middle, bot_middle, _ = geom_middle
+    first_close = float(c[k - 2])
+    middle_open = float(o[k - 1])
+    middle_close = float(c[k - 1])
+    current_open = float(o[k])
+
+    return bool(
+        first_close >= top_first
+        and middle_open > top_middle
+        and bot_middle <= middle_close < top_middle
+        and bot_now <= current_open < top_now
+    )
 
 def _first_index(ts: np.ndarray, born_ts: int) -> int:
     """First 15m candle that closed at or after the zone was born."""
     return int(np.searchsorted(ts, born_ts - BAR_SEC))
 
-
-def _live_break(c: np.ndarray, ts: np.ndarray, start: int, end: int, z: Zone,
+def _live_break(o: np.ndarray, c: np.ndarray, ts: np.ndarray, start: int, end: int, z: Zone,
                 params: Params) -> Tuple[Optional[str], int]:
-    """(side, candle) of the break still in force after candles start..end-1, else (None, -1). A
-    close back beyond the far edge ends it."""
+    """Return the break still in force after candles start..end-1.
+
+    Each historical candle is evaluated against the zone geometry that
+    was effective at that candle, not the zone's latest boundaries.
+    """
     side: Optional[str] = None
     at = -1
-    for k in range(max(start, 1), end):
-        if side != BUY and _broke(c, k, z, True, params):
-            side, at = BUY, k
-        elif side != SELL and _broke(c, k, z, False, params):
-            side, at = SELL, k
-        elif (side == BUY and c[k] < z.bot) or (side == SELL and c[k] > z.top):
-            side, at = None, -1
-    return side, at
 
+    for k in range(max(start, 1), end):
+        geom = _geometry_at(z, k)
+        if geom is None:
+            continue                      # zone did not exist on this candle
+
+        top, bot, _ = geom
+        if side != BUY and _broke(o, c, k, z, True, params):
+            side, at = BUY, k
+        elif side != SELL and _broke(o, c, k, z, False, params):
+            side, at = SELL, k
+        elif (side == BUY and c[k] < bot) or (side == SELL and c[k] > top):
+            side, at = None, -1
+
+    return side, at
 
 def _armed(c: np.ndarray, atr15: np.ndarray, ts: np.ndarray, i: int, start: int, z: Zone,
            buy: bool, alert_ts: int, params: Params) -> bool:
     """True when nothing blocks a bounce: no earlier alert or violation, or a clear close away
-    from the zone since the latest of them."""
-    seg = c[start:i]
-    bad: Any = np.flatnonzero(seg < z.bot if buy else seg > z.top)
-    ref = max(int(ts[start + int(bad[-1])]) if bad.size else 0, alert_ts)
+    from the zone since the latest of them.
+
+    Every close is judged against the boundaries the zone held on that candle
+    (the script's zone list as of that bar), not the zone's latest bounds.
+    Candles from before the zone existed cannot count either way.
+    """
+    bad_ts = 0
+    for k in range(start, i):
+        geom = _geometry_at(z, k)
+        if geom is None:
+            continue
+        top_k, bot_k, _ = geom
+        if (c[k] < bot_k) if buy else (c[k] > top_k):
+            bad_ts = int(ts[k])
+    ref = max(bad_ts, alert_ts)
     if not ref:
         return True
-    for k in range(int(np.searchsorted(ts[:i], ref, side="right")), i):
+    for k in range(max(start, int(np.searchsorted(ts[:i], ref, side="right"))), i):
+        geom = _geometry_at(z, k)
+        if geom is None:
+            continue
+        top_k, bot_k, _ = geom
         dist = params.rearm_atr * float(atr15[k])
-        if (c[k] > z.top + dist) if buy else (c[k] < z.bot - dist):
+        if (c[k] > top_k + dist) if buy else (c[k] < bot_k - dist):
             return True
     return False
-
 
 # Sent alerts per zone and side: {"<zid>|<side>": [alert_candle_ts, retested_break_ts, bot, top]}
 Marks = Dict[str, List[float]]
@@ -361,8 +486,8 @@ def _history(marks: Marks, z: Zone, side: str) -> List[List[float]]:
     return [v for k, v in marks.items()
             if k == own or (k.endswith(f"|{side}") and v[2] <= z.top and v[3] >= z.bot)]
 
-
-def events(c: np.ndarray, h: np.ndarray, l: np.ndarray, ts: np.ndarray, atr15: np.ndarray, i: int,
+def events(o: np.ndarray, c: np.ndarray, h: np.ndarray, l: np.ndarray,
+           ts: np.ndarray, atr15: np.ndarray, i: int,
            before: List[Zone], params: Params, *, buy: bool, sell: bool,
            marks: Optional[Marks]) -> List[Hit]:
     """Events on closed 15m candle `i`. `marks` None = state unreadable: breakouts only."""
@@ -375,7 +500,7 @@ def events(c: np.ndarray, h: np.ndarray, l: np.ndarray, ts: np.ndarray, atr15: n
     # and the per-side display cap therefore do not gate events.
     for z in before:
         start = _first_index(ts[:i], z.born_ts)
-        live_side, live_at = _live_break(c, ts, start, i, z, params)
+        live_side, live_at = _live_break(o, c, ts, start, i, z, params)
         for side, want in ((BUY, buy), (SELL, sell)):
             if not want:
                 continue
@@ -387,7 +512,7 @@ def events(c: np.ndarray, h: np.ndarray, l: np.ndarray, ts: np.ndarray, atr15: n
 
             # Breakout: the zone is still on the far side of the move.
             if z.res == is_buy:
-                if live_side != side and _broke(c, i, z, is_buy, params):
+                if live_side != side and _broke(o, c, i, z, is_buy, params):
                     out.append(hit(BREAKOUT))
                 continue
             touched = float(l[i]) <= z.top if is_buy else float(h[i]) >= z.bot
@@ -453,7 +578,7 @@ def trigger_hits(o: np.ndarray, c: np.ndarray, h: np.ndarray, l: np.ndarray, ts:
     for z in before:
         if not any(tf in HTF_RESOLUTION for tf in z.tags) or not z.bot <= now <= z.top:
             continue
-        live_side, live_at = _live_break(c, ts, _first_index(ts[:i], z.born_ts), i, z, params)
+        live_side, live_at = _live_break(o, c, ts, _first_index(ts[:i], z.born_ts), i, z, params)
         for side, want, strong in ((BUY, buy, strong_buy), (SELL, sell, strong_sell)):
             if not want:
                 continue
