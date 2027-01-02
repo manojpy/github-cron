@@ -1,22 +1,26 @@
 from __future__ import annotations
-from bot_config import cfg, json_dumps, json_loads
+
 import asyncio
+import json
+import logging
 import random
 import re
 import time
-import brain_enhanced as be
-from archive_reader import _parse_jsonl_row
-from brain_audit import HealthStatus, get_audit
-from outcome_storage import OUTCOME_SCHEMA_VERSION
-import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import cleanup_outcomes as co
+
 import alerts
+import brain_enhanced as be
+import cleanup_outcomes as co
+import macd_unified
 import outcome_storage
-from brain_enhanced import BrainEngineV2, PLAN_HISTORY_KEY
-import logging
 import threshold_engine as engine
+from archive_reader import _parse_jsonl_row
+from bot_config import cfg, json_dumps, json_loads
+from brain_audit import HealthStatus, get_audit
+from brain_enhanced import BrainEngineV2, PLAN_HISTORY_KEY
+from outcome_storage import OUTCOME_SCHEMA_VERSION
+
 
 # ======================================================================
 # from test_brain_report_v2.py
@@ -242,8 +246,6 @@ def _engine__brain_report_v2(monkeypatch, sent):
     return eng, Q()
 
 def test_report_is_archived_as_markdown_and_still_sent(monkeypatch):
-    import logging
-    import outcome_storage
     saved, sent = [], []
     monkeypatch.setattr(outcome_storage, "save_report", lambda md: saved.append(md) or "reports/x.md")
     eng, q = _engine__brain_report_v2(monkeypatch, sent)
@@ -262,8 +264,6 @@ def test_report_is_archived_as_markdown_and_still_sent(monkeypatch):
     )
 
 def test_archive_failure_is_not_fatal_and_sends_once(monkeypatch):
-    import logging
-    import outcome_storage
     sent = []
 
     def boom(md):
@@ -283,7 +283,6 @@ def test_archive_failure_is_not_fatal_and_sends_once(monkeypatch):
     assert "END OF BRAIN REPORT" in _plain(sent_full[-1:])
 
 def test_generate_report_falls_back_to_base_report(monkeypatch):
-    import logging
     sent, called = [], []
     eng, q = _engine__brain_report_v2(monkeypatch, sent)
     monkeypatch.setattr(be, "build_brain_report_sections",
@@ -448,8 +447,6 @@ def test_jsonl_round_trip_filters_signal_only_rows(tmp_path, monkeypatch):
 
 
 def test_redis_key_inventory_counts_prefixes_and_no_ttl():
-    import macd_unified
-
     class Pipe:
         def __init__(self):
             self.keys = []
@@ -802,8 +799,6 @@ def test_regime_unknown_without_adx():
 
 
 def test_reasoning_chain_shows_strategy_state():
-    import brain_enhanced as be
-    from bot_config import cfg
     F = {
         "n": 120, "wr": 0.5, "net_ev": 0.1, "days": 30, "conf": "MODERATE",
         "gate_ok": False, "rows": [], "sessions": [],
@@ -819,10 +814,6 @@ def test_reasoning_chain_shows_strategy_state():
 # Redis pre-loads that overlap the candle fetch
 # ======================================================================
 def test_preloads_overlap_collect_reraise_and_fall_back_inline():
-    import asyncio
-    import time
-    import macd_unified
-
     async def scenario():
         P = macd_unified._Preloads()
         ran = []

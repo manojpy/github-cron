@@ -1,7 +1,13 @@
 from __future__ import annotations
+
 import importlib
 import pathlib
+
 import pytest
+
+from brain_engine import BrainEngine
+from brain_enhanced import BrainEngineV2
+
 
 """Smoke test: every production module in src/ must import cleanly.
 
@@ -20,9 +26,6 @@ MODULE_NAMES = sorted(
 )
 
 def test_brain_engine_is_single_public_entry_point():
-    from brain_engine import BrainEngine
-    from brain_enhanced import BrainEngineV2
-
     assert BrainEngine is BrainEngineV2
 
 @pytest.mark.parametrize("module_name", MODULE_NAMES)

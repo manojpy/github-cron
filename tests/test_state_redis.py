@@ -1,14 +1,25 @@
 from __future__ import annotations
-import json
-import redis_audit as ra
+
 import asyncio
+import json
+import sys
+import time
+import types
+
 import redis_audit
 import state
+from alert_registry import (
+    ALERT_KEYS as REGISTRY_ALERT_KEYS,
+    BUY_ALERT_KEYS,
+    REGISTRY,
+    SELL_ALERT_KEYS,
+    alert_family_of,
+    registry_problems,
+)
 from alerts import ALERT_KEYS
-from threshold_engine import alert_family_of
-import time
 from archive_reader import load_archived_outcomes
 from outcome_storage import OUTCOME_SCHEMA_VERSION
+
 
 # ======================================================================
 # from test_redis_audit.py
@@ -77,13 +88,13 @@ class _Redis:
 
 
 def test_classification_longest_prefix_and_orphans():
-    assert ra.classify_key("brain_cusum_watermark:ppo")[0] == "brain_cusum_watermark"
-    assert ra.classify_key("brain_cusum:ppo")[0] == "brain_cusum"
-    assert ra.classify_key("alert_stats:x")[0] == "alert_stats"
-    assert ra.classify_key("alert:BTC:k")[0] == "alert_dedup"
-    assert ra.classify_key("outcome_log_stream") == ("outcome_log_stream", "no_ttl_ok")
-    assert ra.classify_key("some_old_thing:1") == ("unknown", "any")
-    assert ra.metadata_name("metadata:daily_cache:BTCUSD") == "daily_cache"
+    assert redis_audit.classify_key("brain_cusum_watermark:ppo")[0] == "brain_cusum_watermark"
+    assert redis_audit.classify_key("brain_cusum:ppo")[0] == "brain_cusum"
+    assert redis_audit.classify_key("alert_stats:x")[0] == "alert_stats"
+    assert redis_audit.classify_key("alert:BTC:k")[0] == "alert_dedup"
+    assert redis_audit.classify_key("outcome_log_stream") == ("outcome_log_stream", "no_ttl_ok")
+    assert redis_audit.classify_key("some_old_thing:1") == ("unknown", "any")
+    assert redis_audit.metadata_name("metadata:daily_cache:BTCUSD") == "daily_cache"
 
 
 def _rec(key, ttl, t="string"):
@@ -100,7 +111,7 @@ def test_findings_orphan_leak_and_durable():
         _rec("metadata:daily_cache:BTCUSD", 2 * DAY),
         _rec("gone", -2),                                  # expired mid-scan: ignored
     ]
-    rep = ra.summarize(recs, {"outcome_log_stream": 10})
+    rep = redis_audit.summarize(recs, {"outcome_log_stream": 10})
     assert rep["scanned"] == 6
     kinds = {(f["kind"], f["family"]) for f in rep["findings"]}
     assert ("NO_TTL_LEAK", "pair_state") in kinds
@@ -114,37 +125,37 @@ def test_findings_orphan_leak_and_durable():
 
 
 def test_clean_database_has_no_findings():
-    rep = ra.summarize([_rec("pair_state:BTCUSD", DAY), _rec("metadata:dynamic_weights", 30 * DAY)])
+    rep = redis_audit.summarize([_rec("pair_state:BTCUSD", DAY), _rec("metadata:dynamic_weights", 30 * DAY)])
     assert rep["findings"] == []
 
 
 def test_collect_is_read_only_and_samples_bytes():
     r = _Redis({"pair_state:A": DAY, "pair_state:B": DAY, "metadata:x": -1})
-    recs, streams, truncated = ra.collect(r, sample_bytes=1)
+    recs, streams, truncated = redis_audit.collect(r, sample_bytes=1)
     assert not truncated and len(recs) == 3
     assert set(r.calls) <= {"scan", "type", "ttl", "memory", "xlen"}   # no writes, ever
-    rep = ra.summarize(recs, streams)
+    rep = redis_audit.summarize(recs, streams)
     assert rep["families"]["pair_state"]["bytes_est"] == 200            # 1 sampled x 2 keys
     assert streams == {"outcome_log_stream": 42, "shadow_log_stream": 42}
 
 
 def test_collect_survives_missing_memory_usage_and_caps_keys():
     r = _Redis({f"pair_state:{i}": DAY for i in range(10)}, no_memory=True)
-    recs, _, truncated = ra.collect(r, max_keys=4)
+    recs, _, truncated = redis_audit.collect(r, max_keys=4)
     assert truncated and len(recs) == 4
-    assert ra.summarize(recs)["families"]["pair_state"]["bytes_est"] is None
+    assert redis_audit.summarize(recs)["families"]["pair_state"]["bytes_est"] is None
 
 
 def test_render_and_json_roundtrip():
-    rep = ra.summarize([_rec("pair_state:X", -1)])
-    text = ra.render(rep)
+    rep = redis_audit.summarize([_rec("pair_state:X", -1)])
+    text = redis_audit.render(rep)
     assert "NO_TTL_LEAK" in text and "pair_state" in text
     assert json.loads(json.dumps(rep))["findings"][0]["kind"] == "NO_TTL_LEAK"
 
 
 def test_cli_needs_url(monkeypatch, capsys):
     monkeypatch.delenv("REDIS_URL", raising=False)
-    assert ra.main([]) == 2
+    assert redis_audit.main([]) == 2
     assert "REDIS_URL" in capsys.readouterr().err
 
 
@@ -190,14 +201,14 @@ class _HealPipe:
         return [b"string" if op == "type" else self.c.ttl(k) for op, k in self.ops]
 
 
-TARGET = ra.HEAL_TARGET_TTL_SEC
+TARGET = redis_audit.HEAL_TARGET_TTL_SEC
 
 
 def test_heal_set_excludes_long_lived_keys_and_matches_durable():
-    assert ra.HEAL_METADATA <= ra.DURABLE_METADATA
-    assert "dynamic_weights" not in ra.HEAL_METADATA
-    assert "brain_apply_snapshots" not in ra.HEAL_METADATA
-    assert "config_override" in ra.HEAL_METADATA
+    assert redis_audit.HEAL_METADATA <= redis_audit.DURABLE_METADATA
+    assert "dynamic_weights" not in redis_audit.HEAL_METADATA
+    assert "brain_apply_snapshots" not in redis_audit.HEAL_METADATA
+    assert "config_override" in redis_audit.HEAL_METADATA
 
 
 def test_plan_only_raises_short_finite_ttls_on_exact_keys():
@@ -211,15 +222,15 @@ def test_plan_only_raises_short_finite_ttls_on_exact_keys():
         _rec("metadata:config_override:extra", 2 * DAY),           # not the exact key
         _rec("pair_state:BTCUSD", 2 * DAY),                        # other family
     ]
-    plan = ra.plan_durable_ttl_heal(recs)
+    plan = redis_audit.plan_durable_ttl_heal(recs)
     assert [p["key"] for p in plan] == ["metadata:config_override"]
     assert plan[0]["ttl_before"] == 3 * DAY and plan[0]["target"] == TARGET
 
 
 def test_apply_raises_and_verifies_after():
     r = _HealRedis({"metadata:config_override": 3 * DAY})
-    plan = ra.plan_durable_ttl_heal(ra.collect_heal_candidates(r))
-    out = ra.apply_durable_ttl_heal(r, plan)
+    plan = redis_audit.plan_durable_ttl_heal(redis_audit.collect_heal_candidates(r))
+    out = redis_audit.apply_durable_ttl_heal(r, plan)
     row = out["keys"][0]
     assert row["status"] == "raised" and row["ttl_after"] == TARGET
     assert r.ttls["metadata:config_override"] == TARGET
@@ -227,8 +238,8 @@ def test_apply_raises_and_verifies_after():
 
 def test_dry_run_writes_nothing():
     r = _HealRedis({"metadata:config_override": 3 * DAY})
-    plan = ra.plan_durable_ttl_heal(ra.collect_heal_candidates(r))
-    out = ra.apply_durable_ttl_heal(r, plan, dry_run=True)
+    plan = redis_audit.plan_durable_ttl_heal(redis_audit.collect_heal_candidates(r))
+    out = redis_audit.apply_durable_ttl_heal(r, plan, dry_run=True)
     assert out["keys"][0]["status"] == "would_raise" and "ttl_after" not in out["keys"][0]
     assert r.expired == [] and r.ttls["metadata:config_override"] == 3 * DAY
 
@@ -236,7 +247,7 @@ def test_dry_run_writes_nothing():
 def test_heal_never_shortens_a_concurrent_longer_write():
     # the bot rewrote the key with a 365d TTL between our read and our EXPIRE
     r = _HealRedis({"metadata:config_override": 365 * DAY})
-    out = ra.apply_durable_ttl_heal(r, [{"key": "metadata:config_override", "ttl_before": 3 * DAY, "target": TARGET}])
+    out = redis_audit.apply_durable_ttl_heal(r, [{"key": "metadata:config_override", "ttl_before": 3 * DAY, "target": TARGET}])
     assert out["keys"][0]["status"] == "skipped"
     assert r.ttls["metadata:config_override"] == 365 * DAY
 
@@ -247,24 +258,23 @@ def test_heal_fallback_without_gt_still_never_shortens():
         {"key": "metadata:config_override", "ttl_before": 3 * DAY, "target": TARGET},
         {"key": "metadata:brain_alert_key_history", "ttl_before": 3 * DAY, "target": TARGET},
     ]
-    out = ra.apply_durable_ttl_heal(r, plan)
+    out = redis_audit.apply_durable_ttl_heal(r, plan)
     status = {x["key"]: x["status"] for x in out["keys"]}
     assert status == {"metadata:config_override": "skipped", "metadata:brain_alert_key_history": "raised"}
     assert r.ttls["metadata:config_override"] == 365 * DAY
 
 
 def test_render_includes_heal_section_and_empty_case():
-    rep = ra.summarize([_rec("pair_state:X", DAY)])
+    rep = redis_audit.summarize([_rec("pair_state:X", DAY)])
     rep["heal"] = {"target_days": 90.0, "dry_run": False, "keys": [
         {"key": "metadata:config_override", "ttl_before": 3 * DAY, "target": TARGET, "ttl_after": TARGET, "status": "raised"}]}
-    text = ra.render(rep)
+    text = redis_audit.render(rep)
     assert "Durable-TTL heal" in text and "3.0d → 90.0d [raised]" in text
     rep["heal"] = {"target_days": 90.0, "dry_run": True, "keys": []}
-    assert "nothing to heal" in ra.render(rep) and "DRY RUN" in ra.render(rep)
+    assert "nothing to heal" in redis_audit.render(rep) and "DRY RUN" in redis_audit.render(rep)
 
 
 def test_cli_heal_end_to_end(monkeypatch, capsys):
-    import sys, types
     fake = _HealRedis({"metadata:config_override": 3 * DAY, "metadata:dynamic_weights": 2 * DAY})
     fake.ping = lambda: True
     fake.scan_iter = lambda match="*", count=500: iter(list(fake.ttls))
@@ -273,7 +283,7 @@ def test_cli_heal_end_to_end(monkeypatch, capsys):
     fake.xlen = lambda s: 0
     mod = types.SimpleNamespace(from_url=lambda *a, **k: fake)
     monkeypatch.setitem(sys.modules, "redis", mod)
-    assert ra.main(["--url", "redis://x", "--heal-durable-ttl"]) == 0
+    assert redis_audit.main(["--url", "redis://x", "--heal-durable-ttl"]) == 0
     out = capsys.readouterr().out
     assert "metadata:config_override" in out and "[raised]" in out
     assert fake.ttls["metadata:config_override"] == TARGET
@@ -281,7 +291,6 @@ def test_cli_heal_end_to_end(monkeypatch, capsys):
 
 
 def test_cli_without_heal_flag_writes_nothing(monkeypatch):
-    import sys, types
     fake = _HealRedis({"metadata:config_override": 3 * DAY})
     fake.ping = lambda: True
     fake.scan_iter = lambda match="*", count=500: iter(list(fake.ttls))
@@ -289,7 +298,7 @@ def test_cli_without_heal_flag_writes_nothing(monkeypatch):
     fake.memory_usage = lambda k: 10
     fake.xlen = lambda s: 0
     monkeypatch.setitem(sys.modules, "redis", types.SimpleNamespace(from_url=lambda *a, **k: fake))
-    assert ra.main(["--url", "redis://x"]) == 0
+    assert redis_audit.main(["--url", "redis://x"]) == 0
     assert fake.expired == [] and fake.ttls["metadata:config_override"] == 3 * DAY
 
 # ── one-off TTL-leak heal ───────────────────────────────────────────────────
@@ -306,23 +315,23 @@ def test_plan_ttl_leak_heal_only_allowlisted_families():
         _rec("legacy_blob", -1),                      # orphan
         _rec("brain_threshold_history:XAUTUSD", 5 * DAY),  # already has TTL
     ]
-    plan = ra.plan_ttl_leak_heal(recs)
+    plan = redis_audit.plan_ttl_leak_heal(recs)
     assert [p["key"] for p in plan] == [
         "brain_threshold_history:BCHUSD",
         "brain_threshold_history:LABUSD",
     ]
-    assert all(p["target"] == ra.LEAK_HEAL_TTL_SEC for p in plan)
+    assert all(p["target"] == redis_audit.LEAK_HEAL_TTL_SEC for p in plan)
     assert all(p["family"] == "brain_threshold_history" for p in plan)
 
 
 def test_set_ttl_only_if_missing_respects_nx():
     r = _HealRedis({"brain_threshold_history:BCHUSD": -1})
-    assert ra._set_ttl_only_if_missing(r, "brain_threshold_history:BCHUSD", ra.LEAK_HEAL_TTL_SEC)
-    assert r.ttls["brain_threshold_history:BCHUSD"] == ra.LEAK_HEAL_TTL_SEC
+    assert redis_audit._set_ttl_only_if_missing(r, "brain_threshold_history:BCHUSD", redis_audit.LEAK_HEAL_TTL_SEC)
+    assert r.ttls["brain_threshold_history:BCHUSD"] == redis_audit.LEAK_HEAL_TTL_SEC
 
     # Already has a TTL → must not change it
     r2 = _HealRedis({"brain_threshold_history:BCHUSD": 5 * DAY})
-    assert not ra._set_ttl_only_if_missing(r2, "brain_threshold_history:BCHUSD", ra.LEAK_HEAL_TTL_SEC)
+    assert not redis_audit._set_ttl_only_if_missing(r2, "brain_threshold_history:BCHUSD", redis_audit.LEAK_HEAL_TTL_SEC)
     assert r2.ttls["brain_threshold_history:BCHUSD"] == 5 * DAY
 
 
@@ -331,23 +340,23 @@ def test_apply_ttl_leak_heal_sets_and_dry_run():
         "brain_threshold_history:BCHUSD": -1,
         "brain_threshold_history:LABUSD": -1,
     })
-    plan = ra.plan_ttl_leak_heal([
+    plan = redis_audit.plan_ttl_leak_heal([
         _rec("brain_threshold_history:BCHUSD", -1),
         _rec("brain_threshold_history:LABUSD", -1),
     ])
-    out = ra.apply_ttl_leak_heal(r, plan)
+    out = redis_audit.apply_ttl_leak_heal(r, plan)
     assert all(row["status"] == "set" for row in out["keys"])
-    assert r.ttls["brain_threshold_history:BCHUSD"] == ra.LEAK_HEAL_TTL_SEC
-    assert r.ttls["brain_threshold_history:LABUSD"] == ra.LEAK_HEAL_TTL_SEC
+    assert r.ttls["brain_threshold_history:BCHUSD"] == redis_audit.LEAK_HEAL_TTL_SEC
+    assert r.ttls["brain_threshold_history:LABUSD"] == redis_audit.LEAK_HEAL_TTL_SEC
 
     r2 = _HealRedis({"brain_threshold_history:BCHUSD": -1})
-    out2 = ra.apply_ttl_leak_heal(r2, plan[:1], dry_run=True)
+    out2 = redis_audit.apply_ttl_leak_heal(r2, plan[:1], dry_run=True)
     assert out2["keys"][0]["status"] == "would_set"
     assert r2.expired == [] and r2.ttls["brain_threshold_history:BCHUSD"] == -1
 
 
 def test_render_includes_leak_heal_section():
-    rep = ra.summarize([_rec("brain_threshold_history:BCHUSD", -1)])
+    rep = redis_audit.summarize([_rec("brain_threshold_history:BCHUSD", -1)])
     rep["leak_heal"] = {
         "target_days": 30.0,
         "dry_run": False,
@@ -355,21 +364,20 @@ def test_render_includes_leak_heal_section():
             "key": "brain_threshold_history:BCHUSD",
             "family": "brain_threshold_history",
             "ttl_before": -1,
-            "target": ra.LEAK_HEAL_TTL_SEC,
-            "ttl_after": ra.LEAK_HEAL_TTL_SEC,
+            "target": redis_audit.LEAK_HEAL_TTL_SEC,
+            "ttl_after": redis_audit.LEAK_HEAL_TTL_SEC,
             "status": "set",
         }],
     }
-    text = ra.render(rep)
+    text = redis_audit.render(rep)
     assert "TTL-leak heal → 30d" in text
     assert "brain_threshold_history:BCHUSD" in text
     assert "[set]" in text
 
     rep["leak_heal"] = {"target_days": 30.0, "dry_run": True, "keys": []}
-    assert "nothing to heal" in ra.render(rep) and "DRY RUN" in ra.render(rep)
+    assert "nothing to heal" in redis_audit.render(rep) and "DRY RUN" in redis_audit.render(rep)
 
 def test_cli_heal_ttl_leaks_end_to_end(monkeypatch, capsys):
-    import sys, types
     fake = _HealRedis({
         "brain_threshold_history:BCHUSD": -1,
         "pair_state:BTCUSD": -1,          # not allow-listed → must stay -1
@@ -381,10 +389,10 @@ def test_cli_heal_ttl_leaks_end_to_end(monkeypatch, capsys):
     fake.xlen = lambda s: 0
     mod = types.SimpleNamespace(from_url=lambda *a, **k: fake)
     monkeypatch.setitem(sys.modules, "redis", mod)
-    assert ra.main(["--url", "redis://x", "--heal-ttl-leaks"]) == 0
+    assert redis_audit.main(["--url", "redis://x", "--heal-ttl-leaks"]) == 0
     out = capsys.readouterr().out
     assert "brain_threshold_history:BCHUSD" in out and "[set]" in out
-    assert fake.ttls["brain_threshold_history:BCHUSD"] == ra.LEAK_HEAL_TTL_SEC
+    assert fake.ttls["brain_threshold_history:BCHUSD"] == redis_audit.LEAK_HEAL_TTL_SEC
     assert fake.ttls["pair_state:BTCUSD"] == -1          # untouched
 
 
@@ -416,13 +424,12 @@ class _Store:
             async def set(_s, key, value, ex=None):
                 self.calls.append((key, ex))
 
-        import state as _state
-        orig = _state._rc
-        _state._rc = lambda _r: _R()
+        orig = state._rc
+        state._rc = lambda _r: _R()
         try:
             return await op()
         finally:
-            _state._rc = orig
+            state._rc = orig
 
     _redis = object()
 
@@ -451,19 +458,10 @@ def test_durable_sets_match_audit():
 
 
 def test_alert_registry_is_self_consistent():
-    from alert_registry import (
-        REGISTRY,
-        ALERT_KEYS,
-        BUY_ALERT_KEYS,
-        SELL_ALERT_KEYS,
-        alert_family_of,
-        registry_problems,
-    )
-
     assert REGISTRY
     assert not registry_problems()
 
-    assert set(ALERT_KEYS) == set(REGISTRY)
+    assert set(REGISTRY_ALERT_KEYS) == set(REGISTRY)
 
     assert not (BUY_ALERT_KEYS & SELL_ALERT_KEYS)
 
@@ -476,8 +474,6 @@ def test_alert_registry_is_self_consistent():
         assert alert_family_of(key) == spec.family
 
 def test_unknown_alert_key_does_not_inherit_family():
-    from alert_registry import alert_family_of
-
     assert alert_family_of("vwap_future") == "Other"
     assert alert_family_of("ppo_unknown") == "Other"
     assert alert_family_of("rsi_unknown") == "Other"
@@ -534,14 +530,14 @@ def test_counters_reconcile_including_unparseable(tmp_path):
 
 def test_new_key_families_are_audited_and_need_a_ttl():
     # co-key credit hashes and candidate-only rows are expiring families, not orphans
-    assert ra.classify_key("alert_stats_co:BTCUSD:vwap_buy") == ("alert_stats_co", "ttl_required")
-    assert ra.classify_key("candidate_events:XAUTUSD") == ("candidate_events", "ttl_required")
-    assert ra.classify_key("candidate_resolved:XAUTUSD") == ("candidate_resolved", "ttl_required")
-    assert ra.classify_key("cohort_pool:large_cap:vwap_buy") == ("cohort_pool", "ttl_required")
-    assert ra.classify_key("alert_stats:BTCUSD:vwap_buy")[0] == "alert_stats"        # longest prefix still wins
-    rep = ra.summarize([_rec("candidate_events:XAUTUSD", -1), _rec("alert_stats_co:BTCUSD:k", DAY)])
+    assert redis_audit.classify_key("alert_stats_co:BTCUSD:vwap_buy") == ("alert_stats_co", "ttl_required")
+    assert redis_audit.classify_key("candidate_events:XAUTUSD") == ("candidate_events", "ttl_required")
+    assert redis_audit.classify_key("candidate_resolved:XAUTUSD") == ("candidate_resolved", "ttl_required")
+    assert redis_audit.classify_key("cohort_pool:large_cap:vwap_buy") == ("cohort_pool", "ttl_required")
+    assert redis_audit.classify_key("alert_stats:BTCUSD:vwap_buy")[0] == "alert_stats"        # longest prefix still wins
+    rep = redis_audit.summarize([_rec("candidate_events:XAUTUSD", -1), _rec("alert_stats_co:BTCUSD:k", DAY)])
     assert {(f["kind"], f["family"]) for f in rep["findings"]} == {("NO_TTL_LEAK", "candidate_events")}
-    rep = ra.summarize([_rec("candidate_resolved:XAUTUSD", -1), _rec("candidate_resolved:ETHUSD", 30 * DAY)])
+    rep = redis_audit.summarize([_rec("candidate_resolved:XAUTUSD", -1), _rec("candidate_resolved:ETHUSD", 30 * DAY)])
     assert {(f["kind"], f["family"]) for f in rep["findings"]} == {("NO_TTL_LEAK", "candidate_resolved")}
-    rep = ra.summarize([_rec("cohort_pool:low_cap:vwap_buy", -1), _rec("cohort_pool:low_cap:ppo_sell", 74 * DAY)])
+    rep = redis_audit.summarize([_rec("cohort_pool:low_cap:vwap_buy", -1), _rec("cohort_pool:low_cap:ppo_sell", 74 * DAY)])
     assert {(f["kind"], f["family"]) for f in rep["findings"]} == {("NO_TTL_LEAK", "cohort_pool")}

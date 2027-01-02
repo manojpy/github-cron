@@ -1,16 +1,44 @@
 from __future__ import annotations
-import threshold_engine as engine
-import random
+
 import asyncio
-import brain as brain_mod
-import pytest
-import alert_advisor as adv
-import time
-from threshold_engine import build_calibration_curves, calibration_gate_decision
-from types import SimpleNamespace
-import state as state_mod
 import json
+import logging
+import math
+import random
+import time
 from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import alert_advisor as adv
+import alerts as alerts_mod
+import brain as brain_mod
+import brain_enhanced as be
+import brain_report
+import outcome_storage as osmod
+import state as state_mod
+import threshold_engine as engine
+import threshold_models as tm
+import threshold_validation as tv
+from archive_reader import _parse_jsonl_row
+from bot_config import cfg, json_dumps, json_loads
+from brain_helpers import baseline_proof_ok
+from brain_recommend_full import drift_scope_allows_reenable
+from brain_report import _skipped_signal_lines
+from outcome_storage import OUTCOME_SCHEMA_VERSION, append_outcome_batch
+from plan_replay import BLOCK_SEC
+from threshold_engine import build_calibration_curves, calibration_gate_decision
+from threshold_models import online_challenger_step, online_model_for_serving
+from threshold_quality import skipped_signal_study
+from threshold_validation import CUSUMDetector
+
+try:
+    from sklearn.isotonic import IsotonicRegression
+except ImportError:
+    IsotonicRegression = None
+
 
 # ======================================================================
 # from test_trade_quality_evidence.py
@@ -471,7 +499,6 @@ def test_calibration_persistence_roundtrip():
     helpers brain.py and macd_unified.py actually call — rather than stdlib
     json, so this test keeps matching production if the curve schema ever
     grows a NumPy/datetime field instead of silently drifting from it."""
-    from bot_config import json_dumps, json_loads
 
     rows = [_row__calibration_roundtrip("test_buy", 70.0 + (i % 5), i < 10) for i in range(20)]
     built = build_calibration_curves(rows, bucket_pct=20.0, min_sample=5)
@@ -613,9 +640,7 @@ def _outcome(conf, win, ts):
 
 
 def test_cursor_flow_no_double_count(monkeypatch):
-    import brain
-    from bot_config import cfg, json_loads
-    monkeypatch.setattr(brain, "_rc", lambda r: r)
+    monkeypatch.setattr(brain_mod, "_rc", lambda r: r)
     monkeypatch.setattr(cfg, "ENABLE_CALIBRATION_GATE", True, raising=False)
 
     r = _FakeRedis()
@@ -624,30 +649,29 @@ def test_cursor_flow_no_double_count(monkeypatch):
     for i in range(120):
         r.add("outcome_log_stream", _outcome(rnd.uniform(50, 90), rnd.random() < 0.55, now - 100000 + i))
 
-    eng = brain.BaseBrainEngine.__new__(brain.BaseBrainEngine) if hasattr(brain, "BaseBrainEngine") else None
-    cls = [c for n, c in vars(brain).items() if isinstance(c, type) and hasattr(c, "maybe_refresh_calibration")][0]
+    eng = brain_mod.BaseBrainEngine.__new__(brain_mod.BaseBrainEngine) if hasattr(brain_mod, "BaseBrainEngine") else None
+    cls = [c for n, c in vars(brain_mod).items() if isinstance(c, type) and hasattr(c, "maybe_refresh_calibration")][0]
     eng = cls.__new__(cls)
     eng.sdb = _FakeSDB(r)
     eng._calib_cache = None
     eng._calib_cache_ts = 0.0
-    import logging
     log = logging.getLogger("t")
 
     async def scenario():
         await eng.maybe_refresh_calibration(log)                       # full rebuild
-        first = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        first = json_loads(r.kv[brain_mod.CALIBRATION_CURVES_KEY])
         n0 = first["curves"]["ppo_cross_buy"]["n"]
         assert "stream_cursors" in first
 
         for i in range(15):                                            # 15 new outcomes
             r.add("outcome_log_stream", _outcome(rnd.uniform(50, 90), rnd.random() < 0.55, now + i))
         await eng.maybe_refresh_calibration(log)                       # fold
-        second = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        second = json_loads(r.kv[brain_mod.CALIBRATION_CURVES_KEY])
         assert second["curves"]["ppo_cross_buy"]["n"] == n0 + 15
         assert second["built_at"] == first["built_at"]
 
         await eng.maybe_refresh_calibration(log)                       # nothing new
-        third = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        third = json_loads(r.kv[brain_mod.CALIBRATION_CURVES_KEY])
         assert third["curves"]["ppo_cross_buy"]["n"] == n0 + 15        # idempotent
 
     asyncio.run(scenario())
@@ -740,9 +764,6 @@ def test_direct_write_allowed_when_not_enforced(monkeypatch):
 
 def test_alert_pending_resolve_jsonl_brain_quality(tmp_path, monkeypatch):
     """Smoke: resolved outcome → JSONL → trade_quality / calibration / ablation."""
-    from outcome_storage import append_outcome_batch, OUTCOME_SCHEMA_VERSION
-    import threshold_engine as engine
-    import outcome_storage as osmod
 
     # append_outcome_batch writes under the private module global _OUTCOME_DIR
     # (set at import from cfg). Point it at tmp_path and create subdirs.
@@ -916,7 +937,6 @@ def test_playbook_age_and_loader(monkeypatch):
 
 
 def test_baseline_proof_gates_the_live_ml_model(monkeypatch):
-    from brain_helpers import baseline_proof_ok
     cfg_ = brain_mod.cfg
     monkeypatch.setattr(cfg_, "ML_BASELINE_PROOF_MAX_AGE_HOURS", 72.0, raising=False)
     monkeypatch.setattr(cfg_, "ML_REQUIRE_BASELINE_PROOF", True, raising=False)
@@ -977,7 +997,6 @@ def test_walk_forward_needs_enough_rows_and_valid_folds(monkeypatch):
 
 
 def test_walk_forward_purges_train_and_embargoes_test(monkeypatch):
-    import threshold_validation as tv
     _sc_cfg(monkeypatch)
     rows = _sc_book()
     ordered = sorted(rows, key=lambda r: r["entry_ts"])
@@ -1028,7 +1047,6 @@ class _AuditOK:
 
 def _gate(monkeypatch, rows=None, oos=0.90, ev=(0.95, 0.20), **kw):
     """Run the gate with the OOS and EV layers pinned, so each test isolates one layer."""
-    import brain_enhanced as be
     _sc_cfg(monkeypatch)
     monkeypatch.setattr(be, "get_audit", lambda: _AuditOK())
     monkeypatch.setattr(engine, "rolling_walk_forward",
@@ -1040,7 +1058,6 @@ def _gate(monkeypatch, rows=None, oos=0.90, ev=(0.95, 0.20), **kw):
 
 
 def test_action_gate_all_layers_pass_on_a_profitable_stable_book(monkeypatch):
-    import brain_enhanced as be
     _sc_cfg(monkeypatch)
     monkeypatch.setattr(be, "get_audit", lambda: _AuditOK())
     g = be.BrainEngineV2._action_gate_check(_sc_book(), active_drift_keys=[])   # real OOS + EV, nothing pinned
@@ -1082,7 +1099,6 @@ def test_action_gate_stability_prefers_the_persisted_alarm_set(monkeypatch):
 def test_action_gate_execution_needs_nonzero_costs(monkeypatch):
     assert _gate(monkeypatch)["execution"] is True
     monkeypatch.setattr(brain_mod.cfg, "BRAIN_FEE_PCT", 0.0, raising=False)
-    import brain_enhanced as be
     g = be.BrainEngineV2._action_gate_check(_sc_book(n=150))
     assert g["execution"] is False and g["actionable"] is False
 
@@ -1102,7 +1118,6 @@ def test_action_gate_risk_trips_on_recent_streak_and_fails_closed_on_error(monke
             raise RuntimeError("redis down")
 
     monkeypatch.setattr(engine, "KillSwitch", _Boom)
-    import brain_enhanced as be
     g = be.BrainEngineV2._action_gate_check(_sc_book(n=150))
     assert g["risk"] is False and "fail-closed" in g["risk_reason"] and g["actionable"] is False
 
@@ -1117,7 +1132,6 @@ def _shadow(n_a, n_b, win_a, win_b, move_a=2.0, move_b=2.0):
 
 
 def test_shadow_weight_check_vetoes_worse_weights_and_passes_thin_or_equal(monkeypatch):
-    import brain_enhanced as be
     _sc_cfg(monkeypatch)
     check = be.BrainEngineV2._shadow_weight_check
     cur, new = {"a": 20.0, "b": 1.0}, {"a": 1.0, "b": 20.0}      # current keeps the 'a' rows, proposal keeps 'b'
@@ -1133,7 +1147,6 @@ def test_shadow_weight_check_vetoes_worse_weights_and_passes_thin_or_equal(monke
 
 # ── CUSUMDetector ─────────────────────────────────────────────────────
 def test_cusum_detects_edge_decay_and_round_trips_its_state():
-    from threshold_validation import CUSUMDetector
     det = CUSUMDetector(target_wr=0.40, drift_delta=0.15, threshold=8.0)
     fired = [det.update(False) for _ in range(30)]
     assert fired.index(True) == 24 and not any(fired[:24])        # 25th straight loss: 25 x 0.325 = 8.125 > 8
@@ -1249,7 +1262,6 @@ def _orow(ts, win):
 
 
 def test_online_challenger_requires_a_valid_champion():
-    from threshold_models import online_challenger_step
     out = online_challenger_step(None, None, [_orow(5000, True)], 100000)
     assert out == {"state": None, "summary": {"status": "no_champion"}}
     out = online_challenger_step(None, {"valid": False, "beta": [0.0] * 7, "feature_names": ["vote:a"]},
@@ -1258,7 +1270,6 @@ def test_online_challenger_requires_a_valid_champion():
 
 
 def test_online_challenger_only_learns_from_resolved_trades_and_never_twice():
-    from threshold_models import online_challenger_step
     now, lag = 100000, 14400                                      # cutoff 85600
     rows = [_orow(500, True),                                     # before the champion was trained: ignored
             _orow(85600, True), _orow(85601, True)]               # exactly at the cutoff: used; 1s later: too fresh
@@ -1272,8 +1283,6 @@ def test_online_challenger_only_learns_from_resolved_trades_and_never_twice():
 
 
 def test_online_challenger_verdict_needs_min_eval_and_a_clear_gap():
-    from threshold_models import online_challenger_step
-    from plan_replay import BLOCK_SEC
     now = 10 ** 7
 
     def rows(n, f):
@@ -1293,7 +1302,6 @@ def test_online_challenger_verdict_needs_min_eval_and_a_clear_gap():
 
 
 def test_online_challenger_drift_cap_restart_and_retrained_champion():
-    from threshold_models import online_challenger_step
     now = 10 ** 6
     rows = [_orow(5000 + i * 900, True) for i in range(40)]
     big = online_challenger_step(None, _champ(beta=[-2.0] + [0.0] * 6), rows, now, max_drift=1e-6)["summary"]
@@ -1310,7 +1318,6 @@ def test_online_challenger_drift_cap_restart_and_retrained_champion():
 
 
 def test_online_model_is_served_only_after_promotion():
-    from threshold_models import online_challenger_step, online_model_for_serving
     out = online_challenger_step(None, _champ(), [_orow(5000 + i * 900, i % 3 == 0) for i in range(30)], 10 ** 6)
     st = out["state"]
     assert online_model_for_serving(st) is None and online_model_for_serving(None) is None
@@ -1325,7 +1332,6 @@ def test_online_model_is_served_only_after_promotion():
 # ======================================================================
 def _beta_sf(a, b, t, n=40000):
     """P(p >= t) for Beta(a, b), by Simpson integration of the density (independent of the code under test)."""
-    import math
     lg = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
 
     def f(x):
@@ -1361,22 +1367,21 @@ def test_curve_pooled_wr_reads_the_whole_key_not_one_bucket():
 
 
 def test_action_gate_lists_failed_layers_and_per_key_scope_for_reenables(monkeypatch):
-    from brain_recommend_full import drift_scope_allows_reenable as ok
     assert _gate(monkeypatch)["failed_layers"] == []
     assert _gate(monkeypatch, active_drift_keys=["a"])["failed_layers"] == ["stability"]
     assert _gate(monkeypatch, oos=0.5, active_drift_keys=["a"])["failed_layers"] == ["oos_prediction", "stability"]
     gate = {"failed_layers": ["stability"]}
     rec = {"pending_action": "enable", "alert": "vwap_buy"}
-    assert ok(rec, gate, ["other_key"], False, "per_key") is True            # drift elsewhere only
-    assert ok(rec, gate, ["vwap_buy"], False, "per_key") is False            # its own alarm still blocks
-    assert ok(rec, gate, ["other_key"], False, "global") is False            # old behaviour
-    assert ok(rec, {"failed_layers": ["stability", "risk"]}, [], False, "per_key") is False   # another layer failed
-    assert ok(rec, {"failed_layers": ["oos_prediction"]}, [], False, "per_key") is False
-    assert ok(rec, gate, ["other_key"], True, "per_key") is False            # CUSUM state unreadable: stay closed
-    assert ok(dict(rec, pending_action="disable"), gate, [], False, "per_key") is False
-    assert ok({"alert": "vwap_buy"}, gate, [], False, "per_key") is False         # no pending action at all
-    assert ok(rec, dict(gate, disabled=True), [], False, "per_key") is False
-    assert ok(rec, gate, None, False, "per_key") is True
+    assert drift_scope_allows_reenable(rec, gate, ["other_key"], False, "per_key") is True            # drift elsewhere only
+    assert drift_scope_allows_reenable(rec, gate, ["vwap_buy"], False, "per_key") is False            # its own alarm still blocks
+    assert drift_scope_allows_reenable(rec, gate, ["other_key"], False, "global") is False            # old behaviour
+    assert drift_scope_allows_reenable(rec, {"failed_layers": ["stability", "risk"]}, [], False, "per_key") is False   # another layer failed
+    assert drift_scope_allows_reenable(rec, {"failed_layers": ["oos_prediction"]}, [], False, "per_key") is False
+    assert drift_scope_allows_reenable(rec, gate, ["other_key"], True, "per_key") is False            # CUSUM state unreadable: stay closed
+    assert drift_scope_allows_reenable(dict(rec, pending_action="disable"), gate, [], False, "per_key") is False
+    assert drift_scope_allows_reenable({"alert": "vwap_buy"}, gate, [], False, "per_key") is False         # no pending action at all
+    assert drift_scope_allows_reenable(rec, dict(gate, disabled=True), [], False, "per_key") is False
+    assert drift_scope_allows_reenable(rec, gate, None, False, "per_key") is True
 
 
 def _sig(win, reason=None, rej=None):
@@ -1389,7 +1394,6 @@ def _sig(win, reason=None, rej=None):
 
 
 def test_skipped_signal_study_precision_opportunity_loss_and_followable_gap(monkeypatch):
-    from threshold_quality import skipped_signal_study
     _sc_cfg(monkeypatch)                                          # 1% stop, RR 2, 0.18% costs: +1.82 / -1.18
     real = [_sig(True)] * 3 + [_sig(False)] * 7
     shadow = [_sig(True, rej="hypothesis_veto")] * 2 + [_sig(False, rej="hypothesis_veto")] * 8
@@ -1411,8 +1415,6 @@ def test_skipped_signal_study_precision_opportunity_loss_and_followable_gap(monk
 
 
 def test_skipped_signal_report_lines_flag_thin_samples_and_stay_quiet_without_data(monkeypatch):
-    from brain_report import _skipped_signal_lines
-    from threshold_quality import skipped_signal_study
     _sc_cfg(monkeypatch)
     assert _skipped_signal_lines(None) == [] and _skipped_signal_lines({"valid": False}) == []
     real = [_sig(True)] * 30 + [_sig(False)] * 30
@@ -1428,7 +1430,6 @@ def test_skipped_signal_report_lines_flag_thin_samples_and_stay_quiet_without_da
 
 
 def test_win_rate_filter_verdict_leans_on_the_alert_keys_overall_rate(monkeypatch):
-    import alerts as alerts_mod
     for k, v in dict(WIN_RATE_PRIOR_STRENGTH=10.0, WIN_RATE_PRIOR_MIN_POOLED_N=50,
                      WIN_RATE_FILTER_MIN_PROB=0.20).items():
         monkeypatch.setattr(brain_mod.cfg, k, v, raising=False)
@@ -1681,8 +1682,7 @@ def test_population_fold_routes_rows_to_the_right_population_only():
 
 # ── batch 2 wiring: refresh / fold / cache against a fake Redis ──────────
 def _calib_engine(r):
-    import brain
-    cls = [c for n, c in vars(brain).items() if isinstance(c, type) and hasattr(c, "maybe_refresh_calibration")][0]
+    cls = [c for n, c in vars(brain_mod).items() if isinstance(c, type) and hasattr(c, "maybe_refresh_calibration")][0]
     eng = cls.__new__(cls)
     eng.sdb = _FakeSDB(r)
     eng._calib_cache = None
@@ -1697,9 +1697,7 @@ def _shadow_outcome(conf, win, ts, rejection=""):
 
 
 def test_refresh_builds_separate_populations_and_fold_routes_by_stream(monkeypatch):
-    import brain, logging
-    from bot_config import cfg, json_loads
-    monkeypatch.setattr(brain, "_rc", lambda r: r)
+    monkeypatch.setattr(brain_mod, "_rc", lambda r: r)
     monkeypatch.setattr(cfg, "ENABLE_CALIBRATION_GATE", True, raising=False)
     r, rnd, now = _FakeRedis(), random.Random(21), int(time.time())
     for i in range(120):
@@ -1710,7 +1708,7 @@ def test_refresh_builds_separate_populations_and_fold_routes_by_stream(monkeypat
 
     async def scenario():
         await eng.maybe_refresh_calibration(log)
-        first = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        first = json_loads(r.kv[brain_mod.CALIBRATION_CURVES_KEY])
         assert first["schema_version"] == 2 and first["population"] == "live"
         assert first["curves"]["ppo_cross_buy"]["n"] == 120                       # recorded rows only
         assert first["shadow"]["curves"]["ppo_cross_buy"]["n"] == 200
@@ -1724,12 +1722,12 @@ def test_refresh_builds_separate_populations_and_fold_routes_by_stream(monkeypat
             r.add("shadow_log_stream", _shadow_outcome(rnd.uniform(50, 90), rnd.random() < 0.80, now + i))
         r.add("shadow_log_stream", _shadow_outcome(70.0, True, now + 99, rejection="calibration_gate"))
         await eng.maybe_refresh_calibration(log)
-        second = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        second = json_loads(r.kv[brain_mod.CALIBRATION_CURVES_KEY])
         assert second["curves"]["ppo_cross_buy"]["n"] == 130                      # +10 live, shadow rows never counted
         assert second["shadow"]["curves"]["ppo_cross_buy"]["n"] == 225           # +25, the gate rejection excluded
         assert second["built_at"] == first["built_at"]
         await eng.maybe_refresh_calibration(log)                                  # idempotent
-        third = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
+        third = json_loads(r.kv[brain_mod.CALIBRATION_CURVES_KEY])
         assert third["curves"]["ppo_cross_buy"]["n"] == 130
         assert third["shadow"]["curves"]["ppo_cross_buy"]["n"] == 225
 
@@ -1737,9 +1735,7 @@ def test_refresh_builds_separate_populations_and_fold_routes_by_stream(monkeypat
 
 
 def test_legacy_schema1_payload_is_rebuilt_not_folded_and_gate_fails_open(monkeypatch):
-    import brain, logging
-    from bot_config import cfg, json_dumps, json_loads
-    monkeypatch.setattr(brain, "_rc", lambda r: r)
+    monkeypatch.setattr(brain_mod, "_rc", lambda r: r)
     monkeypatch.setattr(cfg, "ENABLE_CALIBRATION_GATE", True, raising=False)
     r, rnd, now = _FakeRedis(), random.Random(22), int(time.time())
     for i in range(120):
@@ -1747,7 +1743,7 @@ def test_legacy_schema1_payload_is_rebuilt_not_folded_and_gate_fails_open(monkey
     legacy = engine.build_calibration_curves(_rows__calibration_online_and_ablation(120, 1), bucket_pct=20, min_sample=15)
     legacy.pop("population")                                                       # what a schema-1 blob looks like
     legacy["stream_cursors"] = {"real": "1001-0", "shadow": "0-0"}
-    r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(legacy)                        # fresh (built_at = now)
+    r.kv[brain_mod.CALIBRATION_CURVES_KEY] = json_dumps(legacy)                        # fresh (built_at = now)
     assert engine.extract_live_gate_curves(legacy) == ({}, "legacy_payload_unlabelled")
     eng, log = _calib_engine(r), logging.getLogger("t")
 
@@ -1757,7 +1753,7 @@ def test_legacy_schema1_payload_is_rebuilt_not_folded_and_gate_fails_open(monkey
         assert new["schema_version"] == 2 and new["population"] == "live"          # rebuilt even though it was "fresh"
         assert new["migrated_from"]["population"] == "legacy_live_plus_shadow_merged"
         assert new["curves"]["ppo_cross_buy"]["n"] == 120
-        assert json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])["schema_version"] == 2
+        assert json_loads(r.kv[brain_mod.CALIBRATION_CURVES_KEY])["schema_version"] == 2
         # the fold itself refuses a legacy payload outright
         before = json_dumps(legacy)
         await eng._fold_new_outcomes_into_calibration(legacy, log)
@@ -1840,9 +1836,7 @@ def _seed(r, n, now, base=0):
 
 
 def _setup(monkeypatch, r, shallow=False, ledger=None):
-    import brain, logging
-    from bot_config import cfg
-    monkeypatch.setattr(brain, "_rc", lambda x: x)
+    monkeypatch.setattr(brain_mod, "_rc", lambda x: x)
     monkeypatch.setattr(cfg, "ENABLE_CALIBRATION_GATE", True, raising=False)
     monkeypatch.setattr(cfg, "BRAIN_ARCHIVE_SHALLOW", shallow, raising=False)
     eng = _calib_engine(r)
@@ -1850,11 +1844,10 @@ def _setup(monkeypatch, r, shallow=False, ledger=None):
         async def _rows():
             return list(ledger[0]), list(ledger[1])
         eng._get_rows = _rows
-    return brain, eng, logging.getLogger("t")
+    return brain_mod, eng, logging.getLogger("t")
 
 
 def test_backlog_beyond_fold_cap_is_lag_not_loss(monkeypatch):
-    from bot_config import cfg, json_loads
     monkeypatch.setattr(cfg, "CALIBRATION_INCREMENTAL_MAX_ROWS", 80, raising=False)
     r, now = _FakeRedis(), int(time.time())
     r.has_xinfo = True
@@ -1874,7 +1867,6 @@ def test_backlog_beyond_fold_cap_is_lag_not_loss(monkeypatch):
 
 
 def test_trimmed_stream_triggers_ledger_recovery_without_duplicates(monkeypatch):
-    from bot_config import json_loads
     r, now = _FakeRedis(), int(time.time())
     r.has_xinfo = True
     _seed(r, 100, now)
@@ -1911,7 +1903,6 @@ def test_trimmed_stream_triggers_ledger_recovery_without_duplicates(monkeypatch)
 
 
 def test_gap_without_ledger_is_flagged_and_never_silent(monkeypatch):
-    from bot_config import json_loads
     r, now = _FakeRedis(), int(time.time())
     r.has_xinfo = True
     _seed(r, 100, now)
@@ -1945,7 +1936,6 @@ def test_gap_without_ledger_is_flagged_and_never_silent(monkeypatch):
 
 
 def test_possible_gap_detected_on_server_without_xinfo(monkeypatch):
-    from bot_config import json_loads
     r, now = _FakeRedis(), int(time.time())                                               # has_xinfo False -> XRANGE fallback
     _seed(r, 100, now)
     brain, eng, log = _setup(monkeypatch, r, shallow=True)
@@ -1963,7 +1953,6 @@ def test_possible_gap_detected_on_server_without_xinfo(monkeypatch):
 
 
 def test_shallow_run_keeps_a_ledger_built_payload_instead_of_replacing_it(monkeypatch):
-    from bot_config import cfg, json_loads, json_dumps
     r, now = _FakeRedis(), int(time.time())
     _seed(r, 60, now)
     ledger_real = [dict(pair=f"P{i}", alert_key="ppo_cross_buy", entry_ts=now - 90000 + i, conf_pct=50 + (i % 40), win=i % 2 == 0) for i in range(500)]
@@ -1987,7 +1976,6 @@ def test_shallow_run_keeps_a_ledger_built_payload_instead_of_replacing_it(monkey
 
 
 def test_restart_recovery_resumes_from_persisted_cursor_and_keys(monkeypatch):
-    from bot_config import json_loads
     r, now = _FakeRedis(), int(time.time())
     r.has_xinfo = True
     _seed(r, 100, now)
@@ -2017,14 +2005,12 @@ def test_restart_recovery_resumes_from_persisted_cursor_and_keys(monkeypatch):
 
 
 def json_dumps_payload(p):
-    from bot_config import json_dumps
     return json_dumps(p)
 
 
 def test_overlap_between_build_and_stream_counts_once(monkeypatch):
     """A row that is in the rebuild AND still ahead of the cursor (appended after the tips
     were read) must be folded zero times, not twice."""
-    from bot_config import json_loads
     r, now = _FakeRedis(), int(time.time())
     r.has_xinfo = True
     _seed(r, 100, now)
@@ -2053,11 +2039,9 @@ def test_overlap_between_build_and_stream_counts_once(monkeypatch):
 # ======================================================================
 # Calibration audit, batch 4a: Brier / ECE / Platt / isotonic / walk-forward
 # ======================================================================
-import numpy as _np
 
 
 def test_brier_and_ece_hand_computed():
-    import threshold_models as tm
     assert abs(tm._brier_np([0.1, 0.9, 0.8, 0.2], [0, 1, 1, 0]) - 0.025) < 1e-12
     assert abs(tm._brier_np([1.0, 0.0], [0, 1]) - 1.0) < 1e-12
     p = [0.2] * 50 + [0.8] * 50
@@ -2095,10 +2079,11 @@ def test_isotonic_pava_known_answers_ties_and_clamping():
     fit = engine.fit_isotonic(xs, ys)
     assert all(b >= a - 1e-12 for a, b in zip(fit["y"], fit["y"][1:]))   # non-decreasing
     try:                                                              # agrees with the reference implementation when available
-        from sklearn.isotonic import IsotonicRegression
+        if IsotonicRegression is None:
+            raise ImportError
         ref = IsotonicRegression(out_of_bounds="clip").fit(xs, [float(v) for v in ys])
         probe = [i / 50 for i in range(51)]
-        assert _np.allclose(engine.predict_isotonic(fit, probe), ref.predict(probe), atol=1e-9)
+        assert np.allclose(engine.predict_isotonic(fit, probe), ref.predict(probe), atol=1e-9)
     except ImportError:
         pass
     assert list(engine.predict_isotonic(engine.fit_isotonic([], []), [0.4])) == [0.5]
@@ -2107,10 +2092,10 @@ def test_isotonic_pava_known_answers_ties_and_clamping():
 def test_platt_recovers_a_logistic_relationship_and_handles_degenerate_input():
     rnd = random.Random(5)
     xs = [rnd.random() for _ in range(4000)]
-    ys = [rnd.random() < 1 / (1 + _np.exp(-(4 * x - 2))) for x in xs]       # true P = sigmoid(4x - 2)
+    ys = [rnd.random() < 1 / (1 + np.exp(-(4 * x - 2))) for x in xs]       # true P = sigmoid(4x - 2)
     m = engine.fit_platt(xs, ys)
     pred = engine.predict_platt(m, [0.0, 0.5, 1.0])
-    truth = [1 / (1 + _np.exp(-(4 * x - 2))) for x in (0.0, 0.5, 1.0)]
+    truth = [1 / (1 + np.exp(-(4 * x - 2))) for x in (0.0, 0.5, 1.0)]
     assert all(abs(a - b) < 0.05 for a, b in zip(pred, truth)) and m["a"] > 0 and not m["degenerate"]
     assert all(0.0 < v < 1.0 for v in engine.predict_platt(m, [-5, 5]))      # never exactly 0/1
     for lab in ([1] * 20, [0] * 20):                                           # one class
@@ -2133,7 +2118,6 @@ def _wf_rows(n, seed, gap=900, informative=True, base_ts=1_700_000_000):
 
 
 def test_walk_forward_trains_only_on_purged_history(monkeypatch):
-    import threshold_models as tm
     n, gap, horizon, embargo = 600, 900, 12600, 900
     rows = [{"entry_ts": 1_700_000_000 + i * gap, "conf_pct": 100.0 * i / n, "win": i % 2 == 0} for i in range(n)]
     seen = []
@@ -2159,7 +2143,6 @@ def test_walk_forward_trains_only_on_purged_history(monkeypatch):
 
 
 def test_walk_forward_honours_resolution_timestamps(monkeypatch):
-    import threshold_models as tm
     n = 500
     rows = [{"entry_ts": 1_700_000_000 + i * 900, "conf_pct": 100.0 * i / n, "win": i % 3 == 0} for i in range(n)]
     for i in range(150, 250):                                                  # these resolved very late (a stuck / reprocessed outcome)
@@ -2263,7 +2246,6 @@ def test_gate_input_chain_never_returns_shadow_or_mixed_curves():
 
 
 def test_calibration_quality_block_renders_and_is_silent_when_absent():
-    import brain_report
     assert brain_report._calibration_quality_block({"ai": {}}) == []
     assert brain_report._calibration_quality_block({}) == []
     wf = engine.walk_forward_recalibration_eval(_wf_rows(1500, 9), n_boot=30)
@@ -2302,7 +2284,6 @@ def test_classify_stream_gap_uncertain_cases_are_never_reported_as_complete():
 
 
 def test_empty_cursor_then_trimmed_on_server_without_deletion_metadata_is_flagged(monkeypatch):
-    from bot_config import json_loads, json_dumps
     r, now = _FakeRedis(), int(time.time())                                            # no XINFO: XRANGE fallback, length unknown
     _seed(r, 60, now)
     brain, eng, log = _setup(monkeypatch, r, shallow=True)
@@ -2324,7 +2305,6 @@ def test_empty_cursor_then_trimmed_on_server_without_deletion_metadata_is_flagge
 
 
 def test_empty_cursor_gap_with_ledger_is_repaired_from_the_ledger(monkeypatch):
-    from bot_config import json_loads, json_dumps
     r, now = _FakeRedis(), int(time.time())
     _seed(r, 60, now)
     ledger_real = [dict(pair=f"P{i}", alert_key="ppo_cross_buy", entry_ts=now - 90000 + i, conf_pct=50 + (i % 40), win=i % 2 == 0) for i in range(300)]
@@ -2346,7 +2326,6 @@ def test_empty_cursor_gap_with_ledger_is_repaired_from_the_ledger(monkeypatch):
 
 
 def test_recreated_stream_is_detected_even_when_the_server_reports_metadata(monkeypatch):
-    from bot_config import json_loads
     r, now = _FakeRedis(), int(time.time())
     r.has_xinfo = True
     _seed(r, 60, now)
@@ -2389,7 +2368,6 @@ def test_stamp_on_empty_streams_writes_zero_cursors(monkeypatch):
 
 
 def _drop_cursors(r, brain):
-    from bot_config import json_loads, json_dumps
     p = json_loads(r.kv[brain.CALIBRATION_CURVES_KEY])
     p.pop("stream_cursors", None)
     r.kv[brain.CALIBRATION_CURVES_KEY] = json_dumps(p)
@@ -2397,7 +2375,6 @@ def _drop_cursors(r, brain):
 
 
 def test_missing_cursors_with_ledger_rebuild_instead_of_skipping_to_the_tips(monkeypatch):
-    from bot_config import json_loads
     r, now = _FakeRedis(), int(time.time())
     _seed(r, 60, now)
     ledger_real = [dict(pair=f"P{i}", alert_key="ppo_cross_buy", entry_ts=now - 90000 + i, conf_pct=50 + (i % 40), win=i % 2 == 0) for i in range(300)]
@@ -2417,7 +2394,6 @@ def test_missing_cursors_with_ledger_rebuild_instead_of_skipping_to_the_tips(mon
 
 
 def test_missing_cursors_in_a_shallow_run_reread_retained_entries_without_double_counting(monkeypatch):
-    from bot_config import json_loads
     r, now = _FakeRedis(), int(time.time())
     _seed(r, 100, now)
     brain, eng, log = _setup(monkeypatch, r, shallow=True)
@@ -2438,7 +2414,6 @@ def test_missing_cursors_in_a_shallow_run_reread_retained_entries_without_double
 
 
 def test_missing_cursors_flag_the_window_the_streams_no_longer_reach(monkeypatch):
-    from bot_config import json_loads, json_dumps
     r, now = _FakeRedis(), int(time.time())
     _seed(r, 60, now)
     brain, eng, log = _setup(monkeypatch, r, shallow=True)
@@ -2459,7 +2434,6 @@ def test_missing_cursors_flag_the_window_the_streams_no_longer_reach(monkeypatch
 
 
 def test_resolution_time_prefers_real_timestamps_and_never_exceeds_the_worst_case():
-    import threshold_models as tm
     f, e, h = tm._resolution_time, 1_000_000.0, 12600.0
     assert f({}, e, h) == e + h                                                         # nothing known: worst case
     assert f({"closed_candle_ts": e + 1800}, e, h) == e + 2700                          # hit candle open + one candle
@@ -2481,8 +2455,6 @@ def test_walk_forward_keeps_more_training_rows_when_real_resolution_times_exist(
 
 
 def test_archive_reader_passes_the_resolution_candle_through_and_tolerates_its_absence():
-    from archive_reader import _parse_jsonl_row
-    from outcome_storage import OUTCOME_SCHEMA_VERSION
     raw = {"pair": "BTCUSD", "alert_key": "ppo_cross_buy", "direction": "buy", "entry_ts": 1_700_000_000, "score": 30.0,
            "total": 50.0, "win": True, "pct_move": 1.2, "mfe": 0.03, "mae": 0.005, "outcome_reason": "target_hit",
            "tp_first": True, "schema_version": OUTCOME_SCHEMA_VERSION, "session": "ny"}

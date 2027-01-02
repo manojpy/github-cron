@@ -7,26 +7,39 @@ test_new_gates) plus extra DLQ-replay and one-trade-per-pair cases.
 """
 
 from __future__ import annotations
-import math
-from typing import Dict, List
+
 import asyncio
+import fnmatch
 import json
 import logging
+import math
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
+from typing import Dict, List
+
 import numpy as np
 import pytest
+
+import alert_registry
 import alerts as A
+import autopsy
+import elliott_alerts as EA
 import feedback
-import outcome_storage
-import state
+import gates
 import mtf_sr
+import outcome_storage
 import pdhl
+import state
+import threshold_repair as tr
 from alert_advisor import AVOID, TAKE, WATCH, advise_pair
 from alerts import AlertPayload, dispatch_combined_alerts
-from gates import candle_spike_pct, candle_spike_veto
-from bot_config import BiasContext, cfg
+from bot_config import BiasContext, Constants, cfg
+from elliott_wave import ComponentScore, WaveSetup
 from fetcher import PriceData
+from gates import LEGACY_COMMON_SNAPSHOT, candle_spike_pct, candle_spike_veto, mtf_sr_filters_open
+from indicators import _exhaustion_risk, calculate_pivot_levels_numpy
+from playbook import PLAYBOOK_SCHEMA, playbook_lookup
 from state import RedisStateStore
 from threshold_engine import (
     KillSwitch,
@@ -35,6 +48,7 @@ from threshold_engine import (
     fill_reconciliation,
     portfolio_heat_check,
 )
+
 
 LOG = logging.getLogger("t")
 
@@ -403,7 +417,6 @@ def test_playbook_veto_modes(monkeypatch):
 
 
 def test_playbook_veto_fails_open(monkeypatch):
-    from playbook import PLAYBOOK_SCHEMA, playbook_lookup
     monkeypatch.setattr(cfg, "ALERT_VETO_MODE", "live", raising=False)
     calls = []
     assert _veto_call("pivot_up_R1", None, calls) is False
@@ -537,8 +550,7 @@ def test_post_send_hook_error_still_marks_candle_processed():
 # ── Correction 1: pipeline result inspection ──
 
 def test_atomic_batch_update_rejects_per_command_error():
-    import state as S
-    sdb = object.__new__(S.RedisStateStore)
+    sdb = object.__new__(state.RedisStateStore)
     sdb.degraded = False
     sdb.expiry_seconds = 0
     sdb.state_prefix = "pair_state:"
@@ -561,8 +573,7 @@ def test_atomic_batch_update_rejects_per_command_error():
 
 
 def test_atomic_batch_update_groups_hdel_count():
-    import state as S
-    sdb = object.__new__(S.RedisStateStore)
+    sdb = object.__new__(state.RedisStateStore)
     sdb.degraded = False
     sdb.expiry_seconds = 0
     sdb.state_prefix = "pair_state:"
@@ -963,7 +974,6 @@ def test_dlq_replay_applies_outcomes_and_state_after_delivery(monkeypatch):
 # ── Correction 2: NEEDS_REPAIR save failure stops the pass ──
 
 def test_replay_stops_when_repair_marker_write_fails(monkeypatch, caplog):
-    import alerts as A
     monkeypatch.setattr(cfg, "ENABLE_TELEGRAM_DLQ", True, raising=False)
     monkeypatch.setattr(cfg, "DRY_RUN_MODE", False, raising=False)
     monkeypatch.setattr(cfg, "TELEGRAM_DLQ_MAX_ITEMS_PER_RUN", 10, raising=False)
@@ -1186,8 +1196,6 @@ def test_pullback_confirm_window_and_invalidation():
 # ======================================================================
 # late-trend exhaustion: scorer, helpers, verdict overlay, study
 # ======================================================================
-import autopsy
-from indicators import _exhaustion_risk
 
 # Every threshold the scorer reads is pinned here, so tests never depend on config defaults.
 _EX_PIN = dict(
@@ -1421,11 +1429,6 @@ def test_exhaustion_veto_decision_and_shadow_recording(monkeypatch):
 # shadow flags, pullback WATCH rules, co-key credit reader
 # ======================================================================
 """In-memory Redis stand-in (no fakeredis dependency) for the cross-source tests."""
-import fnmatch
-from datetime import datetime, timezone
-
-from elliott_wave import ComponentScore, WaveSetup
-import elliott_alerts as EA
 
 T_OPEN = int(datetime(2026, 11, 18, 0, 0, tzinfo=timezone.utc).timestamp())   # 05:30 IST
 
@@ -1799,7 +1802,6 @@ def test_pullback_watch_flush_rechecks_a_trade_opened_after_queueing(monkeypatch
 
 
 def test_admits_shadow_leaves_out_rows_that_could_not_have_been_followed():
-    import threshold_repair as tr
     policy = {"relax_gates": ["confluence_gate"]}
     row = {"alert_key": "x", "context": {"rejection_reason": "confluence_gate"}}
     assert tr._admits_shadow(row, policy, {}) is True                       # an ordinary blocked opportunity
@@ -1942,7 +1944,6 @@ def test_candidate_grading_is_capped_per_pass_and_skips_unpriced_rows(monkeypatc
 
 
 def test_outcome_resolution_pass_also_grades_candidates(monkeypatch):
-    import gates
     calls = []
 
     class _Sdb:
@@ -2053,7 +2054,6 @@ def test_pair_class_pool_stays_bounded_and_outside_the_totals_reseed(monkeypatch
 
 
 def test_win_rate_filter_helpers_fetch_the_class_prior_and_hand_it_to_the_verdict(monkeypatch):
-    import alerts as alerts_mod
     calls = []
 
     class _Sdb:
@@ -2064,22 +2064,22 @@ def test_win_rate_filter_helpers_fetch_the_class_prior_and_hand_it_to_the_verdic
     for k, v in dict(WIN_RATE_PRIOR_STRENGTH=10.0, WIN_RATE_PRIOR_MIN_POOLED_N=50, COHORT_POOL_WINDOW_DAYS=60,
                      WIN_RATE_FILTER_MIN_PROB=0.20).items():
         monkeypatch.setattr(cfg, k, v, raising=False)
-    got = asyncio.run(alerts_mod._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy", "ppo_sell"]))
+    got = asyncio.run(A._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy", "ppo_sell"]))
     assert got == {"vwap_buy": (0.14, 100)} and calls == [("LABUSD", ["vwap_buy", "ppo_sell"])]
     curve = {"vwap_buy": {"buckets": [{"n": 100, "observed": 0.56}]}}          # the key wins 56% overall
-    blocked = alerts_mod._pair_key_verdict("vwap_buy", "LABUSD", 0.40, 20, 0.3933, curve, got)
+    blocked = A._pair_key_verdict("vwap_buy", "LABUSD", 0.40, 20, 0.3933, curve, got)
     assert blocked is not None and "14% on other low_cap pairs" in blocked[1]     # LABUSD is a low-cap pair
-    assert alerts_mod._pair_key_verdict("vwap_buy", "LABUSD", 0.40, 20, 0.3933, curve, {}) is None   # no class evidence: curve only
-    assert alerts_mod._pair_key_verdict("ppo_sell", "LABUSD", 0.40, 20, 0.3933, curve, got) is None  # another key: its own (empty) prior
-    assert alerts_mod._pair_key_verdict("vwap_buy", "LABUSD", 0.25, 20, 0.3933, curve, {}) is None     # 5/20 rescued by the key's own curve (56%)...
-    assert alerts_mod._pair_key_verdict("ppo_sell", "LABUSD", 0.25, 20, 0.3933, curve, {}) is not None  # ...but not for a key with no curve
-    assert alerts_mod._pair_key_verdict("vwap_buy", "BTCUSD", 0.40, 20, 0.3933, curve, got)[1].count("other large_cap pairs") == 1
+    assert A._pair_key_verdict("vwap_buy", "LABUSD", 0.40, 20, 0.3933, curve, {}) is None   # no class evidence: curve only
+    assert A._pair_key_verdict("ppo_sell", "LABUSD", 0.40, 20, 0.3933, curve, got) is None  # another key: its own (empty) prior
+    assert A._pair_key_verdict("vwap_buy", "LABUSD", 0.25, 20, 0.3933, curve, {}) is None     # 5/20 rescued by the key's own curve (56%)...
+    assert A._pair_key_verdict("ppo_sell", "LABUSD", 0.25, 20, 0.3933, curve, {}) is not None  # ...but not for a key with no curve
+    assert A._pair_key_verdict("vwap_buy", "BTCUSD", 0.40, 20, 0.3933, curve, got)[1].count("other large_cap pairs") == 1
     calls.clear()
     monkeypatch.setattr(cfg, "COHORT_POOL_WINDOW_DAYS", 0, raising=False)
-    assert asyncio.run(alerts_mod._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy"])) == {} and not calls     # pool off: no read
+    assert asyncio.run(A._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy"])) == {} and not calls     # pool off: no read
     monkeypatch.setattr(cfg, "COHORT_POOL_WINDOW_DAYS", 60, raising=False)
     monkeypatch.setattr(cfg, "WIN_RATE_PRIOR_STRENGTH", 0.0, raising=False)
-    assert asyncio.run(alerts_mod._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy"])) == {} and not calls     # prior off: no read
+    assert asyncio.run(A._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy"])) == {} and not calls     # prior off: no read
 
 # ======================================================================
 # 15m candle-spike guard: helper, WATCH side-veto, Elliott setups/events,
@@ -2212,7 +2212,6 @@ def test_ppo_level_cross_edge_semantics():
     - `prev` exactly at the level counts as 'below' (allows firing).
     - `curr` exactly at the level does NOT fire (strict > / <).
     """
-    from bot_config import Constants
     lvl = Constants.PPO_CROSS_LEVEL
     
     # Fetch the raw definitions
@@ -2269,13 +2268,11 @@ def test_ppo_level_cross_edge_semantics():
 # ── MTF S/R zones (Pineify "Auto Multi-Timeframe S/R", 15m / 1H / 4H) ─────
 
 def _mtf_zone(bot, top, res, tags=("1H",), touches=1):
-    import mtf_sr
     return mtf_sr.Zone(f"1H:{int(bot)}:{'R' if res else 'S'}", float(top), float(bot), res, born_ts=0,
                        touches=touches, tags=tags)
 
 
 def _mtf_events(closes, zone, lows=None, highs=None, params=None, marks=None):
-    import mtf_sr
     c = np.array(closes, float)
     l = np.array(lows if lows is not None else c - 0.1, float)
     h = np.array(highs if highs is not None else c + 0.1, float)
@@ -2285,7 +2282,6 @@ def _mtf_events(closes, zone, lows=None, highs=None, params=None, marks=None):
     return [(x.mode, x.side) for x in hits]
 
 def test_mtf_sr_events_scan_every_zone_not_just_the_drawn_selection():
-    import mtf_sr
     params = mtf_sr.Params()
     a = _mtf_zone(99.0, 101.0, True)                                        # mid 100.0
     b = mtf_sr.Zone("1H:2:R", 101.8, 99.8, True, born_ts=0, tags=("1H",))    # mid 100.8
@@ -2300,7 +2296,6 @@ def test_mtf_sr_events_scan_every_zone_not_just_the_drawn_selection():
 
 
 def test_mtf_sr_events_fire_beyond_the_per_side_display_cap():
-    import mtf_sr
     params = mtf_sr.Params()                                                # per_side = 3
     zones = [mtf_sr.Zone(f"1H:{k}:R", 101.0 + 10 * k, 99.0 + 10 * k, True, born_ts=0, tags=("1H",))
              for k in range(4)]                                             # mids 100/110/120/130
@@ -2312,13 +2307,12 @@ def test_mtf_sr_events_fire_beyond_the_per_side_display_cap():
     assert len(hits) == 4 and all(x.mode == "breakout" and x.side == "buy" for x in hits)
 
 def test_mtf_sr_events_never_see_breaks_before_htf_visibility():
-    """A 1H pivot confirmed at 11:00 is only visible at 12:00. A break before 12:00
-    must not become a live break: the dip at bar 49 is a BOUNCE, not a RETEST of a
+    """A 1H pivot confirmed at 11:00 is visible from the 15m candle closing 11:15. A break
+    before that must not become a live break: the dip at bar 49 is a BOUNCE, not a RETEST of a
     break that happened before the zone existed."""
-    import mtf_sr
     params = mtf_sr.Params()
     n = 60
-    conf_ts, vis_ts = 39600, 43200                     # 11:00 confirmed, 12:00 visible
+    conf_ts, vis_ts = 39600, 40500                     # 11:00 confirmed, 11:15 visible
     c = np.full(n, 100.0)
     c[43] = 112.0                                      # early "break" (prev 100 <= bot)
     c[44:48] = 110.5                                   # back inside, never below bot
@@ -2331,7 +2325,7 @@ def test_mtf_sr_events_never_see_breaks_before_htf_visibility():
     before, after = mtf_sr.replay(piv, h, l, c, ts, 49, params)
     z = after[0]
     assert z.born_ts == vis_ts                         # born at visibility, not confirmation
-    assert mtf_sr._first_index(ts, z.born_ts) == 47    # scan starts at the ingesting candle
+    assert mtf_sr._first_index(ts, z.born_ts) == 44    # scan starts at the ingesting candle
     assert not z.res and z.flipped                     # flipped at 48, after visibility
     hits = mtf_sr.events(c, h, l, ts, np.ones(n), 49, before, params,
                          buy=True, sell=True, marks={})
@@ -2339,9 +2333,8 @@ def test_mtf_sr_events_never_see_breaks_before_htf_visibility():
     assert all(x.break_ts >= vis_ts for x in hits if x.mode == "retest")
 
 
-@pytest.mark.parametrize("tf,lag", [("15m", 0), ("1H", 3600), ("4H", 14400)])
+@pytest.mark.parametrize("tf,lag", [("15m", 0), ("1H", 900), ("4H", 900)])
 def test_mtf_sr_zone_born_ts_is_visibility_not_confirmation(tf, lag):
-    import mtf_sr
     n = 80
     c = np.full(n, 100.0)
     h, l = c + 0.5, c - 0.5
@@ -2352,7 +2345,6 @@ def test_mtf_sr_zone_born_ts_is_visibility_not_confirmation(tf, lag):
     assert after[0].born_ts == conf + lag
 
 def test_mtf_sr_pivot_appears_only_after_eight_closed_right_candles():
-    import mtf_sr
     h = np.full(40, 100.0)
     h[20] = 110.0
     l = np.full(40, 99.0)
@@ -2370,7 +2362,6 @@ def test_mtf_sr_pivot_appears_only_after_eight_closed_right_candles():
     assert atr[20] == pytest.approx((1.0 * 13 + 11.0) / 14)
 
 def test_mtf_sr_zone_width_touch_weighted_merge_includes_cross_role():
-    import mtf_sr
     params = mtf_sr.Params()
     zones = []
     add = lambda level, res, tf="1H", conf=100: mtf_sr._upsert(
@@ -2389,7 +2380,6 @@ def test_mtf_sr_zone_width_touch_weighted_merge_includes_cross_role():
 
 
 def test_mtf_sr_breakout_is_one_candle_unless_the_timeframe_allows_two():
-    import mtf_sr
     r = _mtf_zone(99, 101, True)
     assert _mtf_events([95, 96, 101.5], r) == [("breakout", "buy")]
     assert _mtf_events([95, 99.0, 101.5], r) == [("breakout", "buy")]     # previous close on the edge
@@ -2417,7 +2407,6 @@ def test_mtf_sr_retest_once_per_break_and_bounce_needs_rearm():
     assert _mtf_events([95, 102, 101.2, 101.6, 101.2], s, [95, 101.5, 100.9, 101.2, 100.9],
                        marks=near) == [("bounce", "buy")]
     assert _mtf_events(closes, s, lows, marks=None) != []
-    import mtf_sr
     c = np.array(closes, float)
     ts = np.arange(len(c), dtype=np.int64) * 900 + 900
     assert mtf_sr.events(c, c + 0.1, np.array(lows, float), ts, np.ones(4), 3, [s], mtf_sr.Params(),
@@ -2437,7 +2426,6 @@ def test_mtf_sr_close_guard_uses_the_far_edge_of_this_and_previous_candle():
 
 
 def test_mtf_sr_replay_ignores_the_forming_candle_and_flips_on_closes():
-    import mtf_sr
     params = mtf_sr.Params()
     n = 60
     c = np.full(n, 100.0)
@@ -2455,20 +2443,18 @@ def test_mtf_sr_replay_ignores_the_forming_candle_and_flips_on_closes():
     late = [mtf_sr.Pivot(31 * 900, 900, "15m", True, 130.0, 4.0)]
     before, after = mtf_sr.replay(late, h, l, c, ts, 30, params)
     assert before == [] and len(after) == 1
-    # HTF pivots carry the Pine [1] security lag: a 1H pivot confirmed at this close
-    # only becomes visible when the NEXT 1H candle closes (4 x 15m candles later).
+    # an HTF pivot confirmed at this close arrives on the NEXT 15m candle, as on a live chart
     late_1h = [mtf_sr.Pivot(31 * 900, 900, "1H", True, 130.0, 4.0)]
     before, after = mtf_sr.replay(late_1h, h, l, c, ts, 30, params)
     assert before == [] and after == []
-    _, after = mtf_sr.replay(late_1h, h, l, c, ts, 34, params)
-    assert len(after) == 1
-    # a 1H pivot whose next period closes ON this candle is there "after", not "before"
-    due_1h = [mtf_sr.Pivot(27 * 900, 900, "1H", True, 130.0, 4.0)]
+    before, after = mtf_sr.replay(late_1h, h, l, c, ts, 31, params)
+    assert before == [] and len(after) == 1
+    # a 1H pivot confirmed at the previous close is there "after" this candle, not "before"
+    due_1h = [mtf_sr.Pivot(30 * 900, 900, "1H", True, 130.0, 4.0)]
     before, after = mtf_sr.replay(due_1h, h, l, c, ts, 30, params)
     assert before == [] and len(after) == 1
 
 def test_mtf_sr_drawn_is_nearest_three_per_side_spaced():
-    import mtf_sr
     zones = [_mtf_zone(100 + 10 * k, 101 + 10 * k, True) for k in range(5)]
     zones.append(_mtf_zone(100.2, 101.2, True))                          # inside the minimum gap
     got = mtf_sr.drawn(zones, 90.0, 1.0, mtf_sr.Params())
@@ -2476,7 +2462,6 @@ def test_mtf_sr_drawn_is_nearest_three_per_side_spaced():
 
 
 def test_mtf_sr_cache_payload_round_trip_and_rejects_other_schema():
-    import mtf_sr
     piv = [mtf_sr.Pivot(7200, 3600, "4H", False, 1.25, 0.5)]
     assert mtf_sr.pivots_from_json(mtf_sr.pivots_to_json(piv), "4H") == piv
     with pytest.raises(ValueError):
@@ -2487,7 +2472,6 @@ def test_mtf_sr_cache_payload_round_trip_and_rejects_other_schema():
 
 def _mtf_block_setup(monkeypatch, close):
     """One 1H resistance 109..111 (ATR 4) and a flat 15m series ending at `close`."""
-    import mtf_sr
     monkeypatch.setattr(cfg, "ENABLE_MTF_SR_ZONE_BLOCK", True)
     monkeypatch.setattr(cfg, "ENABLE_MTF_SR_TF_1H", True)
     monkeypatch.setattr(cfg, "ENABLE_MTF_SR_TF_4H", False)
@@ -2503,7 +2487,6 @@ def _mtf_block_setup(monkeypatch, close):
 
 
 def test_mtf_sr_zone_block_inside_or_next_to_an_opposing_zone(monkeypatch):
-    import mtf_sr
     for close, blocked in ((100.0, False), (108.9, True), (110.0, True), (111.5, False)):
         data = _mtf_block_setup(monkeypatch, close)
         assert bool(A.zone_block_reason("X", data, 59, "buy")) is blocked, close
@@ -2523,19 +2506,16 @@ def test_mtf_sr_zone_block_inside_or_next_to_an_opposing_zone(monkeypatch):
 
 
 def test_mtf_sr_zone_block_drops_elliott_setups_of_that_side(monkeypatch):
-    import elliott_alerts
-    import mtf_sr
     data = _mtf_block_setup(monkeypatch, 110.0)
     setups = [("X", NS(direction="buy"), True), ("X", NS(direction="sell"), False)]
     events = [("X", NS(direction="buy"))]
-    kept, ev = elliott_alerts._zone_block_filter(setups, events, {"X": (data, None, None)}, {"X": 59}, LOG)
+    kept, ev = EA._zone_block_filter(setups, events, {"X": (data, None, None)}, {"X": 59}, LOG)
     assert [s.direction for _, s, _p in kept] == ["sell"] and ev == []
     mtf_sr.HTF_PIVOTS.clear()
     A.MTF_SR_STATE.clear()
 
 
 def test_mtf_sr_event_claim_blocks_a_second_send():
-    import mtf_sr
     taken = set()
 
     class Sdb:
@@ -2564,7 +2544,6 @@ def test_mtf_sr_event_claim_blocks_a_second_send():
 
 
 def test_mtf_sr_filters_need_gaussian_ichimoku_and_cpr_only(monkeypatch):
-    from gates import LEGACY_COMMON_SNAPSHOT, mtf_sr_filters_open
     monkeypatch.setattr(cfg, "ENABLE_MTF_SR_ALERTS", True)
     snap = {"i15": 5, "cpr_ok": True, "ichimoku_ok_buy": True, "gaussian45_ok_buy": True,
             "ichimoku_ok_sell": False, "gaussian45_ok_sell": True}
@@ -2577,7 +2556,6 @@ def test_mtf_sr_filters_need_gaussian_ichimoku_and_cpr_only(monkeypatch):
 
 
 def test_mtf_sr_keys_are_registered_and_sr_flip_is_retired():
-    import alert_registry
     keys = {d.key for d in A.ALERT_DEFINITIONS}
     assert alert_registry.MTF_SR_KEYS <= keys
     assert alert_registry.MTF_SR_KEYS <= set(alert_registry.ALERT_KEYS)
@@ -2591,7 +2569,6 @@ def test_mtf_sr_keys_are_registered_and_sr_flip_is_retired():
 # Pine "Pivot Points Standard": Type=Traditional, Daily, daily-based values.
 # Locks the NEW formula so a future edit cannot silently revert to 0.382/0.618.
 # ======================================================================
-from indicators import calculate_pivot_levels_numpy
 
 _PIVOT_DAY = 86400
 _PIVOT_Y0 = 1_700_000_000 // _PIVOT_DAY * _PIVOT_DAY      # a UTC midnight = "yesterday 00:00"
@@ -2673,10 +2650,10 @@ documented deviation of the bot (module docstring) and is pinned so it cannot dr
 Merging is literal Pine: a pivot merges into the FIRST zone within merge x ATR regardless
 of role, and the zone keeps its current role.
 
-Everything else must match, including the HTF security lag: the script requests
+Everything else must match, including the HTF security timing on a LIVE chart: the script requests
 [ph[1], pl[1], atr[1], time[1]] with gaps_off / lookahead_off and gates ingestion on
-ta.change(htfTime), so on historical bars an HTF pivot confirmed on HTF bar j is ingested on
-the chart candle that CLOSES HTF bar j+1. The breakout / retest / bounce events, marks and
+ta.change(htfTime), so an HTF pivot confirmed on HTF bar j is ingested on the first chart
+candle of HTF bar j+1. The breakout / retest / bounce events, marks and
 the opposing-zone block are bot extensions with no Pine counterpart and are out of scope.
 
 Pivot plateau ties (>= left, > right) follow the convention documented in _pivot_indices;
@@ -2730,7 +2707,7 @@ def pine_upsert(zones, level, atr, res, tf, bar, params, same_role):
 
 
 class PineSim:
-    """The script's per-bar engine on historical bars: ingestion -> touches -> flips."""
+    """The script's per-bar engine with live-chart HTF timing: ingestion -> touches -> flips."""
     def __init__(self, h, l, c, ts, params, same_role=False):
         self.p, self.same_role = params, same_role
         n = len(c)
@@ -2762,8 +2739,8 @@ class PineSim:
                     K = p + params.right
                     if not (aH[K] == aH[K] and aH[K] > 0):
                         continue
-                    # [1] offset + ta.change gate: visible on the candle closing HTF bar K+1.
-                    target = T[K] + 2 * sec - mtf_sr.BAR_SEC
+                    # live chart, [1] offset + ta.change gate: the first candle of HTF bar K+1.
+                    target = T[K] + sec
                     k15 = int(np.searchsorted(ts, target))
                     if k15 < n and ts[k15] == target:
                         add(k15, H[p] if res else L[p], aH[K], res, tf)
@@ -2880,10 +2857,10 @@ def test_chart_pivot_ingested_on_confirming_candle():
     assert not before
 
 
-def test_htf_pivot_visible_one_full_period_after_confirmation():
-    """The [ph[1], pl[1], atr[1], time[1]] + ta.change(htfTime) historical-bar lag."""
+def test_htf_pivot_visible_on_first_candle_of_the_next_period():
+    """The [ph[1], pl[1], atr[1], time[1]] + ta.change(htfTime) timing on a live chart."""
     h, l, c, ts = make_walk(n=400, seed=7)
-    for tf, sec in ((mtf_sr.TF_1H, 3600), (mtf_sr.TF_4H, 14400)):
+    for tf in (mtf_sr.TF_1H, mtf_sr.TF_4H):
         params = mtf_sr.Params(timeframes=(tf,))
         sim = PineSim(h, l, c, ts, params)
         H, L, C, T = sim.htf[tf]
@@ -2891,7 +2868,8 @@ def test_htf_pivot_visible_one_full_period_after_confirmation():
         assert piv, f"no {tf} pivots in fixture"
         v = piv[0]
         conf = int(np.searchsorted(ts, v.conf_ts - mtf_sr.BAR_SEC))
-        vis = int(np.searchsorted(ts, v.conf_ts + sec - mtf_sr.BAR_SEC))
+        vis = int(np.searchsorted(ts, v.conf_ts))
+        assert vis == conf + 1
         _, at_conf = mtf_sr.replay(piv, h, l, c, ts, conf, params)
         assert not any(z.tag == tf for z in at_conf), f"{tf}: visible too early"
         before, after = mtf_sr.replay(piv, h, l, c, ts, vis, params)
@@ -3061,7 +3039,6 @@ def test_mtf_trigger_retest_needs_a_live_break_else_bounce():
 
 
 def _pin_trigger(monkeypatch, *, relaxed=True, open_trade=None):
-    import gates
     for k, v in (("ENABLE_MTF_SR_ZONE_TRIGGERS", True), ("ENABLE_MTF_SR_ZONE_TRIGGER_BUY", True),
                  ("ENABLE_MTF_SR_ZONE_TRIGGER_SELL", False), ("DRY_RUN_MODE", False)):
         monkeypatch.setattr(cfg, k, v)
@@ -3177,8 +3154,6 @@ def test_pdhl_fails_closed_on_gaps_and_builds_from_yesterday_only():
 
 
 def test_pdhl_gate_is_cpr_only_and_claimed_once_a_day(monkeypatch):
-    import alert_registry
-    import gates
     assert alert_registry.PDHL_KEYS <= {d.key for d in A.ALERT_DEFINITIONS} & set(alert_registry.ALERT_KEYS)
     monkeypatch.setattr(cfg, "ENABLE_PDHL_RETEST_ALERTS", True)
     hit = pdhl.Setup(pdhl.WAITING, 900, 0, True)
@@ -3200,3 +3175,13 @@ def test_pdhl_gate_is_cpr_only_and_claimed_once_a_day(monkeypatch):
     assert asyncio.run(A._pdhl_claim(Sdb(), "X", list(items), 86400)) == (["pdhl:retest:buy:1"], items)
     assert asyncio.run(A._pdhl_claim(Sdb(), "X", list(items), 87300)) == ([], [items[1]])
     assert A._pdhl_fired_changes("X", ["pdh_retest_buy"], 87300) == [("X:PDHL_FIRED_buy", "1", None)]
+
+
+def test_mtf_sr_pivots_arriving_on_one_candle_keep_the_script_order_across_a_gap():
+    ts = np.r_[np.arange(20) * 900, 36000 + np.arange(5) * 900].astype(np.int64)  # gap 17100..36000
+    flat = np.full(len(ts), 90.0)
+    # the 4H pivot is due at 29700 and the 1H one at 33300; the gap delivers both together
+    piv = [mtf_sr.Pivot(28800, 0, mtf_sr.TF_4H, True, 100.0, 2.0),
+           mtf_sr.Pivot(32400, 0, mtf_sr.TF_1H, True, 100.0, 2.0)]
+    _, after = mtf_sr.replay(piv, flat + 0.1, flat - 0.1, flat, ts, len(ts) - 1, mtf_sr.Params())
+    assert [z.tags for z in after] == [(mtf_sr.TF_1H, mtf_sr.TF_4H)]
