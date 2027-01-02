@@ -206,6 +206,7 @@ jobs:
                 "/app/src/elliott_tracker.py"
                 "/app/src/ema21_alerts.py"
                 "/app/src/mtf_sr.py"
+                "/app/src/pdhl.py"
                 "/app/src/day_limits.py"
                 "/app/src/plan_replay.py"
                 "/app/src/redis_audit.py"              
