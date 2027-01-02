@@ -3898,7 +3898,7 @@ async def _mtf_target_done(sdb: RedisStateStore, pair: str, side: str, ts: int) 
 
 async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
                                logger_pair: logging.Logger) -> int:
-"""Queue this candle's zone triggers for one pair. A side needs its Common Relaxed gate on the
+    """Queue this candle's zone triggers for one pair. A side needs its Common Relaxed gate on the
     same candle. Silent while a Recorded trade is open on the pair, and for a direction whose
     target was already hit today. One message per pair, zone, side and type per
     MTF_TRIGGER_CLAIM_SEC (1 day). Never raises."""
