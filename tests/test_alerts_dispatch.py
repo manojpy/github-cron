@@ -2271,13 +2271,13 @@ def _mtf_zone(bot, top, res, tags=("1H",), touches=1):
     return mtf_sr.Zone(f"1H:{int(bot)}:{'R' if res else 'S'}", float(top), float(bot), res, born_ts=0,
                        touches=touches, tags=tags)
 
-
 def _mtf_events(closes, zone, lows=None, highs=None, params=None, marks=None):
     c = np.array(closes, float)
+    o = np.r_[c[0], c[:-1]]
     l = np.array(lows if lows is not None else c - 0.1, float)
     h = np.array(highs if highs is not None else c + 0.1, float)
     ts = np.arange(len(c), dtype=np.int64) * 900 + 900
-    hits = mtf_sr.events(c, h, l, ts, np.full(len(c), 1.0), len(c) - 1, [zone], params or mtf_sr.Params(),
+    hits = mtf_sr.events(o, c, h, l, ts, np.full(len(c), 1.0), len(c) - 1, [zone], params or mtf_sr.Params(),
                          buy=True, sell=True, marks={} if marks is None else marks)
     return [(x.mode, x.side) for x in hits]
 
@@ -2289,7 +2289,8 @@ def test_mtf_sr_events_scan_every_zone_not_just_the_drawn_selection():
     ts = np.arange(3, dtype=np.int64) * 900 + 900
     # drawn() at prev close 96 keeps only the nearer zone (0.8 < 1.1 x ATR gap)
     assert [z.zid for z in mtf_sr.drawn([a, b], 96.0, 1.0, params)] == [a.zid]
-    hits = mtf_sr.events(c, c + 0.1, c - 0.1, ts, np.ones(3), 2, [a, b], params,
+    o = np.r_[c[0], c[:-1]]
+    hits = mtf_sr.events(o, c, c + 0.1, c - 0.1, ts, np.ones(3), 2, [a, b], params,
                          buy=True, sell=True, marks={})
     assert {(x.mode, x.side, x.zid) for x in hits} == {
         ("breakout", "buy", a.zid), ("breakout", "buy", b.zid)}
@@ -2302,7 +2303,8 @@ def test_mtf_sr_events_fire_beyond_the_per_side_display_cap():
     c = np.array([95.0, 96.0, 135.0])
     ts = np.arange(3, dtype=np.int64) * 900 + 900
     assert len(mtf_sr.drawn(zones, 96.0, 1.0, params)) == 3                 # display keeps nearest 3
-    hits = mtf_sr.events(c, c + 0.1, c - 0.1, ts, np.ones(3), 2, zones, params,
+    o = np.r_[c[0], c[:-1]]
+    hits = mtf_sr.events(o, c, c + 0.1, c - 0.1, ts, np.ones(3), 2, zones, params,
                          buy=True, sell=True, marks={})
     assert len(hits) == 4 and all(x.mode == "breakout" and x.side == "buy" for x in hits)
 
@@ -2327,7 +2329,8 @@ def test_mtf_sr_events_never_see_breaks_before_htf_visibility():
     assert z.born_ts == vis_ts                         # born at visibility, not confirmation
     assert mtf_sr._first_index(ts, z.born_ts) == 44    # scan starts at the ingesting candle
     assert not z.res and z.flipped                     # flipped at 48, after visibility
-    hits = mtf_sr.events(c, h, l, ts, np.ones(n), 49, before, params,
+    o = np.r_[c[0], c[:-1]]
+    hits = mtf_sr.events(o, c, h, l, ts, np.ones(n), 49, before, params,
                          buy=True, sell=True, marks={})
     assert [(x.mode, x.side) for x in hits] == [("bounce", "buy")]
     assert all(x.break_ts >= vis_ts for x in hits if x.mode == "retest")
@@ -2408,10 +2411,10 @@ def test_mtf_sr_retest_once_per_break_and_bounce_needs_rearm():
                        marks=near) == [("bounce", "buy")]
     assert _mtf_events(closes, s, lows, marks=None) != []
     c = np.array(closes, float)
+    o = np.r_[c[0], c[:-1]]
     ts = np.arange(len(c), dtype=np.int64) * 900 + 900
-    assert mtf_sr.events(c, c + 0.1, np.array(lows, float), ts, np.ones(4), 3, [s], mtf_sr.Params(),
+    assert mtf_sr.events(o, c, c + 0.1, np.array(lows, float), ts, np.ones(4), 3, [s], mtf_sr.Params(),
                          buy=True, sell=True, marks=None) == []           # unreadable marks
-
 
 def test_mtf_sr_close_guard_uses_the_far_edge_of_this_and_previous_candle():
     s = _mtf_zone(99, 101, False)
