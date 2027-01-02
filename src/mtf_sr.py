@@ -7,10 +7,11 @@ supplies each pair's 1H / 4H pivots (HTF_PIVOTS), built once per 1H / 4H candle.
 
 Zones. As in the script, the confirmed pivots of all enabled timeframes go into ONE zone list, in
 the order they became known, and the closed 15m candles drive touches and support / resistance
-flips. A pivot exists only after its right-hand candles have closed. One correction to the script:
-a pivot merges only into a zone of the same role (the script could merge a support pivot into a
-resistance zone). Pivots older than the 15m candles in hand are merged before the first of them; the
-role of such a zone is set by the first close found outside it.
+flips. A pivot exists only after its right-hand candles have closed. As in the script, a pivot
+merges into the FIRST zone within its ATR tolerance regardless of role, and that zone keeps its
+current role (a support pivot can merge into a resistance zone). Pivots older than the 15m candles
+in hand are merged before the first of them; the role of such a zone is set by the first close
+found outside it.
 
 Events on the last closed 15m candle (BUY; SELL mirrors), judged on the zones as they stood when
 that candle opened:
@@ -37,7 +38,7 @@ BAR_SEC = 900
 TF_15M, TF_1H, TF_4H = "15m", "1H", "4H"
 TF_SEC: Dict[str, int] = {TF_15M: BAR_SEC, TF_1H: 3600, TF_4H: 14400}
 HTF_RESOLUTION: Dict[str, str] = {TF_1H: "60", TF_4H: "240"}
-HTF_HISTORY: Dict[str, int] = {TF_1H: 1500, TF_4H: 500}
+HTF_HISTORY: Dict[str, int] = {TF_1H: 1500, TF_4H: 1000}
 MIN_HTF_BARS = 100                # a shorter unbroken run of HTF candles is "unavailable"
 CACHE_SCHEMA = 1                  # bump when pivot detection or the stored layout changes
 GAP_ATR = 1.1                     # the script's minimum gap between two drawn zones (x 15m ATR)
@@ -77,7 +78,7 @@ class Zone:
     top: float
     bot: float
     res: bool                     # current role: True = resistance
-    born_ts: int
+    born_ts: int                  # close time of the candle that first saw the pivot
     touches: int = 1
     flipped: bool = False
     tags: Tuple[str, ...] = ()
@@ -192,12 +193,14 @@ def pivots_from_json(raw: str, tf: str) -> List[Pivot]:
         out.append(v)
     return out
 
-
 def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params) -> None:
-    """The script's f_upsertZone, merging only into a zone of the same role."""
+    """Pine f_upsertZone: merge into the FIRST zone within the incoming pivot's ATR
+    tolerance, regardless of role; the zone keeps its current support/resistance role.
+    A new zone is born at the pivot's chart-visibility time (HTF: one full period after
+    confirmation), so event scans never read candles from before the zone existed."""
     half = v.atr * params.width_atr
     for z in zones:
-        if z.res == v.res and abs(v.level - z.mid) <= v.atr * params.merge_atr:
+        if abs(v.level - z.mid) <= v.atr * params.merge_atr:
             mid = (z.mid * z.touches + v.level) / (z.touches + 1)
             z.top, z.bot = mid + half, mid - half
             z.touches += 1
@@ -205,30 +208,38 @@ def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params)
             if v.tf not in z.tags:
                 z.tags += (v.tf,)
             return
+
     zid = f"{v.tf}:{v.origin_ts}:{'R' if v.res else 'S'}"
-    zones.append(Zone(zid, v.level + half, v.level - half, v.res, v.conf_ts,
+    zones.append(Zone(zid, v.level + half, v.level - half, v.res, _visible_ts(v),
                       tags=(v.tf,), last_touch=bar, seeded=seeded))
     cap = params.per_side * 8
     if len(zones) > cap:
         del zones[:len(zones) - cap]
 
+def _visible_ts(v: Pivot) -> int:
+    """When the script first sees this pivot on a historical chart bar. The HTF security call
+    evaluates [ph[1], pl[1], atr[1], time[1]] and ta.change(htfTime) fires on the chart candle
+    that CLOSES the next HTF period, so an HTF pivot lands one full HTF period after the candle
+    that confirmed it. Chart-TF pivots appear on their confirming candle itself."""
+    return v.conf_ts + (0 if v.tf == TF_15M else TF_SEC[v.tf])
+
 
 def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
            i: int, params: Params) -> Tuple[List[Zone], List[Zone]]:
     """Zone list after candle i-1 and after candle i. `piv` = pivots of every enabled timeframe."""
-    order = sorted(piv, key=lambda v: (v.conf_ts, TF_SEC[v.tf], not v.res))
+    order = sorted(piv, key=lambda v: (_visible_ts(v), TF_SEC[v.tf], not v.res))
     hh, ll, cc, tt = h[:i + 1].tolist(), l[:i + 1].tolist(), c[:i + 1].tolist(), ts[:i + 1].tolist()
     zones: List[Zone] = []
     before: List[Zone] = []
     n, p = len(order), 0
-    while p < n and order[p].conf_ts <= tt[0]:
+    while p < n and _visible_ts(order[p]) <= tt[0]:
         _upsert(zones, order[p], 0, False, params)
         p += 1
     for k in range(i + 1):
         if k == i:
             before = [replace(z) for z in zones]
         close_ts = tt[k] + BAR_SEC
-        while p < n and order[p].conf_ts <= close_ts:
+        while p < n and _visible_ts(order[p]) <= close_ts:
             _upsert(zones, order[p], k, True, params)
             p += 1
         high, low, close = hh[k], ll[k], cc[k]
@@ -350,7 +361,10 @@ def events(c: np.ndarray, h: np.ndarray, l: np.ndarray, ts: np.ndarray, atr15: n
         return []
     now, prev = float(c[i]), float(c[i - 1])
     out: List[Hit] = []
-    for z in drawn(before, prev, float(atr15[i - 1]), params):
+    # Pine's alertconditions loop over ALL zones; drawing (nearest per_side, min gap,
+    # min_touches) is display-only. Events likewise scan every zone. MTF_SR_MIN_TOUCHES
+    # and the per-side display cap therefore do not gate events.
+    for z in before:
         start = _first_index(ts[:i], z.born_ts)
         live_side, live_at = _live_break(c, ts, start, i, z, params)
         for side, want in ((BUY, buy), (SELL, sell)):
@@ -409,7 +423,6 @@ def opposing_zone(zones: List[Zone], high: float, low: float, close: float, buy:
             return z
         if not buy and not z.res and low <= z.top + distance and close >= z.bot:
             return z
-
     return None
 
 
