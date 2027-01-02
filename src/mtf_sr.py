@@ -11,7 +11,7 @@ flips. A pivot exists only after its right-hand candles have closed. As in the s
 merges into the FIRST zone within its ATR tolerance regardless of role, and that zone keeps its
 current role (a support pivot can merge into a resistance zone). Pivots older than the 15m candles
 in hand are merged before the first of them; the role of such a zone is set by the first close
-found outside it.
+found outside it. 1H / 4H pivots are timed as on a LIVE chart (see _visible_ts).
 
 Events on the last closed 15m candle (BUY; SELL mirrors), judged on the zones as they stood when
 that candle opened:
@@ -196,8 +196,8 @@ def pivots_from_json(raw: str, tf: str) -> List[Pivot]:
 def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params) -> None:
     """Pine f_upsertZone: merge into the FIRST zone within the incoming pivot's ATR
     tolerance, regardless of role; the zone keeps its current support/resistance role.
-    A new zone is born at the pivot's chart-visibility time (HTF: one full period after
-    confirmation), so event scans never read candles from before the zone existed."""
+    A new zone is born at the pivot's chart-visibility time (see _visible_ts), so event scans
+    never read candles from before the zone existed."""
     half = v.atr * params.width_atr
     for z in zones:
         if abs(v.level - z.mid) <= v.atr * params.merge_atr:
@@ -217,17 +217,26 @@ def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params)
         del zones[:len(zones) - cap]
 
 def _visible_ts(v: Pivot) -> int:
-    """When the script first sees this pivot on a historical chart bar. The HTF security call
-    evaluates [ph[1], pl[1], atr[1], time[1]] and ta.change(htfTime) fires on the chart candle
-    that CLOSES the next HTF period, so an HTF pivot lands one full HTF period after the candle
-    that confirmed it. Chart-TF pivots appear on their confirming candle itself."""
-    return v.conf_ts + (0 if v.tf == TF_15M else TF_SEC[v.tf])
+    """Close time of the 15m candle on which a LIVE chart first sees this pivot. The HTF security
+    call evaluates [ph[1], pl[1], atr[1], time[1]], so ta.change(htfTime) fires on the first chart
+    candle of the next HTF period: one 15m candle after the HTF candle that confirmed the pivot.
+    Chart-TF pivots appear on their confirming candle itself.
+    A reloaded TradingView chart places HTF pivots one HTF period later than this."""
+    return v.conf_ts + (0 if v.tf == TF_15M else BAR_SEC)
 
 
 def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
            i: int, params: Params) -> Tuple[List[Zone], List[Zone]]:
     """Zone list after candle i-1 and after candle i. `piv` = pivots of every enabled timeframe."""
-    order = sorted(piv, key=lambda v: (_visible_ts(v), TF_SEC[v.tf], not v.res))
+    def arrival(v: Pivot) -> Tuple[int, int, int, bool]:
+        """The chart candle a pivot arrives on, then the script's order on one candle: chart TF,
+        1H, 4H, high before low. Across a 15m gap several HTF pivots can arrive together."""
+        seen = _visible_ts(v)
+        if seen <= int(ts[0]):                       # before the window: by the time it was known
+            return 0, seen, TF_SEC[v.tf], not v.res
+        return int(np.searchsorted(ts, seen - BAR_SEC)) + 1, 0, TF_SEC[v.tf], not v.res
+
+    order = sorted(piv, key=arrival)
     hh, ll, cc, tt = h[:i + 1].tolist(), l[:i + 1].tolist(), c[:i + 1].tolist(), ts[:i + 1].tolist()
     zones: List[Zone] = []
     before: List[Zone] = []
