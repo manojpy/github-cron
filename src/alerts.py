@@ -421,7 +421,10 @@ _MTF_KEY_OF: Dict[Tuple[str, str], str] = {
     (mtf_sr.BOUNCE, mtf_sr.SELL): "mtf_sr_bounce_sell",
 }
 MTF_SR_MARKS_FIELD = "MTFSR_MARKS"
-MTF_SR_CLAIM_SEC = 16 * 86400      # outlives the 1500-candle 15m window the events are judged in
+# Real S/R events only. Their claim name carries the event candle (breakout / bounce) or the
+# breaking candle (retest), so this is how long an event is REMEMBERED, not a rate limit: it
+# must outlive the window the live-break scan reconstructs breaks from.
+MTF_SR_CLAIM_SEC = 16 * 86400
 
 # (before, after, atr15) of one pair's zones at one candle; cleared by the loader every run.
 MtfState = Tuple[List[mtf_sr.Zone], List[mtf_sr.Zone], np.ndarray]
@@ -3868,6 +3871,10 @@ async def _log_watch_suppressed(sdb: RedisStateStore, pair: str, context: Dict[s
 # (pair, claim name, text, side, candle ts); sent by flush_pullback_watch().
 _MTF_TRIGGER_QUEUE: List[Tuple[str, str, str, str, int]] = []
 MTF_TRIGGER_LOG_FIELD = "mtfsr_trig"
+# Heads-up triggers: one message per pair, zone, side and type per day. This claim name carries
+# no candle, so the window IS a rate limit. The trigger log's retention and read filter use the
+# same span, so a log entry never outlives the claim it stands for.
+MTF_TRIGGER_CLAIM_SEC = 24 * 3600
 _MTF_TRIGGER_NAMES = {mtf_sr.BREAKOUT: "BREAKOUT", mtf_sr.RETEST: "RETEST", mtf_sr.BOUNCE: "BOUNCE"}
 
 def _mtf_trigger_claim(mode: str, side: str, zid: str) -> str:
@@ -3891,9 +3898,10 @@ async def _mtf_target_done(sdb: RedisStateStore, pair: str, side: str, ts: int) 
 
 async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
                                logger_pair: logging.Logger) -> int:
-    """Queue this candle's zone triggers for one pair. A side needs its Common Relaxed gate on the
+"""Queue this candle's zone triggers for one pair. A side needs its Common Relaxed gate on the
     same candle. Silent while a Recorded trade is open on the pair, and for a direction whose
-    target was already hit today. One message per pair, zone, side and type. Never raises."""
+    target was already hit today. One message per pair, zone, side and type per
+    MTF_TRIGGER_CLAIM_SEC (1 day). Never raises."""
     if not cfg.ENABLE_MTF_SR_ZONE_TRIGGERS or cfg.DRY_RUN_MODE or not sdb or sdb.degraded:
         return 0
     try:
@@ -3926,7 +3934,7 @@ async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
         done = {s: await _mtf_target_done(sdb, pair, s, ts) for s in {x.side for x in hits}}
         log_key = f"{MTF_TRIGGER_LOG_FIELD}:{pair}"
         log = [v for v in mtf_sr.parse_trigger_log(await sdb.get_metadata(log_key))
-               if v[5] >= ts - MTF_SR_CLAIM_SEC]
+               if v[5] >= ts - MTF_TRIGGER_CLAIM_SEC]
         queued = 0
         for x in hits:
             if done[x.side]:
@@ -3935,7 +3943,8 @@ async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
             for old in mtf_sr.renamed_zids(log, x):
                 # the old name is taken = that message went out; free = it never did
                 name = _mtf_trigger_claim(x.mode, x.side, old)
-                claim = await sdb.claim_recent_alert(pair, name, ts, window_sec=MTF_SR_CLAIM_SEC)
+                claim = await sdb.claim_recent_alert(
+                    pair, name, ts, window_sec=MTF_TRIGGER_CLAIM_SEC)
                 if claim is True:
                     await sdb.release_recent_alert(pair, name)
                 else:
@@ -3943,14 +3952,15 @@ async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
             if renamed:
                 continue
             name = _mtf_trigger_claim(x.mode, x.side, x.zid)
-            if await sdb.claim_recent_alert(pair, name, ts, window_sec=MTF_SR_CLAIM_SEC) is not True:
+            if await sdb.claim_recent_alert(
+                    pair, name, ts, window_sec=MTF_TRIGGER_CLAIM_SEC) is not True:
                 continue
             log.append([x.zid, x.mode, x.side, x.lo, x.hi, ts])
             _MTF_TRIGGER_QUEUE.append((pair, name, _mtf_trigger_text(pair, x, float(data_15m.close[i])), x.side, ts))
             queued += 1
             logger_pair.info(f"[{pair}] 📐 MTF S/R trigger | {x.mode} {x.side} | zone {x.zid} ({x.tfs})")
         if queued:
-            await sdb.set_metadata(log_key, json_dumps(log), ttl=MTF_SR_CLAIM_SEC)
+            await sdb.set_metadata(log_key, json_dumps(log), ttl=MTF_TRIGGER_CLAIM_SEC)
         return queued
     except Exception as e:
         logger_pair.warning(f"[{pair}] MTF S/R trigger failed (non-fatal): {e!r}")
