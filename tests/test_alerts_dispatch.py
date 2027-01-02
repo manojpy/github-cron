@@ -21,6 +21,7 @@ import feedback
 import outcome_storage
 import state
 import mtf_sr
+import pdhl
 from alert_advisor import AVOID, TAKE, WATCH, advise_pair
 from alerts import AlertPayload, dispatch_combined_alerts
 from gates import candle_spike_pct, candle_spike_veto
@@ -3021,3 +3022,181 @@ def test_replay_matches_pine_reference_bar_by_bar(seed, n, tfs, left, right, per
         assert_zones_equal(after, want, where=f"seed {seed} bar {k}")
 
 
+
+
+# ======================================================================
+# MTF S/R zone heads-up triggers (notification only)
+# ======================================================================
+def _zone(res, bot=99.0, top=101.0, tf="1H"):
+    return mtf_sr.Zone(f"{tf}:1:{'R' if res else 'S'}", top, bot, res, born_ts=0, tags=(tf,))
+
+
+def _trig(prev, o, c, h, l, zone, *, buy=True, sell=False, strong=True, warmup=100.0):
+    closes = np.array([warmup, prev, c], float)
+    out = mtf_sr.trigger_hits(
+        np.array([warmup, prev, o], float), closes, np.array([warmup, prev, h], float),
+        np.array([warmup, prev, l], float), np.array([900, 1800, 2700], np.int64), 2, [zone],
+        mtf_sr.Params(), buy=buy, sell=sell, strong_buy=strong, strong_sell=strong)
+    return [(x.mode, x.side) for x in out]
+
+
+def test_mtf_trigger_breakout_needs_close_inside_and_a_strong_candle():
+    r = _zone(True)
+    assert _trig(98.0, 98.5, 100.0, 100.1, 98.4, r, warmup=98.0) == [("breakout", "buy")]
+    assert _trig(98.0, 98.5, 100.0, 100.1, 98.4, r, strong=False, warmup=98.0) == []
+    assert _trig(98.0, 98.5, 101.5, 101.6, 98.4, r, warmup=98.0) == []      # closed above the zone
+    assert _trig(98.0, 100.5, 100.0, 100.6, 98.4, r, warmup=98.0) == []     # red candle
+    assert _trig(102.0, 101.5, 100.0, 101.6, 99.9, _zone(False), buy=False, sell=True,
+                 warmup=102.0) == [("breakout", "sell")]
+
+
+def test_mtf_trigger_retest_needs_a_live_break_else_bounce():
+    support = _zone(False)
+    # earlier close inside, no break on record: a red candle holding the zone is a bounce
+    assert _trig(101.4, 101.2, 100.5, 101.3, 99.5, support, warmup=101.4) == [("bounce", "buy")]
+    assert _trig(101.4, 101.2, 100.5, 101.3, 98.9, support, warmup=101.4) == []   # wick under
+    # broke up from below (98 -> 102), now a red candle back inside holding the zone
+    assert _trig(102.0, 101.2, 100.5, 101.3, 99.5, support, warmup=98.0) == [("retest", "buy")]
+    assert _trig(101.4, 101.2, 100.5, 101.3, 99.5, _zone(False, tf="15M"), warmup=101.4) == []
+
+
+def _pin_trigger(monkeypatch, *, relaxed=True, open_trade=None):
+    import gates
+    for k, v in (("ENABLE_MTF_SR_ZONE_TRIGGERS", True), ("ENABLE_MTF_SR_ZONE_TRIGGER_BUY", True),
+                 ("ENABLE_MTF_SR_ZONE_TRIGGER_SELL", False), ("DRY_RUN_MODE", False)):
+        monkeypatch.setattr(cfg, k, v)
+    hit = mtf_sr.Hit("breakout", "buy", "1H:1:R", 99.0, 101.0, 1, "1H", False, 2700, 0)
+    monkeypatch.setitem(gates.LEGACY_COMMON_SNAPSHOT, "X", {
+        "i15": 0, "ts": 2700, "buy_relaxed": relaxed, "sell_relaxed": False,
+        "buy_wick_ratio": 0.1, "sell_wick_ratio": 0.9})
+    monkeypatch.setattr(A, "candle_spike_veto", lambda *a: (False, ""))
+    monkeypatch.setattr(A, "mtf_sr_zone_state", lambda *a: ([], None, None, None))
+    monkeypatch.setattr(A, "detect_reversal_candle_pattern_with_context", lambda *a: (False, False, None, 0))
+    monkeypatch.setattr(A, "_mtf_mode_on", lambda mode: True)
+    monkeypatch.setattr(mtf_sr, "trigger_hits", lambda *a, **k: [hit] if k["buy"] else [])
+    one = np.array([100.0])
+    data = NS(ts=np.array([2700], np.int64), open=one, high=one, low=one, close=one)
+    calls: Dict[str, list] = {"claims": [], "released": []}
+
+    class Sdb:
+        degraded = False
+        async def get_active_trade(self, pair): return open_trade
+        async def get_metadata(self, key): return calls.get(key)
+        async def set_metadata(self, key, value, ttl=None): calls[key] = value
+        async def release_recent_alert(self, pair, name): calls["released"].append(name)
+        async def claim_recent_alert(self, pair, name, ts, window_sec=None):
+            new = name not in calls["claims"]
+            if new:
+                calls["claims"].append(name)
+            return new
+
+    A._MTF_TRIGGER_QUEUE.clear()
+    return data, Sdb(), calls
+
+
+def test_mtf_trigger_queues_once_and_respects_gate_and_open_trade(monkeypatch):
+    data, sdb, calls = _pin_trigger(monkeypatch)
+    assert asyncio.run(A.send_mtf_sr_triggers("X", data, sdb, LOG)) == 1
+    assert "Heads\\-up only" in A._MTF_TRIGGER_QUEUE[0][2]
+    assert asyncio.run(A.send_mtf_sr_triggers("X", data, sdb, LOG)) == 0
+    for kwargs in ({"relaxed": False}, {"open_trade": {"alert_key": "x"}}):
+        data, sdb, calls = _pin_trigger(monkeypatch, **kwargs)
+        assert asyncio.run(A.send_mtf_sr_triggers("X", data, sdb, LOG)) == 0 and not calls["claims"]
+    A._MTF_TRIGGER_QUEUE.clear()
+
+
+# ======================================================================
+# PDH / PDL breakout + retest
+# ======================================================================
+_PD_DAY = 20000
+
+
+def _pd_series(today):
+    """Last candle of yesterday, then today's (open, high, low, close) candles."""
+    rows = [(99.0, 99.5, 98.5, 99.0)] + list(today)
+    o, h, l, c = (np.array([r[k] for r in rows], float) for k in range(4))
+    ts = np.array([_PD_DAY * 86400 + 900 * (k - 1) for k in range(len(rows))], np.int64)
+    return o, h, l, c, ts
+
+
+def _pd_scan(today, buy=True):
+    o, h, l, c, ts = _pd_series(today)
+    if not buy:
+        o, h, l, c = 200 - o, 200 - l, 200 - h, 200 - c
+    # PDH zone 100.5-101.5; the mirrored prices (200 - x) make PDL zone 98.5-99.5
+    levels = pdhl.Levels(_PD_DAY, 101.0, 99.0, 0.5)
+    return pdhl.scan(o, h, l, c, ts, len(c) - 1, levels, buy)
+
+
+_BREAK = (99.0, 102.5, 99.0, 102.0)
+_RETEST = (101.8, 102.6, 101.0, 102.5)
+
+
+def test_pdhl_breakout_then_retest_both_sides():
+    for buy in (True, False):
+        s = _pd_scan([_BREAK, _RETEST], buy)
+        assert s.status == pdhl.WAITING and s.retest and s.breakout_ts == _PD_DAY * 86400
+        assert not _pd_scan([_BREAK], buy).retest                  # never on the breakout candle
+        assert not _pd_scan([_BREAK, (102.0, 103.0, 101.8, 102.9)], buy).retest   # no zone touch
+        assert not _pd_scan([_BREAK, (101.8, 102.6, 101.0, 101.4)], buy).retest   # closed inside
+
+
+def test_pdhl_wick_through_the_zone_cancels_until_a_fresh_breakout():
+    for buy in (True, False):
+        pierced = (101.8, 102.0, 100.4, 101.9)
+        assert _pd_scan([_BREAK, pierced], buy).status == pdhl.INVALIDATED
+        assert not _pd_scan([_BREAK, pierced, _RETEST], buy).retest
+        again = _pd_scan([_BREAK, pierced, (101.9, 102.0, 99.9, 100.0), (100.0, 102.2, 99.9, 102.0),
+                          _RETEST], buy)
+        assert again.status == pdhl.WAITING and again.retest
+        edge = _pd_scan([_BREAK, (101.8, 102.0, 100.5, 101.9)], buy)        # low == zone bottom is ok
+        assert edge.status == pdhl.WAITING and edge.retest
+        # the candle that pierces the zone can itself be the fresh breakout
+        both = _pd_scan([_BREAK, (101.8, 102.0, 101.0, 101.2), (101.2, 102.2, 100.0, 102.0), _RETEST], buy)
+        assert both.status == pdhl.WAITING and both.retest
+
+
+def test_pdhl_fails_closed_on_gaps_and_builds_from_yesterday_only():
+    o, h, l, c, ts = _pd_series([_BREAK, _RETEST])
+    gap = ts.copy()
+    gap[-1] += 900
+    levels = pdhl.Levels(_PD_DAY, 101.0, 99.0, 0.5)
+    assert pdhl.scan(o, h, l, c, gap, 2, levels, True).status == pdhl.UNAVAILABLE
+    n = 150
+    t = np.arange(_PD_DAY * 86400 - 900 * n, _PD_DAY * 86400, 900, dtype=np.int64)
+    flat = np.full(n, 100.0)
+    daily = {"timestamp": np.array([(_PD_DAY - 1) * 86400]), "high": np.array([101.0]),
+             "low": np.array([99.0])}
+    built = pdhl.build_levels(daily, flat + 1, flat - 1, flat, t, _PD_DAY, 0.25)
+    assert built == pdhl.Levels(_PD_DAY, 101.0, 99.0, 0.5)
+    assert pdhl.levels_from_json(pdhl.levels_to_json(built), _PD_DAY) == built
+    with pytest.raises(ValueError):
+        pdhl.levels_from_json(pdhl.levels_to_json(built), _PD_DAY + 1)
+    assert pdhl.build_levels(daily, flat + 1, flat - 1, flat, t, _PD_DAY + 1, 0.25) is None
+    assert pdhl.build_levels(daily, (flat + 1)[:-1], (flat - 1)[:-1], flat[:-1], t[:-1], _PD_DAY, 0.25) is None
+
+
+def test_pdhl_gate_is_cpr_only_and_claimed_once_a_day(monkeypatch):
+    import alert_registry
+    import gates
+    assert alert_registry.PDHL_KEYS <= {d.key for d in A.ALERT_DEFINITIONS} & set(alert_registry.ALERT_KEYS)
+    monkeypatch.setattr(cfg, "ENABLE_PDHL_RETEST_ALERTS", True)
+    hit = pdhl.Setup(pdhl.WAITING, 900, 0, True)
+    monkeypatch.setitem(pdhl.SETUPS, "X", {"ts": 2700, "buy": hit, "sell": pdhl.Setup()})
+    snap = {"i15": 5, "ts": 2700, "cpr_ok": True}
+    monkeypatch.setitem(gates.LEGACY_COMMON_SNAPSHOT, "X", snap)
+    assert gates.pdhl_filters_open("X", 5) == (True, False)
+    monkeypatch.setitem(gates.LEGACY_COMMON_SNAPSHOT, "X", {**snap, "cpr_ok": False})
+    assert gates.pdhl_filters_open("X", 5) == (False, False)
+    taken = set()
+
+    class Sdb:
+        async def claim_recent_alert(self, pair, name, ts, window_sec=None):
+            new = name not in taken
+            taken.add(name)
+            return new
+
+    items = [("t", "", "pdh_retest_buy"), ("other", "", "ppo_up")]
+    assert asyncio.run(A._pdhl_claim(Sdb(), "X", list(items), 86400)) == (["pdhl:retest:buy:1"], items)
+    assert asyncio.run(A._pdhl_claim(Sdb(), "X", list(items), 87300)) == ([], [items[1]])
+    assert A._pdhl_fired_changes("X", ["pdh_retest_buy"], 87300) == [("X:PDHL_FIRED_buy", "1", None)]
