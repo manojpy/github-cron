@@ -13,7 +13,6 @@ from fetcher import (
     PriceData, detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array,
     validate_candle_for_alerts,
 )
-)
 import day_limits
 import pdhl
 from state import RedisStateStore, _blanket_reset_pair
