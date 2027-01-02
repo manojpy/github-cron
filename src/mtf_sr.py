@@ -14,8 +14,9 @@ already known on the chart's first candle is never used. The chart is the last M
 closed 15m candles, so set that to the bar count of the TradingView chart being compared.
 1H / 4H pivots are timed as on a LIVE chart (see _visible_ts).
 
-Events on the last closed 15m candle (BUY; SELL mirrors), judged on the zones as they stood when
-that candle opened:
+Events on the last closed 15m candle (BUY; SELL mirrors), judged on that candle's zones as the
+script has them: pivots that arrive on it are merged in and its touches counted, but its support /
+resistance flips are not yet applied:
   breakout  resistance; previous close at or below the zone, this close above it (1H / 4H zones can
             be allowed two candles: below, then inside, then above).
   retest    after such a breakout, this candle dips into the zone and closes above it. Once per break.
@@ -137,6 +138,8 @@ def chart_window(older: Optional[Bars], recent: Bars, chart_bars: int) -> Tuple[
     if older is None:
         return recent, 0
     end = int(np.searchsorted(older[4], recent[4][0]))
+    if end == len(older[4]):        # no overlap: candles may be missing at the join, do not splice
+        return recent, 0
     start = max(0, end - max(0, chart_bars - len(recent[4])))
     if start == end:
         return recent, 0
@@ -148,7 +151,8 @@ def rebase(zones: List["Zone"], offset: int) -> List["Zone"]:
     """The zones with their bar numbers counted from candle `offset` of the replayed chart."""
     if not offset:
         return zones
-    return [replace(z, geometry=[(g[0] - offset, g[1], g[2], g[3]) for g in z.geometry])
+    return [replace(z, last_touch=z.last_touch - offset,
+                    geometry=[(g[0] - offset, g[1], g[2], g[3]) for g in z.geometry])
             for z in zones]
 
 
@@ -304,7 +308,8 @@ def _visible_ts(v: Pivot) -> int:
 
 def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
            i: int, params: Params) -> Tuple[List[Zone], List[Zone]]:
-    """Zone list after candle i-1 and after candle i. `piv` = pivots of every enabled timeframe."""
+    """Zone list on candle i before and after its role flips. The first includes the pivots that
+    arrive on candle i and its touches. `piv` = pivots of every enabled timeframe."""
     def arrival(v: Pivot) -> Tuple[int, int, bool]:
         """The chart candle a pivot arrives on, then the script's order on one candle: chart TF,
         1H, 4H, high before low. Across a 15m gap several HTF pivots can arrive together."""
@@ -318,8 +323,6 @@ def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np
     while p < n and _visible_ts(order[p]) <= tt[0] + BAR_SEC:       # never seen by the script
         p += 1
     for k in range(i + 1):
-        if k == i:
-            before = [replace(z, geometry=list(z.geometry)) for z in zones]
         close_ts = tt[k] + BAR_SEC
         while p < n and _visible_ts(order[p]) <= close_ts:
             _upsert(zones, order[p], k, params)
@@ -331,6 +334,10 @@ def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np
             if low <= top and high >= bot and k > z.last_touch + params.right:
                 z.touches += 1
                 z.last_touch = k
+        if k == i:                          # pivots and touches in, role flips not yet
+            before = [replace(z, geometry=list(z.geometry)) for z in zones]
+        for z in zones:
+            top, bot = z.top, z.bot
             if z.res:
                 if close > top and prev <= top:
                     z.res, z.flipped = False, True

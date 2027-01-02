@@ -501,6 +501,9 @@ def mtf_sr_zone_state(pair: str, data_15m: Any, i: int) -> Optional[MtfState]:
                       data_15m.close[:i + 1], data_15m.ts[:i + 1].astype(np.int64))
             (_, o_h, o_l, o_c, o_t), off = mtf_sr.chart_window(
                 mtf_sr.OLDER_15M.get(pair), recent, int(cfg.MTF_SR_CHART_BARS))
+            older = mtf_sr.OLDER_15M.get(pair)
+            if older is not None and older[4][-1] < recent[4][0]:
+                logger.warning(f"[{pair}] MTF S/R: older 15m candles do not reach the live ones, not used")
             piv = [v for tf in higher for v in cached[tf]]
             if mtf_sr.TF_15M in params.timeframes:
                 piv += mtf_sr.pivots(o_h, o_l, o_c, o_t, mtf_sr.TF_15M, params)
