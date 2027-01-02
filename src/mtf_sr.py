@@ -9,9 +9,10 @@ Zones. As in the script, the confirmed pivots of all enabled timeframes go into 
 the order they became known, and the closed 15m candles drive touches and support / resistance
 flips. A pivot exists only after its right-hand candles have closed. As in the script, a pivot
 merges into the FIRST zone within its ATR tolerance regardless of role, and that zone keeps its
-current role (a support pivot can merge into a resistance zone). Pivots older than the 15m candles
-in hand are merged before the first of them; the role of such a zone is set by the first close
-found outside it. 1H / 4H pivots are timed as on a LIVE chart (see _visible_ts).
+current role (a support pivot can merge into a resistance zone). As in the script, a pivot that was
+already known on the chart's first candle is never used. The chart is the last MTF_SR_CHART_BARS
+closed 15m candles, so set that to the bar count of the TradingView chart being compared.
+1H / 4H pivots are timed as on a LIVE chart (see _visible_ts).
 
 Events on the last closed 15m candle (BUY; SELL mirrors), judged on the zones as they stood when
 that candle opened:
@@ -39,7 +40,8 @@ TF_15M, TF_1H, TF_4H = "15m", "1H", "4H"
 TF_SEC: Dict[str, int] = {TF_15M: BAR_SEC, TF_1H: 3600, TF_4H: 14400}
 HTF_RESOLUTION: Dict[str, str] = {TF_1H: "60", TF_4H: "240"}
 HTF_HISTORY: Dict[str, int] = {TF_1H: 1500, TF_4H: 1000}
-MIN_HTF_BARS = 100                # a shorter unbroken run of HTF candles is "unavailable"
+MIN_HTF_BARS = 100                # a shorter HTF history is "unavailable"
+HTF_WARMUP = 250                  # HTF candles kept before the chart starts (pivot + ATR warm-up)
 CACHE_SCHEMA = 1                  # bump when pivot detection or the stored layout changes
 GAP_ATR = 1.1                     # the script's minimum gap between two drawn zones (x 15m ATR)
 
@@ -82,7 +84,6 @@ class Zone:
     flipped: bool = False
     tags: Tuple[str, ...] = ()
     last_touch: int = 0           # 15m bar index
-    seeded: bool = True           # False until a pre-window zone has had its role set
     geometry: List[Tuple[int, float, float, Tuple[str, ...]]] = field(
         default_factory=list
     )                             # (effective 15m bar, top, bot, timeframe tags)
@@ -119,6 +120,36 @@ class Hit:
 
 # This run's HTF pivots: symbol -> timeframe -> pivots. A missing timeframe = unavailable.
 HTF_PIVOTS: Dict[str, Dict[str, List[Pivot]]] = {}
+
+# (open, high, low, close, ts) of one run of candles.
+Bars = Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+# This run's 15m candles from before the ones the bot evaluates: symbol -> Bars.
+OLDER_15M: Dict[str, Bars] = {}
+
+
+def htf_limit(tf: str, chart_bars: int) -> int:
+    """HTF candles to fetch so their pivots cover the whole 15m chart."""
+    return max(HTF_HISTORY[tf], chart_bars * BAR_SEC // TF_SEC[tf] + HTF_WARMUP)
+
+
+def chart_window(older: Optional[Bars], recent: Bars, chart_bars: int) -> Tuple[Bars, int]:
+    """`recent` with as many older candles in front as the chart holds, and how many were added."""
+    if older is None:
+        return recent, 0
+    end = int(np.searchsorted(older[4], recent[4][0]))
+    start = max(0, end - max(0, chart_bars - len(recent[4])))
+    if start == end:
+        return recent, 0
+    o, h, l, c, ts = (np.concatenate((a[start:end], b)) for a, b in zip(older, recent))
+    return (o, h, l, c, ts), end - start
+
+
+def rebase(zones: List["Zone"], offset: int) -> List["Zone"]:
+    """The zones with their bar numbers counted from candle `offset` of the replayed chart."""
+    if not offset:
+        return zones
+    return [replace(z, geometry=[(g[0] - offset, g[1], g[2], g[3]) for g in z.geometry])
+            for z in zones]
 
 
 def atr_rma(h: np.ndarray, l: np.ndarray, c: np.ndarray, length: int) -> np.ndarray:
@@ -235,7 +266,7 @@ def _geometry_at(z: Zone, bar: int) -> Optional[Tuple[float, float, Tuple[str, .
     _, top, bot, tags = z.geometry[lo - 1]
     return top, bot, tags
 
-def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params) -> None:
+def _upsert(zones: List[Zone], v: Pivot, bar: int, params: Params) -> None:
     """Pine f_upsertZone: merge into the FIRST zone within the incoming pivot's ATR
     tolerance, regardless of role; the zone keeps its current support/resistance role.
     A new zone is born at the pivot's chart-visibility time (see _visible_ts), so event scans
@@ -254,7 +285,7 @@ def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params)
             return
     
     zid = f"{v.tf}:{v.origin_ts}:{'R' if v.res else 'S'}"
-    z = Zone(zid, v.level + half, v.level - half, v.res, _visible_ts(v), tags=(v.tf,), last_touch=bar, seeded=seeded)
+    z = Zone(zid, v.level + half, v.level - half, v.res, _visible_ts(v), tags=(v.tf,), last_touch=bar)
     _record_geometry(z, bar)
     zones.append(z)
     cap = params.per_side * 8
@@ -264,7 +295,8 @@ def _upsert(zones: List[Zone], v: Pivot, bar: int, seeded: bool, params: Params)
 def _visible_ts(v: Pivot) -> int:
     """Close time of the 15m candle on which a LIVE chart first sees this pivot. The HTF security
     call evaluates [ph[1], pl[1], atr[1], time[1]], so ta.change(htfTime) fires on the first chart
-    candle of the next HTF period: one 15m candle after the HTF candle that confirmed the pivot.
+    candle of the next HTF period: one 15m candle after the HTF candle that confirmed the pivot
+    (ta.change is also false on the chart's very first candle, see replay).
     Chart-TF pivots appear on their confirming candle itself.
     A reloaded TradingView chart places HTF pivots one HTF period later than this."""
     return v.conf_ts + (0 if v.tf == TF_15M else BAR_SEC)
@@ -273,28 +305,24 @@ def _visible_ts(v: Pivot) -> int:
 def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np.ndarray,
            i: int, params: Params) -> Tuple[List[Zone], List[Zone]]:
     """Zone list after candle i-1 and after candle i. `piv` = pivots of every enabled timeframe."""
-    def arrival(v: Pivot) -> Tuple[int, int, int, bool]:
+    def arrival(v: Pivot) -> Tuple[int, int, bool]:
         """The chart candle a pivot arrives on, then the script's order on one candle: chart TF,
         1H, 4H, high before low. Across a 15m gap several HTF pivots can arrive together."""
-        seen = _visible_ts(v)
-        if seen <= int(ts[0]):                       # before the window: by the time it was known
-            return 0, seen, TF_SEC[v.tf], not v.res
-        return int(np.searchsorted(ts, seen - BAR_SEC)) + 1, 0, TF_SEC[v.tf], not v.res
+        return int(np.searchsorted(ts, _visible_ts(v) - BAR_SEC)), TF_SEC[v.tf], not v.res
 
     order = sorted(piv, key=arrival)
     hh, ll, cc, tt = h[:i + 1].tolist(), l[:i + 1].tolist(), c[:i + 1].tolist(), ts[:i + 1].tolist()
     zones: List[Zone] = []
     before: List[Zone] = []
     n, p = len(order), 0
-    while p < n and _visible_ts(order[p]) <= tt[0]:
-        _upsert(zones, order[p], 0, False, params)
+    while p < n and _visible_ts(order[p]) <= tt[0] + BAR_SEC:       # never seen by the script
         p += 1
     for k in range(i + 1):
         if k == i:
             before = [replace(z, geometry=list(z.geometry)) for z in zones]
         close_ts = tt[k] + BAR_SEC
         while p < n and _visible_ts(order[p]) <= close_ts:
-            _upsert(zones, order[p], k, True, params)
+            _upsert(zones, order[p], k, params)
             p += 1
         high, low, close = hh[k], ll[k], cc[k]
         prev = cc[k - 1] if k else close
@@ -303,10 +331,6 @@ def replay(piv: List[Pivot], h: np.ndarray, l: np.ndarray, c: np.ndarray, ts: np
             if low <= top and high >= bot and k > z.last_touch + params.right:
                 z.touches += 1
                 z.last_touch = k
-            if not z.seeded:
-                if close > top or close < bot:
-                    z.res, z.seeded = close < bot, True
-                continue
             if z.res:
                 if close > top and prev <= top:
                     z.res, z.flipped = False, True

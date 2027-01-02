@@ -481,7 +481,8 @@ def mtf_sr_params() -> mtf_sr.Params:
 
 def mtf_sr_zone_state(pair: str, data_15m: Any, i: int) -> Optional[MtfState]:
     """The pair's zones around closed 15m candle `i`, or None when an enabled timeframe has no
-    pivots this run (fail closed for S/R events). Never raises."""
+    pivots this run (fail closed for S/R events). The zones are replayed over MTF_SR_CHART_BARS
+    candles; their bar numbers and the ATR are returned on `data_15m`'s index. Never raises."""
     if i < 2:
         return None
     key = (pair, int(data_15m.ts[i]))
@@ -493,13 +494,16 @@ def mtf_sr_zone_state(pair: str, data_15m: Any, i: int) -> Optional[MtfState]:
         cached = mtf_sr.HTF_PIVOTS.get(pair) or {}
         higher = [tf for tf in params.timeframes if tf != mtf_sr.TF_15M]
         if params.timeframes and all(tf in cached for tf in higher):
-            o_h, o_l = data_15m.high[:i + 1], data_15m.low[:i + 1]
-            o_c, o_t = data_15m.close[:i + 1], data_15m.ts[:i + 1].astype(np.int64)
+            recent = (data_15m.open[:i + 1], data_15m.high[:i + 1], data_15m.low[:i + 1],
+                      data_15m.close[:i + 1], data_15m.ts[:i + 1].astype(np.int64))
+            (_, o_h, o_l, o_c, o_t), off = mtf_sr.chart_window(
+                mtf_sr.OLDER_15M.get(pair), recent, int(cfg.MTF_SR_CHART_BARS))
             piv = [v for tf in higher for v in cached[tf]]
             if mtf_sr.TF_15M in params.timeframes:
                 piv += mtf_sr.pivots(o_h, o_l, o_c, o_t, mtf_sr.TF_15M, params)
-            before, after = mtf_sr.replay(piv, o_h, o_l, o_c, o_t, i, params)
-            state = (before, after, mtf_sr.atr_rma(o_h, o_l, o_c, params.atr_len))
+            before, after = mtf_sr.replay(piv, o_h, o_l, o_c, o_t, i + off, params)
+            state = (mtf_sr.rebase(before, off), mtf_sr.rebase(after, off),
+                     mtf_sr.atr_rma(o_h, o_l, o_c, params.atr_len)[off:])
     except Exception as exc:
         logger.warning(f"[{pair}] MTF S/R zones failed: {exc!r}")
     MTF_SR_STATE[key] = state
@@ -3874,8 +3878,8 @@ def _mtf_trigger_text(pair: str, x: mtf_sr.Hit, close: float) -> str:
     icon = "🔥🚀" if buy else "🚨☄️"
     end = x.candle_ts + mtf_sr.BAR_SEC
     return "\n".join(escape_markdown_v2(line) for line in (
-        f"{icon} {x.side.upper()} {_MTF_TRIGGER_NAMES[x.mode]} TRIGGER | {pair}",
-        "Heads-up only: not an entry and not a recorded trade.",
+        f"{icon}{pair} | {x.side.upper()} {_MTF_TRIGGER_NAMES[x.mode]} TRIGGER",
+        "Heads-up only: Not Recorded",
         f"{x.tfs} zone {_format_price(x.lo)} – {_format_price(x.hi)} | close {_format_price(close)}",
         f"15m candle closed {format_ist_time(end, '%H:%M IST')}",
     ))

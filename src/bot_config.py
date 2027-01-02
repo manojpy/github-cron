@@ -117,6 +117,7 @@ class BotConfig(BaseModel):
     ENABLE_MTF_SR_TF_4H: bool = Field(default=False, description="MTF S/R: zones from 4H pivots")
     MTF_SR_BREAKOUT_ONE_CANDLE_1H: bool = Field(default=True, description="MTF S/R: a 1H zone breakout must cross the whole zone in one 15m candle. False = two candles allowed (below, inside, above). 15m zones are always one candle; a merged zone allows two only if each of its timeframes does")
     MTF_SR_BREAKOUT_ONE_CANDLE_4H: bool = Field(default=True, description="MTF S/R: as above, for 4H zones")
+    MTF_SR_CHART_BARS: int = Field(default=5000, ge=1500, le=20000, description="MTF S/R: 15m candles the zones are built from. Set it to the bar count of your TradingView 15m chart; zones from pivots older than that are not used, as in the script")
     MTF_SR_PIVOT_LEFT: int = Field(default=8, ge=2, le=50, description="MTF S/R: pivot left bars (script input)")
     MTF_SR_PIVOT_RIGHT: int = Field(default=8, ge=2, le=50, description="MTF S/R: pivot right bars (script input)")
     MTF_SR_ATR_LENGTH: int = Field(default=14, ge=5, le=100, description="MTF S/R: ATR length (script input)")

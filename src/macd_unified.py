@@ -59,6 +59,8 @@ from alert_registry import ALERT_KEYS, BUY_ALERT_KEYS, keys_for, is_own_book_key
 from elliott_alerts import run_elliott_scan
 
 _pair_eval_counter = 0
+MTF_FETCH_CHUNK = 1500             # candles per history request
+MTF_CHART_OVERLAP = 100            # older and live 15m candles overlap by this many
 STALE_NOTICE_COOLDOWN_SEC = 7200   # repeat a stale-candle Telegram notice at most every 2h
 _CLUSTER_CACHE_MISS = object()
 
@@ -197,26 +199,84 @@ async def _load_pdhl(state_db: RedisStateStore, parsed_cache: Dict[str, Any], re
         pdhl.SETUPS.clear()
         logger.warning(f"PDH/PDL unavailable this run: {e!r}")
 
+async def _fetch_mtf_bars(fetcher: DataFetcher, symbol: str, resolution: str, sec: int, count: int,
+                          end_time: int) -> Optional[mtf_sr.Bars]:
+    """Up to `count` candles before `end_time`, asked for in pieces of MTF_FETCH_CHUNK. None when
+    any piece fails; a piece from before the pair was listed is just empty."""
+    requests = []
+    for done in range(0, count, MTF_FETCH_CHUNK):
+        requests.append(fetcher.fetch_candles(
+            symbol, resolution, min(MTF_FETCH_CHUNK, count - done), end_time - done * sec))
+    parts = []
+    for response in await asyncio.gather(*requests):
+        if not isinstance(response, dict):
+            return None
+        result = response.get("result") or {}
+        if "t" in result and not result["t"]:
+            continue
+        data = parse_candles_to_numpy(response, label=f"{symbol} {resolution}")
+        if data is None:
+            return None
+        parts.append((data.open, data.high, data.low, data.close, data.ts.astype(np.int64)))
+    if not parts:
+        return None
+    o, h, l, c, ts = (np.concatenate(columns) for columns in zip(*parts))
+    ts, first = np.unique(ts, return_index=True)              # sorted; the pieces overlap a little
+    return o[first], h[first], l[first], c[first], ts
+
+async def _load_mtf_sr_chart(fetcher: DataFetcher, symbols: List[str], signal_open: int,
+                             chart_bars: int) -> None:
+    """The 15m candles between the chart's first one and the ones the bot already evaluates. A pair
+    whose older candles cannot be read falls back to the shorter history. Never raises."""
+    have = Constants.FETCH_LIMIT_15M - MTF_CHART_OVERLAP
+    if chart_bars <= Constants.FETCH_LIMIT_15M:
+        return
+
+    async def load(symbol: str) -> bool:
+        try:
+            bars = await _fetch_mtf_bars(
+                fetcher, symbol, "15", mtf_sr.BAR_SEC, chart_bars - have,
+                signal_open - have * mtf_sr.BAR_SEC)
+            if bars is not None:
+                mtf_sr.OLDER_15M[symbol] = bars
+                return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(f"[{symbol}] MTF S/R older 15m candles failed: {exc!r}")
+        return False
+
+    ok = await asyncio.gather(*[load(s) for s in symbols])
+    if not all(ok):
+        logger.warning(f"MTF S/R: {ok.count(False)} pair(s) without older 15m candles, "
+                       f"zones use about {Constants.FETCH_LIMIT_15M} candles")
+
 async def _load_mtf_sr(fetcher: DataFetcher, state_db: RedisStateStore, symbols: List[str],
                        reference_time: int) -> None:
     """Fill mtf_sr.HTF_PIVOTS for this run. The 1H / 4H pivots of a pair are built once per 1H / 4H
     candle and cached; other runs only read them. One batched read and one batched write. A pair
-    missing an enabled timeframe raises no S/R events and no zone block this run. Never raises."""
+    missing an enabled timeframe raises no S/R events and no zone block this run. Also fills
+    mtf_sr.OLDER_15M when the chart is longer than the 15m history the bot evaluates. Never raises."""
     mtf_sr.HTF_PIVOTS.clear()
+    mtf_sr.OLDER_15M.clear()
     MTF_SR_STATE.clear()
     try:
         params = mtf_sr_params()
         higher = [tf for tf in params.timeframes if tf != mtf_sr.TF_15M]
+        signal_open = reference_time // mtf_sr.BAR_SEC * mtf_sr.BAR_SEC - mtf_sr.BAR_SEC
+        chart_bars = int(cfg.MTF_SR_CHART_BARS)
+        await _load_mtf_sr_chart(fetcher, symbols, signal_open, chart_bars)
         if not higher:
             return
-        signal_open = reference_time // mtf_sr.BAR_SEC * mtf_sr.BAR_SEC - mtf_sr.BAR_SEC
         version = f"v{mtf_sr.CACHE_SCHEMA}:{params.left}:{params.right}:{params.atr_len}"
         keys: Dict[Tuple[str, str], Tuple[str, int]] = {}
+        limits = {tf: mtf_sr.htf_limit(tf, chart_bars) for tf in higher}
         for tf in higher:
             # HTF candles closed when the signal candle opened: nothing forming can get in.
             anchor = signal_open // mtf_sr.TF_SEC[tf] * mtf_sr.TF_SEC[tf]
             for symbol in symbols:
-                keys[(symbol, tf)] = (f"mtfsr:{version}:{symbol}:{tf}:{anchor}", anchor)
+                size = "" if limits[tf] == mtf_sr.HTF_HISTORY[tf] else f":{limits[tf]}"
+                keys[(symbol, tf)] = (f"mtfsr:{version}:{symbol}:{tf}:{anchor}{size}", anchor)
         cached = await state_db.batch_get_metadata([k for k, _ in keys.values()])
         misses: List[Tuple[str, str]] = []
         for (symbol, tf), (key, _) in keys.items():
@@ -232,18 +292,17 @@ async def _load_mtf_sr(fetcher: DataFetcher, state_db: RedisStateStore, symbols:
         async def build(symbol: str, tf: str) -> Optional[str]:
             try:
                 sec, anchor = mtf_sr.TF_SEC[tf], keys[(symbol, tf)][1]
-                response = await fetcher.fetch_candles(
-                    symbol, mtf_sr.HTF_RESOLUTION[tf], mtf_sr.HTF_HISTORY[tf], anchor)
-                if not isinstance(response, dict):
+                bars = await _fetch_mtf_bars(
+                    fetcher, symbol, mtf_sr.HTF_RESOLUTION[tf], sec, limits[tf], anchor)
+                if bars is None:
                     return None
-                data = parse_candles_to_numpy(response, label=f"{symbol} {tf}")
-                if data is None:
-                    return None
-                run = mtf_sr.contiguous_tail(data.ts, sec, anchor - sec)
-                if run is None or len(data.ts[run]) < mtf_sr.MIN_HTF_BARS:
+                _, high, low, close, ts = bars
+                # gaps are kept, as the script keeps them; only a missing last candle is fatal
+                end = int(np.searchsorted(ts, anchor - sec, side="right"))
+                if end < mtf_sr.MIN_HTF_BARS or ts[end - 1] != anchor - sec:
                     return None
                 found = await asyncio.to_thread(
-                    mtf_sr.pivots, data.high[run], data.low[run], data.close[run], data.ts[run], tf, params)
+                    mtf_sr.pivots, high[:end], low[:end], close[:end], ts[:end], tf, params)
                 mtf_sr.HTF_PIVOTS.setdefault(symbol, {})[tf] = found
                 return mtf_sr.pivots_to_json(found)
             except asyncio.CancelledError:
@@ -966,6 +1025,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             _load_mtf_sr(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
     else:
         mtf_sr.HTF_PIVOTS.clear()
+        mtf_sr.OLDER_15M.clear()
         MTF_SR_STATE.clear()
     if fetch_daily and daily_symbols:
         day_key = get_utc_date_key(reference_time)
