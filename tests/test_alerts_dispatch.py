@@ -3110,6 +3110,29 @@ def test_mtf_trigger_queues_once_and_respects_gate_and_open_trade(monkeypatch):
         assert asyncio.run(A.send_mtf_sr_triggers("X", data, sdb, LOG)) == 0 and not calls["claims"]
     A._MTF_TRIGGER_QUEUE.clear()
 
+def test_mtf_trigger_dedup_window_is_one_day(monkeypatch):
+    """Heads-ups repeat after a day; the real S/R event claims keep their long memory."""
+    assert A.MTF_TRIGGER_CLAIM_SEC == 86400
+    assert A.MTF_SR_CLAIM_SEC == 16 * 86400
+    data, sdb, calls = _pin_trigger(monkeypatch)
+    windows: List[int] = []
+    ttls: List[int] = []
+    _claim, _set = sdb.claim_recent_alert, sdb.set_metadata
+
+    async def claim(pair, name, ts, window_sec=None):
+        windows.append(int(window_sec))
+        return await _claim(pair, name, ts, window_sec=window_sec)
+
+    async def set_meta(key, value, ttl=None):
+        ttls.append(int(ttl))
+        return await _set(key, value, ttl=ttl)
+
+    sdb.claim_recent_alert, sdb.set_metadata = claim, set_meta
+    assert asyncio.run(A.send_mtf_sr_triggers("X", data, sdb, LOG)) == 1
+    assert windows and all(w == 86400 for w in windows)
+    assert ttls == [86400]
+    A._MTF_TRIGGER_QUEUE.clear()
+
 
 # ======================================================================
 # PDH / PDL breakout + retest
