@@ -13,6 +13,8 @@ import asyncio
 import json
 import logging
 import time
+import fnmatch
+from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 import numpy as np
 import pytest
@@ -21,12 +23,14 @@ import feedback
 import outcome_storage
 import alert_registry
 import state
-import state as S
 import gates
 import mtf_sr
 import pdhl
 import threshold_repair as tr
-import elliott_alerts
+import elliott_alerts as EA
+import autopsy
+from elliott_wave import ComponentScore, WaveSetup
+from indicators import _exhaustion_risk, calculate_pivot_levels_numpy
 from playbook import PLAYBOOK_SCHEMA, playbook_lookup
 from alert_advisor import AVOID, TAKE, WATCH, advise_pair
 from alerts import AlertPayload, dispatch_combined_alerts
@@ -542,7 +546,7 @@ def test_post_send_hook_error_still_marks_candle_processed():
 # ── Correction 1: pipeline result inspection ──
 
 def test_atomic_batch_update_rejects_per_command_error():
-    sdb = object.__new__(S.RedisStateStore)
+    sdb = object.__new__(state.RedisStateStore)
     sdb.degraded = False
     sdb.expiry_seconds = 0
     sdb.state_prefix = "pair_state:"
@@ -565,7 +569,7 @@ def test_atomic_batch_update_rejects_per_command_error():
 
 
 def test_atomic_batch_update_groups_hdel_count():
-    sdb = object.__new__(S.RedisStateStore)
+    sdb = object.__new__(state.RedisStateStore)
     sdb.degraded = False
     sdb.expiry_seconds = 0
     sdb.state_prefix = "pair_state:"
@@ -1188,8 +1192,6 @@ def test_pullback_confirm_window_and_invalidation():
 # ======================================================================
 # late-trend exhaustion: scorer, helpers, verdict overlay, study
 # ======================================================================
-import autopsy
-from indicators import _exhaustion_risk
 
 # Every threshold the scorer reads is pinned here, so tests never depend on config defaults.
 _EX_PIN = dict(
@@ -2053,7 +2055,6 @@ def test_pair_class_pool_stays_bounded_and_outside_the_totals_reseed(monkeypatch
 
 
 def test_win_rate_filter_helpers_fetch_the_class_prior_and_hand_it_to_the_verdict(monkeypatch):
-    import alerts as alerts_mod
     calls = []
 
     class _Sdb:
@@ -2064,7 +2065,7 @@ def test_win_rate_filter_helpers_fetch_the_class_prior_and_hand_it_to_the_verdic
     for k, v in dict(WIN_RATE_PRIOR_STRENGTH=10.0, WIN_RATE_PRIOR_MIN_POOLED_N=50, COHORT_POOL_WINDOW_DAYS=60,
                      WIN_RATE_FILTER_MIN_PROB=0.20).items():
         monkeypatch.setattr(cfg, k, v, raising=False)
-    got = asyncio.run(alerts_mod._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy", "ppo_sell"]))
+    got = asyncio.run(A._fetch_cohort_priors(_Sdb(), "LABUSD", ["vwap_buy", "ppo_sell"]))
     assert got == {"vwap_buy": (0.14, 100)} and calls == [("LABUSD", ["vwap_buy", "ppo_sell"])]
     curve = {"vwap_buy": {"buckets": [{"n": 100, "observed": 0.56}]}}          # the key wins 56% overall
     blocked = alerts_mod._pair_key_verdict("vwap_buy", "LABUSD", 0.40, 20, 0.3933, curve, got)
@@ -2510,7 +2511,7 @@ def test_mtf_sr_zone_block_drops_elliott_setups_of_that_side(monkeypatch):
     data = _mtf_block_setup(monkeypatch, 110.0)
     setups = [("X", NS(direction="buy"), True), ("X", NS(direction="sell"), False)]
     events = [("X", NS(direction="buy"))]
-    kept, ev = elliott_alerts._zone_block_filter(setups, events, {"X": (data, None, None)}, {"X": 59}, LOG)
+    kept, ev = EA._zone_block_filter(setups, events, {"X": (data, None, None)}, {"X": 59}, LOG)
     assert [s.direction for _, s, _p in kept] == ["sell"] and ev == []
     mtf_sr.HTF_PIVOTS.clear()
     A.MTF_SR_STATE.clear()
@@ -2570,7 +2571,6 @@ def test_mtf_sr_keys_are_registered_and_sr_flip_is_retired():
 # Pine "Pivot Points Standard": Type=Traditional, Daily, daily-based values.
 # Locks the NEW formula so a future edit cannot silently revert to 0.382/0.618.
 # ======================================================================
-from indicators import calculate_pivot_levels_numpy
 
 _PIVOT_DAY = 86400
 _PIVOT_Y0 = 1_700_000_000 // _PIVOT_DAY * _PIVOT_DAY      # a UTC midnight = "yesterday 00:00"

@@ -5,14 +5,11 @@ import json
 import sys
 import time
 import types
-
-import redis_audit
 import redis_audit as ra
 import state
 from alerts import ALERT_KEYS
 from alert_registry import (
     REGISTRY,
-    ALERT_KEYS as AR_ALERT_KEYS,
     BUY_ALERT_KEYS,
     SELL_ALERT_KEYS,
     alert_family_of,
@@ -20,7 +17,6 @@ from alert_registry import (
 )
 from archive_reader import load_archived_outcomes
 from outcome_storage import OUTCOME_SCHEMA_VERSION
-from threshold_engine import alert_family_of as te_alert_family_of
 
 # ======================================================================
 # from test_redis_audit.py
@@ -424,13 +420,12 @@ class _Store:
         class _R:
             async def set(_s, key, value, ex=None):
                 self.calls.append((key, ex))
-        orig = _state._rc
-        _state._rc = lambda _r: _R()
+        orig = state._rc
+        state._rc = lambda _r: _R()
         try:
             return await op()
         finally:
-            _state._rc = orig
-
+            state._rc = orig
     _redis = object()
 
 
@@ -454,8 +449,7 @@ def test_explicit_ttl_wins():
 
 
 def test_durable_sets_match_audit():
-    assert set(state.DURABLE_METADATA_KEYS) == set(redis_audit.DURABLE_METADATA)
-
+    assert set(state.DURABLE_METADATA_KEYS) == set(ra.DURABLE_METADATA)
 
 def test_alert_registry_is_self_consistent():
     assert REGISTRY
