@@ -31,7 +31,7 @@ __all__ = [
     "get_spec", "keys_for", "redis_key_of", "direction_of", "registry_problems",
     "ELLIOTT_REGISTRY", "ELLIOTT_KEYS", "is_elliott_key",
     "is_own_book_key", "is_retired_key", "RETIRED_KEY_PREFIXES",
-    "RETEST_KEYS", "is_stage_research_row", "MTF_SR_KEYS",
+    "RETEST_KEYS", "is_stage_research_row", "MTF_SR_KEYS", "PDHL_KEYS",
 ]
 BUY = "buy"
 SELL = "sell"
@@ -62,6 +62,8 @@ FAMILY_PREFIXES: List[Tuple[str, str]] = [
     ("hidden_div_", "Hidden Divergence"),
     ("elliott_", "Elliott Wave"),
     ("mtf_sr_", "MTF S/R"),
+    ("pdh_retest_", "PDH/PDL"),
+    ("pdl_retest_", "PDH/PDL"),
     ("ema21_retest_", "21 EMA Retest"),
     ("vwap_retest_", "VWAP Retest"),
     ("flow_retest_", "Dynamic Flow Retest"),
@@ -191,6 +193,9 @@ _STANDARD_ROWS: List[Tuple[str, str, str, str]] = [
     ("mtf_sr_breakout_buy", BUY, "MTF S/R", "ENABLE_MTF_SR_BREAKOUT"),
     ("mtf_sr_breakdown_sell", SELL, "MTF S/R", "ENABLE_MTF_SR_BREAKOUT"),
 
+    ("pdh_retest_buy", BUY, "PDH/PDL", "ENABLE_PDHL_RETEST_ALERTS"),
+    ("pdl_retest_sell", SELL, "PDH/PDL", "ENABLE_PDHL_RETEST_ALERTS"),
+
 ]
 
 def _build() -> Dict[str, AlertSpec]:
@@ -253,6 +258,8 @@ MTF_SR_KEYS = frozenset({
     "mtf_sr_bounce_buy", "mtf_sr_bounce_sell", "mtf_sr_retest_buy",
     "mtf_sr_retest_sell", "mtf_sr_breakout_buy", "mtf_sr_breakdown_sell",
 })
+# Previous Day High / Low retest alerts (pdhl.py detects, alerts._eval_alerts evaluates).
+PDHL_KEYS = frozenset({"pdh_retest_buy", "pdl_retest_sell"})
 _BY_KEY_LOWER: Dict[str, AlertSpec] = {k.lower(): s for k, s in REGISTRY.items()}
 _BY_KEY_LOWER.update({k.lower(): s for k, s in ELLIOTT_REGISTRY.items()})
 

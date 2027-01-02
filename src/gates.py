@@ -13,7 +13,9 @@ from fetcher import (
     PriceData, detect_reversal_candle_pattern_with_context, get_last_closed_index_from_array,
     validate_candle_for_alerts,
 )
+)
 import day_limits
+import pdhl
 from state import RedisStateStore, _blanket_reset_pair
 from indicators import (
     calculate_gate_indicators_numpy, get_atr_percentile, get_adx_percentile,
@@ -56,6 +58,14 @@ def mtf_sr_filters_open(pair: str, i: int) -> Tuple[bool, bool]:
     buy = bool(cfg.ENABLE_MTF_SR_BUY and snap["cpr_ok"] and snap["ichimoku_ok_buy"] and snap["gaussian45_ok_buy"])
     sell = bool(cfg.ENABLE_MTF_SR_SELL and snap["cpr_ok"] and snap["ichimoku_ok_sell"] and snap["gaussian45_ok_sell"])
     return buy, sell
+
+def pdhl_filters_open(pair: str, i: int) -> Tuple[bool, bool]:
+    """(buy, sell): is candle `i` a PDH / PDL retest with effective CPR passing? No other gate."""
+    snap, setup = LEGACY_COMMON_SNAPSHOT.get(pair), pdhl.SETUPS.get(pair)
+    if (not cfg.ENABLE_PDHL_RETEST_ALERTS or snap is None or setup is None or snap.get("i15") != i
+            or setup["ts"] != snap.get("ts") or not snap["cpr_ok"]):
+        return False, False
+    return bool(setup["buy"].retest), bool(setup["sell"].retest)
 
 def osc_free_open(buy_no_osc: bool, sell_no_osc: bool) -> Tuple[bool, bool]:
     """(buy, sell): is the relaxed gate WITHOUT the oscillator group open for a family that is
@@ -1495,8 +1505,10 @@ async def _eval_gate(pair_name: str, data_15m: PriceData, data_5m: PriceData, da
             and (buy_trend_common_relaxed or sell_trend_common_relaxed or early_trend_buy or early_trend_sell)
         )
         _mtf_buy, _mtf_sell = mtf_sr_filters_open(pair_name, i15)
+        _pd_buy, _pd_sell = pdhl_filters_open(pair_name, i15)
         if (not buy_common and not sell_common and not reversal_candidate
                 and not (_mtf_buy and is_green) and not (_mtf_sell and is_red)
+                and not (_pd_buy and is_green) and not (_pd_sell and is_red)
                 and not any(osc_free_open(buy_relaxed_no_osc, sell_relaxed_no_osc))):
             await _blanket_reset_pair(sdb, pair_name, logger_pair)
             reasons = []

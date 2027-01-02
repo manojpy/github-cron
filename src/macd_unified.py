@@ -36,8 +36,9 @@ from state import (
     _blanket_reset_pair, _clear_all_redis_states, _redis_key_inventory, build_products_map_from_cfg,
     RedisKeyPrefix, RedisStateStore, RedisLock, _rc, format_outcome_totals,
 )
-from gates import GateResult, compute_confluence_score, osc_free_open, mtf_sr_filters_open, _eval_gate, _resolve_pair_outcomes
+from gates import GateResult, compute_confluence_score, osc_free_open, mtf_sr_filters_open, pdhl_filters_open, _eval_gate, _resolve_pair_outcomes
 import mtf_sr
+import pdhl
 import threshold_engine as engine
 from brain_engine import BrainEngine
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, record_kill_switch_shadow
@@ -49,7 +50,7 @@ from feedback import load_open_positions, poll_feedback, release_closed_auto_pos
 from alerts import (
     TelegramQueue, _eval_alerts, _apply_and_dispatch_alerts, escape_markdown_v2,
     DEDUP_STATS, reset_dedup_stats, DLQ_STATS, reset_dlq_stats, replay_telegram_dlq, format_dedup_summary,
-    send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch, send_hidden_div_headsup,
+    send_trade_close_notices, _record_counterfactual_block, send_pullback_watch, send_pullback_trigger, send_reversal_trigger, flush_pullback_watch, send_hidden_div_headsup, send_mtf_sr_triggers,
     send_blocked_confirm_notices,
     send_shadow_alert_notice,
     MTF_SR_STATE, mtf_sr_params,
@@ -131,6 +132,70 @@ def get_trigger_timestamp() -> int:
             logger.warning(f"Invalid TRIGGER_TIMESTAMP: {trigger_ts_str}, using current time")
     
     return int(datetime.now(timezone.utc).timestamp())
+
+async def _load_pdhl(state_db: RedisStateStore, parsed_cache: Dict[str, Any], reference_time: int) -> None:
+    """Fill pdhl.SETUPS for this run. Zones are built once per pair and UTC day and cached; later
+    runs only read them. Setup states are saved when they change. One batched read, at most two
+    batched writes. A pair without clean data raises nothing. Never raises."""
+    pdhl.SETUPS.clear()
+    if not cfg.ENABLE_PDHL_RETEST_ALERTS:
+        return
+    try:
+        signal_open = reference_time // pdhl.BAR_SEC * pdhl.BAR_SEC - pdhl.BAR_SEC
+        day = signal_open // pdhl.DAY_SEC
+        width = float(cfg.PDHL_ZONE_ATR)
+        keys = {p: f"pdhl:v{pdhl.CACHE_SCHEMA}:{width:g}:{p}:{day}" for p in parsed_cache}
+        states = {p: f"pdhl_state:{p}" for p in parsed_cache}
+        got = await state_db.batch_get_metadata(list(keys.values()) + list(states.values()))
+        # Yesterday's daily candle may still be settling right after midnight: use, do not cache yet.
+        settled = reference_time % pdhl.DAY_SEC >= Constants.DAILY_CACHE_SETTLE_SEC
+        new_levels: Dict[str, str] = {}
+        new_states: Dict[str, str] = {}
+        hits = built = invalid = unavailable = 0
+        for pair, (d15, _, daily) in parsed_cache.items():
+            if d15 is None:
+                unavailable += 1
+                continue
+            found: Any = np.flatnonzero(d15.ts == signal_open)
+            levels = None
+            raw = got.get(keys[pair])
+            if raw:
+                try:
+                    levels = pdhl.levels_from_json(raw, day)
+                    hits += 1
+                except (ValueError, KeyError, TypeError):
+                    invalid += 1
+            if levels is None and daily is not None:
+                levels = pdhl.build_levels(daily, d15.high, d15.low, d15.close, d15.ts, day, width)
+                if levels is not None:
+                    built += 1
+                    if settled:
+                        new_levels[keys[pair]] = pdhl.levels_to_json(levels)
+            if levels is None or found.size != 1:
+                unavailable += 1
+                continue
+            i = int(found[0])
+            setup: Dict[str, Any] = {"ts": signal_open, "levels": levels}
+            record: Dict[str, Any] = {"day": day}
+            for side in ("buy", "sell"):
+                s = pdhl.scan(d15.open, d15.high, d15.low, d15.close, d15.ts, i, levels, side == "buy")
+                setup[side] = s
+                bot, top = levels.zone(side == "buy")
+                record[side] = {"status": s.status, "bot": bot, "top": top,
+                                "breakout_ts": s.breakout_ts, "invalid_ts": s.invalid_ts}
+            pdhl.SETUPS[pair] = setup
+            text = json_dumps(record)
+            if got.get(states[pair]) != text:
+                new_states[states[pair]] = text
+        if new_levels:
+            await state_db.batch_set_metadata(new_levels, ttl=2 * pdhl.DAY_SEC)
+        if new_states:
+            await state_db.batch_set_metadata(new_states, ttl=2 * pdhl.DAY_SEC)
+        logger.info(f"📏 PDH/PDL zones: {hits} cache hit | {built} built | {invalid} invalid cache | "
+                    f"{unavailable} unavailable | {len(new_states)} setup state(s) changed")
+    except Exception as e:
+        pdhl.SETUPS.clear()
+        logger.warning(f"PDH/PDL unavailable this run: {e!r}")
 
 async def _load_mtf_sr(fetcher: DataFetcher, state_db: RedisStateStore, symbols: List[str],
                        reference_time: int) -> None:
@@ -280,9 +345,11 @@ async def evaluate_pair_and_alert(pair_name: str, data_15m: PriceData, data_5m: 
     osc_free_buy, osc_free_sell = osc_free_open(gr.buy_relaxed_no_osc, gr.sell_relaxed_no_osc)
     mtf_buy, mtf_sell = mtf_sr_filters_open(pair_name, gr.i15)
     mtf_buy, mtf_sell = mtf_buy and gr.is_green, mtf_sell and gr.is_red
+    pd_buy, pd_sell = pdhl_filters_open(pair_name, gr.i15)
+    pd_buy, pd_sell = pd_buy and gr.is_green, pd_sell and gr.is_red
     gate_passed = (gr.buy_common or gr.sell_common or reversal_eligible or osc_free_buy or osc_free_sell
-                   or mtf_buy or mtf_sell)
-    buy_side = gr.buy_common or gr.buy_trend_common or gr.buy_trend_common_relaxed or osc_free_buy or mtf_buy
+                   or mtf_buy or mtf_sell or pd_buy or pd_sell)
+    buy_side = gr.buy_common or gr.buy_trend_common or gr.buy_trend_common_relaxed or osc_free_buy or mtf_buy or pd_buy
     # EARLY_REVERSAL_MODE: pair is only here because of the early path (no normal gate is open).
     # Both early sides true is ambiguous (cannot happen for a green/red candle): no early handling then.
     _early_pair_only = bool(
@@ -893,7 +960,8 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         fetcher.fetch_all_candles_truly_parallel(pair_requests, reference_time)
     )
     sr_1h_task = None
-    if (cfg.ENABLE_MTF_SR_ALERTS or cfg.ENABLE_MTF_SR_ZONE_BLOCK) and valid_tasks:
+    if (cfg.ENABLE_MTF_SR_ALERTS or cfg.ENABLE_MTF_SR_ZONE_BLOCK
+            or cfg.ENABLE_MTF_SR_ZONE_TRIGGERS) and valid_tasks:
         sr_1h_task = asyncio.ensure_future(
             _load_mtf_sr(fetcher, state_db, [symbol for _, symbol in valid_tasks], reference_time))
     else:
@@ -1301,6 +1369,7 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
             if (cfg.ENABLE_PIVOT or cfg.ENABLE_CPR) else None
         )
         parsed_cache[pair_name] = (pd_15m, pd_5m, pd_daily.as_dict() if pd_daily is not None else None)
+    await _load_pdhl(state_db, parsed_cache, reference_time)
 
     logger_main.debug(f"Ready to evaluate {len(prepared_tasks)} pairs")
 
@@ -1702,7 +1771,13 @@ async def process_pairs_with_workers(fetcher: DataFetcher, products_map: Dict[st
         ELLIOTT_RUN_STATS.clear()
         ELLIOTT_RUN_STATS.update(_ew_stats or {})
 
-    if cfg.ENABLE_PULLBACK_CONTINUATION or cfg.REVERSAL_TRIGGER_MODE == "live":
+    if cfg.ENABLE_MTF_SR_ZONE_TRIGGERS:
+        # After the real alerts, so a trade recorded on this candle silences its own trigger.
+        for _pair, _ in valid_tasks:
+            await send_mtf_sr_triggers(_pair, parsed_cache.get(_pair, (None, None, None))[0], state_db, logger_main)
+
+    if (cfg.ENABLE_PULLBACK_CONTINUATION or cfg.REVERSAL_TRIGGER_MODE == "live"
+            or cfg.ENABLE_MTF_SR_ZONE_TRIGGERS):
         pullback_sent = await flush_pullback_watch(
             state_db, telegram_queue, logger_main,
             suppress=bool(kill_switch_active_run or kill_switch_tripped_this_run),

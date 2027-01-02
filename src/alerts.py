@@ -54,6 +54,7 @@ from alert_registry import (
     resolve_alert_config_path as _registry_resolve_config_path,
     is_elliott_key,
     MTF_SR_KEYS,
+    PDHL_KEYS,
     RETEST_KEYS,
 )
 from fetcher import (
@@ -65,11 +66,12 @@ from fetcher import (
 
 from state import RedisStateStore, TokenBucket, _rc, candidate_snapshot
 from brain_helpers import KILL_SWITCH_KEY, kill_switch_mode, evidence_block_lines, baseline_proof_ok
-from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto, mtf_sr_filters_open
+from gates import GateResult, IndicatorCache, LEGACY_COMMON_SNAPSHOT, legacy_common_wick_check, candle_spike_veto, mtf_sr_filters_open, pdhl_filters_open
 import threshold_engine as engine
 from ema21_alerts import detect_signals as _detect_line_retests, enabled_lines as _enabled_retest_lines, Ema21Signal
 import day_limits
 import mtf_sr
+import pdhl
 
 from indicators import (
     calculate_alert_indicators_numpy, validate_indicators_dict,
@@ -425,6 +427,43 @@ MTF_SR_CLAIM_SEC = 16 * 86400      # outlives the 1500-candle 15m window the eve
 MtfState = Tuple[List[mtf_sr.Zone], List[mtf_sr.Zone], np.ndarray]
 MTF_SR_STATE: Dict[Tuple[str, int], Optional[MtfState]] = {}
 
+PDHL_FIRED_FIELD = {"buy": "PDHL_FIRED_buy", "sell": "PDHL_FIRED_sell"}
+PDHL_KEY = {"buy": "pdh_retest_buy", "sell": "pdl_retest_sell"}
+# Short on purpose: it only covers a send in flight or parked in the DLQ. "Once a day" is the
+# PDHL_FIRED state, saved after delivery, so an alert that never arrives does not use up the day.
+PDHL_CLAIM_EXTRA_SEC = 900
+# Alerts whose flag is true on their event candle only, with their own de-duplication.
+EVENT_KEYS = MTF_SR_KEYS | PDHL_KEYS
+
+def _pdhl_text(setup: Dict[str, Any], side: str) -> str:
+    levels, found = setup["levels"], setup[side]
+    buy = side == "buy"
+    bot, top = levels.zone(buy)
+    return (f"📏 {'PDH' if buy else 'PDL'} {_format_price(levels.pdh if buy else levels.pdl)} | zone "
+            f"{_format_price(bot)} – {_format_price(top)} | {'broke out' if buy else 'broke down'} "
+            f"{format_ist_time(found.breakout_ts + pdhl.BAR_SEC, '%H:%M IST')}")
+
+async def _pdhl_claim(sdb: RedisStateStore, pair: str, alerts: List[Tuple[str, str, str]], ts: int
+                      ) -> Tuple[List[str], List[Tuple[str, str, str]]]:
+    """Atomic claim per pair, side and day, so two processes cannot both send one retest."""
+    claims: List[str] = []
+    out: List[Tuple[str, str, str]] = []
+    for title, extra, key in alerts:
+        if key in PDHL_KEYS:
+            side = "buy" if key == PDHL_KEY["buy"] else "sell"
+            name = f"pdhl:retest:{side}:{ts // pdhl.DAY_SEC}"
+            if await sdb.claim_recent_alert(pair, name, ts, window_sec=int(cfg.TELEGRAM_DLQ_MAX_AGE_SEC) + PDHL_CLAIM_EXTRA_SEC) is not True:
+                DEDUP_STATS["duplicate_suppressed"] += 1
+                continue
+            claims.append(name)
+        out.append((title, extra, key))
+    return claims, out
+
+def _pdhl_fired_changes(pair: str, sent_keys: List[str], ts: int) -> List[StateChange]:
+    """Saved with the ACTIVE states, so only after delivery: the setup is not offered again today."""
+    return [(f"{pair}:{PDHL_FIRED_FIELD[side]}", str(ts // pdhl.DAY_SEC), None)
+            for side, key in PDHL_KEY.items() if key in sent_keys]
+
 def mtf_sr_params() -> mtf_sr.Params:
     tfs = tuple(tf for tf, on in (
         (mtf_sr.TF_15M, cfg.ENABLE_MTF_SR_TF_15M),
@@ -574,7 +613,7 @@ def _mtf_mark_changes(pair: str, context: Dict[str, Any], sent_keys: List[str]) 
     return [(f"{pair}:{MTF_SR_MARKS_FIELD}", json_dumps(new), None)]
 
 def mtf_sr_message_line(context: Dict[str, Any], direction: str, keys: List[str]) -> Optional[str]:
-    texts = context.get("mtf_sr_text") or {}
+    texts = {**(context.get("mtf_sr_text") or {}), **(context.get("pdhl_text") or {})}
     lines = [texts[k] for k in keys if k in texts and k.endswith(f"_{direction}")]
     return "\n".join(lines) or None
 
@@ -1195,8 +1234,10 @@ _ALERT_DEFINITIONS_RAW: List[Dict[str, Any]] = [
     {"key":"mtf_sr_retest_sell","title":"📐🔴 MTF S/R Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_retest_sell",""),"requires":[]},
     {"key":"mtf_sr_breakout_buy","title":"📐🟢 MTF S/R Breakout BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_breakout_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_breakout_buy",""),"requires":[]},
     {"key":"mtf_sr_breakdown_sell","title":"📐🔴 MTF S/R Breakdown SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("mtf_sr_breakdown_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("mtf_sr_text") or {}).get("mtf_sr_breakdown_sell",""),"requires":[]},
+    {"key":"pdh_retest_buy","title":"🏁🟢 PDH Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pdh_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("pdhl_text") or {}).get("pdh_retest_buy",""),"requires":[]},
+    {"key":"pdl_retest_sell","title":"🏁🔴 PDL Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("pdl_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("pdhl_text") or {}).get("pdl_retest_sell",""),"requires":[]},
     {"key":"ema21_retest_buy","title":"📈🟢 21 EMA Retest BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_buy",""),"requires":[]},
-    {"key":"ema21_retest_sell","title":"📈🔴 21 EMA Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_sell",""),"requires":[]},
+    {"key":"ema21_retest_sell","title":"📈🔴 21 EMA Retest SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("ema21_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("ema21_retest_sell",""),"requires":[]}, 
     {"key":"vwap_retest_buy","title":"〰️🟢 VWAP Crossover BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_buy",""),"requires":[]},
     {"key":"vwap_retest_sell","title":"〰️🔴 VWAP Crossunder SELL","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("vwap_retest_sell",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("vwap_retest_sell",""),"requires":[]},
     {"key":"flow_retest_buy","title":"🌊🟢 Dynamic Flow Crossover BUY","check_fn":lambda ctx,ppo,ppo_sig,rsi:ctx.get("flow_retest_buy",False),"extra_fn":lambda ctx,ppo,ppo_sig,rsi,_:(ctx.get("line_retest_text") or {}).get("flow_retest_buy",""),"requires":[]},
@@ -1357,7 +1398,7 @@ def _build_resets(pair_name: str, context: dict, conditional_states: dict) -> Li
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
 
     # ── S/R zones: flag is true on the event candle only ──
-    for ok_key in sorted(MTF_SR_KEYS):
+    for ok_key in sorted(EVENT_KEYS):
         rk = ALERT_KEYS.get(ok_key)
         if rk and conditional_states.get(rk, False) and not context.get(ok_key):
             resets.append((f"{pair_name}:{rk}", "INACTIVE", None))
@@ -3818,13 +3859,106 @@ async def _log_watch_suppressed(sdb: RedisStateStore, pair: str, context: Dict[s
             {"open_direction": open_trade.get("direction"), "open_key": open_trade.get("alert_key"),
              "same_direction": bool(same), "snap": candidate_snapshot(context, ts=ts)})
 
+# ── MTF S/R zone heads-up triggers: notification only, never a trade, never recorded ──────
+# (pair, claim name, text, side, candle ts); sent by flush_pullback_watch().
+_MTF_TRIGGER_QUEUE: List[Tuple[str, str, str, str, int]] = []
+MTF_TRIGGER_LOG_FIELD = "mtfsr_trig"
+_MTF_TRIGGER_NAMES = {mtf_sr.BREAKOUT: "BREAKOUT", mtf_sr.RETEST: "RETEST", mtf_sr.BOUNCE: "BOUNCE"}
+
+def _mtf_trigger_claim(mode: str, side: str, zid: str) -> str:
+    return f"mtfsr:trigger:{mode}:{side}:{zid}"
+
+def _mtf_trigger_text(pair: str, x: mtf_sr.Hit, close: float) -> str:
+    buy = x.side == mtf_sr.BUY
+    icon = "🔥🚀" if buy else "🚨☄️"
+    end = x.candle_ts + mtf_sr.BAR_SEC
+    return "\n".join(escape_markdown_v2(line) for line in (
+        f"{icon} {x.side.upper()} {_MTF_TRIGGER_NAMES[x.mode]} TRIGGER | {pair}",
+        "Heads-up only: not an entry and not a recorded trade.",
+        f"{x.tfs} zone {_format_price(x.lo)} – {_format_price(x.hi)} | close {_format_price(close)}",
+        f"15m candle closed {format_ist_time(end, '%H:%M IST')}",
+    ))
+
+async def _mtf_target_done(sdb: RedisStateStore, pair: str, side: str, ts: int) -> bool:
+    day = day_limits.ist_day(ts)
+    return any(r.get("dir") == side and r.get("result") == "target" and day_limits.ist_day(r["ts"]) == day
+               for r in await day_limits.read_rows(sdb, pair))
+
+async def send_mtf_sr_triggers(pair: str, data_15m: Any, sdb: RedisStateStore,
+                               logger_pair: logging.Logger) -> int:
+    """Queue this candle's zone triggers for one pair. A side needs its Common Relaxed gate on the
+    same candle. Silent while a Recorded trade is open on the pair, and for a direction whose
+    target was already hit today. One message per pair, zone, side and type. Never raises."""
+    if not cfg.ENABLE_MTF_SR_ZONE_TRIGGERS or cfg.DRY_RUN_MODE or not sdb or sdb.degraded:
+        return 0
+    try:
+        snap = LEGACY_COMMON_SNAPSHOT.get(pair)
+        if snap is None or data_15m is None:
+            return 0
+        i = int(snap["i15"])
+        if i >= len(data_15m.ts) or int(data_15m.ts[i]) != int(snap["ts"]):
+            return 0
+        ts = int(snap["ts"])
+        buy = bool(cfg.ENABLE_MTF_SR_ZONE_TRIGGER_BUY and snap["buy_relaxed"]
+                   and not candle_spike_veto(pair, data_15m, i, mtf_sr.BUY)[0])
+        sell = bool(cfg.ENABLE_MTF_SR_ZONE_TRIGGER_SELL and snap["sell_relaxed"]
+                    and not candle_spike_veto(pair, data_15m, i, mtf_sr.SELL)[0])
+        if not (buy or sell):
+            return 0
+        state = mtf_sr_zone_state(pair, data_15m, i)
+        if state is None:
+            return 0
+        bull, bear, _, prior_leg = detect_reversal_candle_pattern_with_context(data_15m, i)
+        limit = Constants.MIN_WICK_RATIO - 1e-9           # strictly under, as for the MTF S/R alerts
+        hits = mtf_sr.trigger_hits(
+            data_15m.open, data_15m.close, data_15m.high, data_15m.low, data_15m.ts, i, state[0],
+            mtf_sr_params(), buy=buy, sell=sell,
+            strong_buy=bool((bull and prior_leg == -1) or float(snap["buy_wick_ratio"]) < limit),
+            strong_sell=bool((bear and prior_leg == 1) or float(snap["sell_wick_ratio"]) < limit))
+        hits = [x for x in hits if _mtf_mode_on(x.mode)]
+        if not hits or await sdb.get_active_trade(pair):
+            return 0
+        done = {s: await _mtf_target_done(sdb, pair, s, ts) for s in {x.side for x in hits}}
+        log_key = f"{MTF_TRIGGER_LOG_FIELD}:{pair}"
+        log = [v for v in mtf_sr.parse_trigger_log(await sdb.get_metadata(log_key))
+               if v[5] >= ts - MTF_SR_CLAIM_SEC]
+        queued = 0
+        for x in hits:
+            if done[x.side]:
+                continue
+            renamed = False
+            for old in mtf_sr.renamed_zids(log, x):
+                # the old name is taken = that message went out; free = it never did
+                name = _mtf_trigger_claim(x.mode, x.side, old)
+                claim = await sdb.claim_recent_alert(pair, name, ts, window_sec=MTF_SR_CLAIM_SEC)
+                if claim is True:
+                    await sdb.release_recent_alert(pair, name)
+                else:
+                    renamed = True
+            if renamed:
+                continue
+            name = _mtf_trigger_claim(x.mode, x.side, x.zid)
+            if await sdb.claim_recent_alert(pair, name, ts, window_sec=MTF_SR_CLAIM_SEC) is not True:
+                continue
+            log.append([x.zid, x.mode, x.side, x.lo, x.hi, ts])
+            _MTF_TRIGGER_QUEUE.append((pair, name, _mtf_trigger_text(pair, x, float(data_15m.close[i])), x.side, ts))
+            queued += 1
+            logger_pair.info(f"[{pair}] 📐 MTF S/R trigger | {x.mode} {x.side} | zone {x.zid} ({x.tfs})")
+        if queued:
+            await sdb.set_metadata(log_key, json_dumps(log), ttl=MTF_SR_CLAIM_SEC)
+        return queued
+    except Exception as e:
+        logger_pair.warning(f"[{pair}] MTF S/R trigger failed (non-fatal): {e!r}")
+        return 0
+
 async def flush_pullback_watch(sdb: RedisStateStore, telegram_queue: "TelegramQueue", logger_run: logging.Logger, suppress: bool = False,
     bias_context: Optional[BiasContext] = None) -> int:
     """Send the queued WATCH entries as one (or, if long, a few) messages. A failed
     send or a suppressed flush (kill switch) releases the claims so nothing is lost
     silently. Never raises."""
-    items = list(_PULLBACK_WATCH_QUEUE)
+    items = list(_PULLBACK_WATCH_QUEUE) + list(_MTF_TRIGGER_QUEUE)
     _PULLBACK_WATCH_QUEUE.clear()
+    _MTF_TRIGGER_QUEUE.clear()
     parts_by_key: Dict[Tuple[str, str], Tuple[Tuple[str, str, int], Dict[str, Any]]] = {}
     for _pk, _pv in list(_TRIGGER_PARTS.items()):
         if len(_pv) >= 2:
@@ -4237,6 +4371,15 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
             mtf_sell = bool(_mtf_open_sell and is_red and (
                 (reversal_bearish and reversal_prior_leg_direction == 1)
                 or sell_wick_ratio < Constants.MIN_WICK_RATIO - 1e-9))
+        # ── PDH / PDL retest: effective CPR is the only gate; candle = colour + strong reversal
+        # pattern OR wick strictly under 20% ──
+        _pd_open_buy, _pd_open_sell = pdhl_filters_open(pair_name, i15)
+        pdh_buy = bool(_pd_open_buy and is_green and (
+            (reversal_bullish and reversal_prior_leg_direction == -1)
+            or buy_wick_ratio < Constants.MIN_WICK_RATIO - 1e-9))
+        pdl_sell = bool(_pd_open_sell and is_red and (
+            (reversal_bearish and reversal_prior_leg_direction == 1)
+            or sell_wick_ratio < Constants.MIN_WICK_RATIO - 1e-9))
         mtf_state: Optional[MtfState] = None
         if mtf_buy or mtf_sell or cfg.ENABLE_MTF_SR_ZONE_BLOCK:
             mtf_state = await asyncio.to_thread(mtf_sr_zone_state, pair_name, data_15m, i15)
@@ -4686,15 +4829,23 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 alert_keys_to_check.append(key)
 
         all_redis_alert_keys = list(ALERT_KEYS.values())
-        if mtf_state is not None and (mtf_buy or mtf_sell):
-            sr_raw: Dict[str, Optional[str]] = {MTF_SR_MARKS_FIELD: None}
+        _need_marks = mtf_state is not None and (mtf_buy or mtf_sell)
+        if _need_marks or pdh_buy or pdl_sell:
+            sr_raw: Dict[str, Optional[str]] = {MTF_SR_MARKS_FIELD: None, **{f: None for f in PDHL_FIRED_FIELD.values()}}
             previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys, raw_sink=sr_raw)
+        else:
+            previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys)
+        if pdh_buy or pdl_sell:
+            _today = str(gr.ts_curr // pdhl.DAY_SEC)
+            for _side, _on in (("buy", pdh_buy), ("sell", pdl_sell)):
+                if _on and sr_raw[PDHL_FIRED_FIELD[_side]] != _today:
+                    context[PDHL_KEY[_side]] = True
+                    context.setdefault("pdhl_text", {})[PDHL_KEY[_side]] = _pdhl_text(pdhl.SETUPS[pair_name], _side)
+        if mtf_state is not None and _need_marks:
             try:
                 _mtf_apply(context, mtf_state, sr_raw[MTF_SR_MARKS_FIELD], data_15m, i15, buy=mtf_buy, sell=mtf_sell)
             except Exception as _mtf_exc:
                 logger_pair.warning(f"[{pair_name}] MTF S/R evaluation failed: {_mtf_exc!r}")
-        else:
-            previous_states = await sdb.batch_get_all_alert_states(pair_name, all_redis_alert_keys)
 
         # disabled_alert_keys is normally pre-loaded once per run by the
         # caller and passed in (identical for every pair, so re-fetching it
@@ -4755,7 +4906,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 momentum_cross_exception = (alert_key == "momentum_cross_buy" and momentum_cross_buy)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_buy" and gaussian_cross_buy)
                 retest_exception = ((alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
-                                    or bool(alert_key in MTF_SR_KEYS and context.get(alert_key)))
+                                    or bool(alert_key in EVENT_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_buy" and pullback_confirm_buy)
                 hidden_div_exception = (alert_key == "hidden_div_buy" and hidden_div_buy)
                 fib_reversal_exception = ((alert_key == "fib_reversal_buy" and fib_reversal_buy)
@@ -4776,7 +4927,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                 momentum_cross_exception = (alert_key == "momentum_cross_sell" and momentum_cross_sell)
                 gaussian_cross_exception = (alert_key == "gaussian_cross_sell" and gaussian_cross_sell)
                 retest_exception = ((alert_key in RETEST_KEYS and retest_flags.get(alert_key, False))
-                                    or bool(alert_key in MTF_SR_KEYS and context.get(alert_key)))
+                                    or bool(alert_key in EVENT_KEYS and context.get(alert_key)))
                 pullback_confirm_exception = (alert_key == "pullback_confirm_sell" and pullback_confirm_sell)
                 hidden_div_exception = (alert_key == "hidden_div_sell" and hidden_div_sell)
                 fib_reversal_exception = ((alert_key == "fib_reversal_sell" and fib_reversal_sell)
@@ -4867,7 +5018,7 @@ async def _eval_alerts(gr: GateResult, data_5m: PriceData, data_daily: Optional[
                     # Not sent, not recorded, not shadowed.
                     logger_pair.info(f"[{pair_name}] ⛔ {alert_key} held back: {zone_blocked[_zb_side]}")
                     continue
-            if trigger and (alert_key in MTF_SR_KEYS or alert_key in RETEST_KEYS or alert_key.startswith("gaussian_cross_")
+            if trigger and (alert_key in EVENT_KEYS or alert_key in RETEST_KEYS or alert_key.startswith("gaussian_cross_")
                     or not previous_states.get(key, False)):
                 extra = ""
                 try:
@@ -6429,6 +6580,9 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
         mtf_claims: List[str] = []
         if alerts_to_send and not cfg.DRY_RUN_MODE:
             mtf_claims, alerts_to_send = await _mtf_claim_events(sdb, pair_name, context, alerts_to_send, ts_curr)
+            if alerts_to_send:
+                _pd_claims, alerts_to_send = await _pdhl_claim(sdb, pair_name, alerts_to_send, ts_curr)
+                mtf_claims += _pd_claims
             if not alerts_to_send and coalesced_dedup_key:
                 await sdb.release_recent_alert(pair_name, coalesced_dedup_key)
 
@@ -6451,6 +6605,8 @@ async def _apply_and_dispatch_alerts(gr: GateResult, context: Dict[str, Any], co
             )
         new_alert_activations.extend(
             _mtf_mark_changes(pair_name, context, [k for _, _, k in alerts_to_send]))
+        new_alert_activations.extend(
+            _pdhl_fired_changes(pair_name, [k for _, _, k in alerts_to_send], ts_curr))
 
         # One recorded trade per pair at a time. The alert is still sent; it is only
         # labelled and, when a trade is already open, not recorded for the Brain.

@@ -127,6 +127,11 @@ class BotConfig(BaseModel):
     MTF_SR_BOUNCE_REARM_ATR: float = Field(default=0.5, ge=0.0, le=5.0, description="MTF S/R: before another bounce on a zone, a 15m close this many ATR(15m) away from its outer edge")
     ENABLE_MTF_SR_ZONE_BLOCK: bool = Field(default=False, description="Hold back every OTHER alert, heads-up and research row for a BUY whose candle closes inside or right under a resistance zone, or a SELL inside or right over a support zone (zones of the enabled MTF S/R timeframes). Nothing is sent, recorded or shadowed")
     MTF_SR_BLOCK_ATR: float = Field(default=0.25, ge=0.0, le=5.0, description="Zone block: how close to the opposing zone counts, in ATR(15m)")
+    ENABLE_MTF_SR_ZONE_TRIGGERS: bool = Field(default=False, description="MTF S/R zone heads-up triggers (breakout / retest / bounce candles closing INSIDE a 1H / 4H zone). Notification only: never recorded or shadowed")
+    ENABLE_MTF_SR_ZONE_TRIGGER_BUY: bool = Field(default=True, description="Zone triggers: allow BUY")
+    ENABLE_MTF_SR_ZONE_TRIGGER_SELL: bool = Field(default=True, description="Zone triggers: allow SELL")
+    ENABLE_PDHL_RETEST_ALERTS: bool = Field(default=False, description="Previous Day High / Low breakout + retest alerts (pdh_retest_buy, pdl_retest_sell). One per pair and direction per UTC day")
+    PDHL_ZONE_ATR: float = Field(default=0.25, ge=0.0, le=2.0, description="PDH/PDL zone half-width in ATR(14) of 15m candles, measured at the previous day's close and fixed for the day")
     # Oscillator group (PPO gate / RSI guard / Momentum, any 1 of 3) as a condition of these families.
     # False = the family fires without it; every other common condition still applies.
     FIB_REVERSAL_REQUIRE_OSC_GROUP: bool = Field(default=False, description="Fib Pivot Reversal (alerts and heads-ups): also require the oscillator group")
@@ -1050,9 +1055,10 @@ class BotConfig(BaseModel):
                 f"GAUSSIAN_45M_MIN_BARS ({self.GAUSSIAN_45M_MIN_BARS}) must be <= "
                 f"GAUSSIAN_45M_MAX_BARS ({self.GAUSSIAN_45M_MAX_BARS})"
             )
-        if (self.ENABLE_MTF_SR_ALERTS or self.ENABLE_MTF_SR_ZONE_BLOCK) and not (
+        if (self.ENABLE_MTF_SR_ALERTS or self.ENABLE_MTF_SR_ZONE_BLOCK or self.ENABLE_MTF_SR_ZONE_TRIGGERS) and not (
                 self.ENABLE_MTF_SR_TF_15M or self.ENABLE_MTF_SR_TF_1H or self.ENABLE_MTF_SR_TF_4H):
             errors.append("MTF S/R is on but all of ENABLE_MTF_SR_TF_15M / _1H / _4H are off")
+
         if not self.ENABLE_WIN_RATE_FILTER and (self.ENABLE_BRAIN or self.ENABLE_SINGLE_ACTIVE_TRADE or self.ENABLE_CALIBRATION_GATE):
             warnings.append(
                 "ENABLE_WIN_RATE_FILTER is False: this also stops Recorded outcomes, outcome resolution, "
