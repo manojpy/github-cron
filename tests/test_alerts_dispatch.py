@@ -3130,6 +3130,23 @@ def _pin_trigger(monkeypatch, *, relaxed=True, open_trade=None):
     return data, Sdb(), calls
 
 
+def test_mtf_trigger_dedup_resets_at_midnight_utc(monkeypatch):
+    data, sdb, calls = _pin_trigger(monkeypatch)
+    midnight = 20_000 * 86400
+
+    def send(candle_open):
+        data.ts = np.array([candle_open], np.int64)
+        gates.LEGACY_COMMON_SNAPSHOT["X"]["ts"] = candle_open
+        return asyncio.run(A.send_mtf_sr_triggers("X", data, sdb, LOG))
+
+    assert send(midnight - 1800) == 1           # closes 23:45 UTC
+    assert send(midnight - 1800) == 0           # same day
+    assert send(midnight - 900) == 1            # closes 00:00 UTC: new day
+    assert send(midnight + 85_500 - 900) == 0   # closes 23:45 UTC of that day
+    assert send(midnight + 86_400 - 900) == 1
+    A._MTF_TRIGGER_QUEUE.clear()
+
+
 def test_mtf_trigger_queues_once_and_respects_gate_and_open_trade(monkeypatch):
     data, sdb, calls = _pin_trigger(monkeypatch)
     assert asyncio.run(A.send_mtf_sr_triggers("X", data, sdb, LOG)) == 1
@@ -3141,7 +3158,7 @@ def test_mtf_trigger_queues_once_and_respects_gate_and_open_trade(monkeypatch):
     A._MTF_TRIGGER_QUEUE.clear()
 
 def test_mtf_trigger_dedup_window_is_one_day(monkeypatch):
-    """Heads-ups repeat after a day; the real S/R event claims keep their long memory."""
+    """Heads-up claim keys are kept a day; the real S/R event claims keep their long memory."""
     assert A.MTF_TRIGGER_CLAIM_SEC == 86400
     assert A.MTF_SR_CLAIM_SEC == 16 * 86400
     data, sdb, calls = _pin_trigger(monkeypatch)
