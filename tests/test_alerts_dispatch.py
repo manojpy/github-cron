@@ -2442,20 +2442,20 @@ def test_mtf_sr_replay_ignores_the_forming_candle_and_flips_on_closes():
     c2[31:], h2[31:], l2[31:] = 50.0, 51.0, 49.0                         # candles after i
     b2, a2 = mtf_sr.replay(piv, h2, l2, c2, ts, 30, params)
     assert (b2, a2) == (before, after)
-    # a chart-TF pivot confirmed exactly at this candle's close is not there "before" it
+    # a chart-TF pivot confirmed at this candle's close is on this candle's zone list, as in the script
     late = [mtf_sr.Pivot(31 * 900, 900, "15m", True, 130.0, 4.0)]
     before, after = mtf_sr.replay(late, h, l, c, ts, 30, params)
-    assert before == [] and len(after) == 1
+    assert len(before) == 1 and len(after) == 1
     # an HTF pivot confirmed at this close arrives on the NEXT 15m candle, as on a live chart
     late_1h = [mtf_sr.Pivot(31 * 900, 900, "1H", True, 130.0, 4.0)]
     before, after = mtf_sr.replay(late_1h, h, l, c, ts, 30, params)
     assert before == [] and after == []
     before, after = mtf_sr.replay(late_1h, h, l, c, ts, 31, params)
-    assert before == [] and len(after) == 1
+    assert len(before) == 1 and len(after) == 1
     # a 1H pivot confirmed at the previous close is there "after" this candle, not "before"
     due_1h = [mtf_sr.Pivot(30 * 900, 900, "1H", True, 130.0, 4.0)]
     before, after = mtf_sr.replay(due_1h, h, l, c, ts, 30, params)
-    assert before == [] and len(after) == 1
+    assert len(before) == 1 and len(after) == 1
 
 def test_mtf_sr_drawn_is_nearest_three_per_side_spaced():
     zones = [_mtf_zone(100 + 10 * k, 101 + 10 * k, True) for k in range(5)]
@@ -2876,7 +2876,7 @@ def test_htf_pivot_visible_on_first_candle_of_the_next_period():
         _, at_conf = mtf_sr.replay(piv, h, l, c, ts, conf, params)
         assert not any(z.tag == tf for z in at_conf), f"{tf}: visible too early"
         before, after = mtf_sr.replay(piv, h, l, c, ts, vis, params)
-        assert not any(z.tag == tf for z in before), f"{tf}: leaked into 'before'"
+        assert any(z.tag == tf for z in before), f"{tf}: events must see it on its first candle"
         assert any(z.tag == tf for z in after), f"{tf}: missing at visibility candle"
 
 
@@ -2985,6 +2985,36 @@ def test_mtf_sr_htf_history_covers_the_chart():
     assert mtf_sr.htf_limit(mtf_sr.TF_4H, 5000) == 1000
     assert mtf_sr.htf_limit(mtf_sr.TF_1H, 20000) == 5250
     assert mtf_sr.htf_limit(mtf_sr.TF_4H, 20000) == 1500
+
+
+def test_event_snapshot_has_this_candles_pivots_and_touches_but_not_its_flips():
+    n = 40
+    ts = (np.arange(n) * 900 + 1_735_689_600).astype(np.int64)
+    c = np.full(n, 99.0)
+    c[30] = 103.0                                  # closes up through both zones on candle 30
+    h, l = c + 0.2, c - 0.2
+    h[30], l[30] = 103.2, 99.0
+    params = mtf_sr.Params(timeframes=(mtf_sr.TF_1H,))
+
+    def pivot(k, level, origin):                   # arrives on candle k
+        return mtf_sr.Pivot(int(ts[k]), origin, mtf_sr.TF_1H, True, level, 1.0)
+
+    piv = [pivot(10, 100.0, 1), pivot(30, 100.4, 2), pivot(30, 102.0, 3)]
+    before, after = mtf_sr.replay(piv, h, l, c, ts, 30, params)
+    assert [(z.mid, z.touches, z.res) for z in before] == [(pytest.approx(100.2), 2, True),
+                                                          (pytest.approx(102.0), 1, True)]
+    assert [z.res for z in after] == [False, False]
+
+    piv = [pivot(10, 100.0, 1)]
+    before, after = mtf_sr.replay(piv, h, l, c, ts, 30, params)
+    assert (before[0].touches, before[0].res, after[0].res) == (2, True, False)
+
+
+def test_mtf_sr_older_candles_that_stop_short_are_not_spliced():
+    h, l, c, ts = make_walk(n=600, seed=9)
+    older = (c[:300], h[:300], l[:300], c[:300], ts[:300])
+    recent = (c[400:], h[400:], l[400:], c[400:], ts[400:])
+    assert mtf_sr.chart_window(older, recent, 500)[1] == 0
 
 
 def test_drawn_selection_matches_pine():
